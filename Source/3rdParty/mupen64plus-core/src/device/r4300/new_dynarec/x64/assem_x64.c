@@ -3435,6 +3435,8 @@ static void loadlr_assemble_x64(int i,struct regstat *i_regs)
       map=do_tlb_r(addr,temp2,map,cache,0,c,constmap[i][s]+offset);
       do_tlb_r_branch(map,c,constmap[i][s]+offset,&jaddr);
     }
+    if(exec_hooks_read&&((!c&&!ldlr)||memtarget)&&!dummy)
+      jaddr_hook=emit_execution_hook_check(addr,M64HOOK_READ);
   }
   if((!c||memtarget)&&!dummy) {
     if(opcode[i]==0x22||opcode[i]==0x26) { // LWL/LWR

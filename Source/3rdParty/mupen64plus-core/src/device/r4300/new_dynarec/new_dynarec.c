@@ -6677,14 +6677,15 @@ void shift_assemble(int i,struct regstat *i_regs)
 #endif
 
 /* Execution plugin: a jne (for add_stub, to the load or store function, which calls the plugin) taken when the page
- * of the RDRAM address in r (0x80000000..0x807fffff) has a hook of the kind. Uses r13 and r14, which the register
- * allocator never hands out. Emitted only while some page has a hook of the kind (see exec_hooks_read). */
+ * of the address in r has a hook of the kind. The page is the address's bits 12-22, as execution_hooked() takes them,
+ * so this works for TLB-mapped addresses too. Uses r13 and r14, which the register allocator never hands out. Emitted
+ * only while some page has a hook of the kind (see exec_hooks_read). */
 #if NEW_DYNAREC == NEW_DYNAREC_X64
 static intptr_t emit_execution_hook_check(int r,int kind)
 {
   intptr_t jaddr;
   assert(r>=0&&r<8);
-  emit_lea_rip((intptr_t)execution_hook_page_flags[kind]-0x80000,R14);
+  emit_lea_rip((intptr_t)execution_hook_page_flags[kind],R14);
   assem_debug("mov %%%s,%%r13d",regname[r]);
   output_rex(0,0,0,1);
   output_byte(0x89);
@@ -6694,6 +6695,11 @@ static intptr_t emit_execution_hook_check(int r,int kind)
   output_byte(0xC1);
   output_modrm(3,R13&7,5);
   output_byte(12);
+  assem_debug("and $%d,%%r13d",EXECUTION_HOOK_PAGES-1);
+  output_rex(0,0,0,1);
+  output_byte(0x81);
+  output_modrm(3,R13&7,4);
+  output_w32(EXECUTION_HOOK_PAGES-1);
   assem_debug("cmpb $0,(%%r14,%%r13)");
   output_rex(0,0,1,1);
   output_byte(0x80);
@@ -6791,6 +6797,7 @@ static void load_assemble(int i,struct regstat *i_regs)
     reglist&=~(1<<map);
     map=do_tlb_r(addr,temp,map,cache,x,c,constmap[i][s]+offset);
     do_tlb_r_branch(map,c,constmap[i][s]+offset,&jaddr);
+    jaddr_hook=EXECUTION_HOOK_CHECK(exec_hooks_read&&(!c||memtarget)&&!dummy,addr,M64HOOK_READ);
   }
 
   if((!c||memtarget)&&!dummy) {
@@ -6972,6 +6979,7 @@ static void store_assemble(int i,struct regstat *i_regs)
     reglist&=~(1<<map);
     map=do_tlb_w(addr,temp,map,cache,x,c,constmap[i][s]+offset);
     do_tlb_w_branch(map,c,constmap[i][s]+offset,&jaddr);
+    jaddr_hook=EXECUTION_HOOK_CHECK(exec_hooks_write&&(!c||memtarget),real_addr,M64HOOK_WRITE);
   }
 
   if(!c||memtarget) {
@@ -7098,6 +7106,7 @@ static void storelr_assemble(int i,struct regstat *i_regs)
     reglist&=~(1<<map);
     map=do_tlb_w(addr,temp,map,cache,0,c,constmap[i][s]+offset);
     do_tlb_w_branch(map,c,constmap[i][s]+offset,&jaddr);
+    jaddr_hook=EXECUTION_HOOK_CHECK(exec_hooks_write&&(!c||memtarget),real_addr,M64HOOK_WRITE);
   }
 
   if(!c||memtarget)
@@ -7424,10 +7433,12 @@ static void c1ls_assemble(int i,struct regstat *i_regs)
     if (opcode[i]==0x31||opcode[i]==0x35) { // LWC1/LDC1
       map=do_tlb_r(addr,ar,map,cache,0,c,constmap[i][s]+offset);
       do_tlb_r_branch(map,c,constmap[i][s]+offset,&jaddr2);
+      jaddr_hook=EXECUTION_HOOK_CHECK(exec_hooks_read&&(!c||memtarget),real_addr,M64HOOK_READ);
     }
     else if (opcode[i]==0x39||opcode[i]==0x3D) { // SWC1/SDC1
       map=do_tlb_w(addr,ar,map,cache,0,c,constmap[i][s]+offset);
       do_tlb_w_branch(map,c,constmap[i][s]+offset,&jaddr2);
+      jaddr_hook=EXECUTION_HOOK_CHECK(exec_hooks_write&&(!c||memtarget),real_addr,M64HOOK_WRITE);
     }
   }
 
