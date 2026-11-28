@@ -75,7 +75,7 @@ static unsigned int l_hash_first = 0; /* the first frame waiting for its hash */
 static unsigned int l_hash_count = 0; /* the number of frames waiting */
 static int l_rdp_busy = 0;            /* commands sent to the RDP since its last full sync */
 /* the core state's parts of the frames waiting (see hash_core) */
-enum { CORE_GPR, CORE_FPR, CORE_HILO, CORE_CP0, CORE_QUEUE, CORE_SI, CORE_PIF, CORE_PARTS };
+enum { CORE_GPR, CORE_FPR, CORE_HILO, CORE_CP0, CORE_QUEUE, CORE_SI, CORE_PIF, CORE_EXEC, CORE_PARTS };
 static uint32_t l_core_pending[MAX_PENDING_HASHES][CORE_PARTS];
 
 /* every frame below this one has been sampled. This is deliberately not
@@ -815,7 +815,10 @@ int netplay_new_get_input(int port, uint32_t* input, int* pak)
  * - The core state, at the end of the frame: the CPU's registers (the FPU's
  *   too), CP0 (with the timers, and EPC, where the frame's interrupt found the
  *   CPU), the event queue (when every pending interrupt comes) and the input
- *   path (SI and the PIF's RAM). A real difference in the game spreads to
+ *   path (SI and the PIF's RAM), and the execution plugin's state (from its
+ *   NetplayStateHash), which can differ before the game does: a plugin that
+ *   draws different random numbers splits the games only once it uses them.
+ *   A real difference in the game spreads to
  *   these: different values make the game take other branches, which moves
  *   where the CPU is and when everything it starts finishes. Pixels a video
  *   plugin copied from the GPU, which differ between graphics cards and
@@ -838,7 +841,7 @@ int netplay_new_get_input(int port, uint32_t* input, int* pak)
 /* the pages on one line of the log (DebugMessage cuts lines at 512 bytes) */
 #define PAGES_PER_LINE 32
 
-static const char* const l_core_names[CORE_PARTS] = {"gpr", "fpr", "hilo", "cp0", "queue", "si", "pif"};
+static const char* const l_core_names[CORE_PARTS] = {"gpr", "fpr", "hilo", "cp0", "queue", "si", "pif", "exec"};
 
 enum { REG_MI, REG_PI, REG_AI, REG_AI_FIFO, REG_AI_STATE, REG_VI, REG_SP, REG_SP2, REG_SP_STATE, REG_DP, REG_COUNT };
 static const char* const l_reg_names[REG_COUNT] = {"mi", "pi", "ai", "aififo", "aistate", "vi", "sp", "sp2", "spstate", "dp"};
@@ -896,6 +899,13 @@ static void hash_core(uint32_t* out)
     out[CORE_QUEUE] = hash32(queue, sizeof(queue));
     out[CORE_SI] = hash32(g_dev.si.regs, sizeof(g_dev.si.regs));
     out[CORE_PIF] = hash32(g_dev.pif.ram, PIF_RAM_SIZE);
+    /* the execution plugin's state (its random numbers, the input it saw,
+     * its hooks), which changes the game later if it differs (0 for plugins
+     * that can't tell) */
+    {
+        uint64_t exec = execution_netplay_state_hash();
+        out[CORE_EXEC] = (uint32_t)(exec ^ (exec >> 32));
+    }
 }
 
 /* memory's parts (see above) */
@@ -1174,6 +1184,27 @@ int netplay_new_frame_end(void)
 
 #ifdef NETPLAY_NEW_TESTS
     test_desync();
+
+    /* For testing what an input plugin's settings dialog may do mid-game:
+     * with RMG_NETPLAY_NEW_TEST_PLUG=f, this machine plugs in all four
+     * controllers in Controls[] at the end of frame f, as RMG-Input's
+     * apply_controller_profiles() did after its dialog closed, while the
+     * session's ports stay what they are */
+    {
+        static int plug_frame = -2;
+        if (plug_frame == -2)
+        {
+            const char* value = getenv("RMG_NETPLAY_NEW_TEST_PLUG");
+            plug_frame = value != NULL ? atoi(value) : -1;
+            if (plug_frame >= 0)
+                DebugMessage(M64MSG_INFO, "Netplay test: plugging in all controllers at the end of frame %d", plug_frame);
+        }
+        if (plug_frame >= 0 && l_frame == (unsigned int)plug_frame)
+        {
+            for (int i = 0; i < 4; ++i)
+                Controls[i].Present = 1;
+        }
+    }
 
     /* For checking the desync check against the game itself: with
      * RMG_NETPLAY_NEW_TEST_WATCH=file,address:words,... the words of RDRAM

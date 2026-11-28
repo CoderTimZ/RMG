@@ -34,6 +34,7 @@
 #include <RMG-Core/Emulation.hpp>
 #include <RMG-Core/SaveState.hpp>
 #include <RMG-Core/Settings.hpp>
+#include <RMG-Core/NetplayNew.hpp>
 #include <RMG-Core/Netplay.hpp>
 #include <RMG-Core/Cheats.hpp>
 #include <RMG-Core/Video.hpp>
@@ -507,6 +508,13 @@ static std::string string_from_const_char(const char* str)
     return string;
 }
 
+// returns whether a game of the new netplay is running: the core's
+// Controls[] holds the session's ports then, which the plugin mustn't change
+static bool is_netplay_new_game(void)
+{
+    return CoreHasNetplayNew() && (CoreIsEmulationRunning() || CoreIsEmulationPaused());
+}
+
 static void open_controller_automatic(int index, InputProfile* profile, SDL_JoystickID* joysticks, int joysticksCount)
 {
     bool foundJoystick = false;
@@ -586,8 +594,9 @@ static void open_controller_automatic(int index, InputProfile* profile, SDL_Joys
             profile->PluggedIn = false;
 
             // only override present in core
-            // when we have the control info
-            if (l_HasControlInfo)
+            // when we have the control info,
+            // and not during a game of the new netplay
+            if (l_HasControlInfo && !is_netplay_new_game())
             {
                 l_ControlInfo.Controls[index].Present = 0;
             }
@@ -1280,8 +1289,9 @@ EXPORT m64p_error CALL PluginConfigWithRomConfig(void* parent, int romConfig, Co
     // reload settings
     load_settings();
 
-    // apply profiles when we're not in netplay
-    if (!CoreHasInitNetplay())
+    // apply profiles when we're not in netplay,
+    // neither the old one nor the new one
+    if (!CoreHasInitNetplay() && !CoreHasNetplayNew())
     {
         apply_controller_profiles();
     }
