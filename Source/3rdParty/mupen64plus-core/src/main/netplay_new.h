@@ -26,8 +26,9 @@
  * the local controllers once per frame, answers controller reads with the
  * session's input, and routes the data every player has to share through
  * the frontend before emulation starts. It also hashes every frame for
- * desync detection, saves and restores the machine for rollback, and hands
- * the execution plugin's messages over.
+ * desync detection (and after a desync, logs the hash's parts and saves the
+ * machine's state when the session asks), saves and restores the machine
+ * for rollback, and hands the execution plugin's messages over.
  *
  * This is separate from netplay.c, the server-based netplay. */
 

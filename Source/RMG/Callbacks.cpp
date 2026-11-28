@@ -8,6 +8,7 @@
  *  along with this program. If not, see <https://www.gnu.org/licenses/>.
  */
 #include "Callbacks.hpp"
+#include "LogFile.hpp"
 
 #include <RMG-Core/Settings.hpp>
 
@@ -49,7 +50,10 @@ bool CoreCallbacks::Init(void)
     this->LoadSettings();
 
     l_CoreCallbacks = this;
-    
+
+    // (before the callbacks, which pass on the messages from starting up)
+    LogFileOpen();
+
     if (!CoreSetupCallbacks(this->coreDebugCallback, this->coreStateCallback))
     {
         return false;
@@ -65,6 +69,8 @@ void CoreCallbacks::Stop(void)
 
     this->killTimer(this->callbackTimerId);
     this->callbackTimerId = -1;
+
+    LogFileClose();
 }
 
 void CoreCallbacks::LoadSettings(void)
@@ -99,8 +105,16 @@ void CoreCallbacks::coreDebugCallback(CoreDebugMessageType type, std::string con
         return;
     }
 
+    QString contextString = QString::fromStdString(context);
+    QString messageString = QString::fromStdString(message);
+
+    // also into this run's log file, as the log window shows it
+    static const char* levels[] = {"", "[ERROR]   ", "[WARNING] ", "[INFO]    ", "[STATUS]  ", "[VERBOSE] "};
+    int level = static_cast<int>(type);
+    LogFileWrite(contextString + (level >= 1 && level <= 5 ? levels[level] : "") + messageString);
+
     l_CallbackMessagesMutex.lock();
-    l_CallbackMessages.append({type, QString::fromStdString(context), QString::fromStdString(message)});
+    l_CallbackMessages.append({type, contextString, messageString, QTime::currentTime()});
     l_CallbackMessagesMutex.unlock();
 }
 

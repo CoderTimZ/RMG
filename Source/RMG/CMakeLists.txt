@@ -82,6 +82,7 @@ set(RMG_SOURCES
     Utilities/QtMessageBox.cpp
     OnScreenDisplay.cpp
     Callbacks.cpp
+    LogFile.cpp
     VidExt.cpp
     main.cpp
 )

@@ -69,8 +69,25 @@ struct Machine
     int authorityChanges = 0;
     std::atomic<int> pausedEvents{0};
     std::atomic<int> desyncEvents{0};
-    // pretend this machine's game drifts apart at this frame (0: it doesn't)
+    std::atomic<int> resyncEvents{0};
+    // pretend this machine's game is different for this one frame (0: it isn't)
     unsigned desyncAt = 0;
+    // pretend this machine's game drifts apart for good from this frame on (0: it doesn't)
+    unsigned desyncFrom = 0;
+    // desync diagnostics, as the stand-in core got them: the frames whose
+    // hash parts it logged, and the state dumps it saved (every frame asked
+    // for, how often, and the last one: its frame, file and state)
+    std::vector<int> partsLogged;
+    std::set<unsigned> dumpFrames;
+    unsigned dumpSaves = 0;
+    unsigned dumpFrame = 0;
+    std::string dumpPath;
+    uint64_t dumpState = 0;
+    // the state at the end of each frame (in the end, after re-runs)
+    std::vector<uint64_t> stateAt;
+    // who wrote the host's stream, as this machine saw it at the end of each frame
+    std::vector<uint8_t> hostStreamBy;
+    std::atomic<int> logEvents{0};
     // pak switches as the core gets them: (frame fetched, port, pak)
     std::vector<std::array<int, 3>> paks;
     // rollback, as the stand-in core saw it
@@ -235,6 +252,8 @@ static void emulate(Machine& m, bool isHost, InputFunction inputOf)
 
     m.seen.assign(Frames, {NotRead, NotRead, NotRead, NotRead});
     m.delivered.assign(Frames, {});
+    m.stateAt.assign(Frames, 0);
+    m.hostStreamBy.assign(Frames, NoPlayer);
     uint8_t lastAuthority = NoPlayer;
     m.speaker = cb->speaker(cb->context) != 0;
 
@@ -291,6 +310,19 @@ static void emulate(Machine& m, bool isHost, InputFunction inputOf)
             m.deepest = std::max(m.deepest, frame - unsigned(target));
             frame = unsigned(target);
             return true;
+        }
+
+        // like the core: the hash parts of the frames the session asks for,
+        // once this machine has a final hash for them (it hashes every frame
+        // at its end here)
+        for (int f; (f = cb->log_hash_parts(cb->context, std::min(frame, confirmed))) >= 0;)
+        {
+            if (unsigned(f) >= std::min(frame, confirmed))
+            {
+                std::printf("  [%s] FAIL: asked to log the hash parts of frame %d, which isn't final here\n", m.label, f);
+                m.ok = false;
+            }
+            m.partsLogged.push_back(f);
         }
 
         // the newest snapshot of a final frame is as far back as a rollback goes
@@ -457,11 +489,13 @@ static void emulate(Machine& m, bool isHost, InputFunction inputOf)
         {
             state = (state ^ m.seen[frame][port]) * 0x100000001b3ull;
         }
-        if (m.desyncAt != 0 && frame == m.desyncAt)
+        // (only the hash reported for that frame differs, not the state carried into the next)
+        uint64_t hash = state;
+        if ((m.desyncAt != 0 && frame == m.desyncAt) || (m.desyncFrom != 0 && frame >= m.desyncFrom))
         {
-            state ^= 1;
+            hash ^= 1;
         }
-        cb->frame_hash(cb->context, frame, state, frame);
+        cb->frame_hash(cb->context, frame, hash, frame);
 
         int r = cb->frame_end(cb->context, frame, m.busyUs, 1000000 / 60, rerun ? M64P_NETPLAY_NEW_RERUN : 0);
         if (r < 0)
@@ -470,6 +504,19 @@ static void emulate(Machine& m, bool isHost, InputFunction inputOf)
             m.ok = false;
             return;
         }
+
+        // like the core: the state at the end of the frame, if the session
+        // wants it (the core saves it a moment later, at a safe point)
+        m.stateAt[frame] = state;
+        if (const char* path = cb->state_dump_path(cb->context, frame))
+        {
+            m.dumpFrames.insert(frame);
+            m.dumpSaves++;
+            m.dumpFrame = frame;
+            m.dumpPath  = path;
+            m.dumpState = state;
+        }
+
         if (!rerun)
         {
             m.caughtUp += (r & M64P_NETPLAY_NEW_SKIP_LIMITER) ? 1 : 0;
@@ -480,6 +527,7 @@ static void emulate(Machine& m, bool isHost, InputFunction inputOf)
             auto it = info.inputBy.find(HostPlayer);
             if (it != info.inputBy.end())
             {
+                m.hostStreamBy[frame] = it->second;
                 m.authoritiesSeen.insert(it->second);
                 if (lastAuthority != NoPlayer && it->second != lastAuthority)
                 {
@@ -519,7 +567,10 @@ struct Scenario
     unsigned playerBusyUs = 3000;
     InputFunction inputOf;
     unsigned playerLeavesAt = 0;
+    // the spectator's game is different for one frame (and then the same again)
     unsigned spectatorDesyncsAt = 0;
+    // the spectator's game drifts apart for good from this frame on
+    unsigned spectatorDesyncsFrom = 0;
     // RMG_NETPLAY_NEW_DELAY_MS for this scenario (0: none)
     unsigned delayMs = 0;
     // the execution plugin every machine has (none: empty)
@@ -580,6 +631,14 @@ static bool run(const Scenario& scenario)
                 m.desyncEvents++;
                 std::printf("  [%s] desync: %s\n", m.label, event.text.c_str());
                 break;
+            case EventType::Resync:
+                m.resyncEvents++;
+                std::printf("  [%s] back in sync: %s\n", m.label, event.text.c_str());
+                break;
+            case EventType::Log:
+                m.logEvents++;
+                std::printf("  [%s] log: %s\n", m.label, event.text.c_str());
+                break;
             case EventType::Message:
             case EventType::GameEnded:
                 std::printf("  [%s] %s\n", m.label, event.text.c_str());
@@ -592,6 +651,11 @@ static bool run(const Scenario& scenario)
     make(host);
     make(player);
     make(spectator);
+    // (the stand-in core writes no files)
+    for (Machine* m : {&host, &player, &spectator})
+    {
+        m->session->SetStateDumpDirectory("Log");
+    }
 
     std::string error;
     LocalInfo info{"Host", "v1", "rsp", "gfx", scenario.hostExecutionPlugin, ""};
@@ -615,7 +679,9 @@ static bool run(const Scenario& scenario)
         return false;
     }
 
-    for (int i = 0; i < 300 && host.session->GetInfo().players.size() < 3; i++)
+    // (with a test delay, a guest learns its id a moment after the host has it)
+    for (int i = 0; i < 300 && (host.session->GetInfo().players.size() < 3 || player.session->GetInfo().myId == NoPlayer ||
+                                spectator.session->GetInfo().myId == NoPlayer); i++)
     {
         std::this_thread::sleep_for(10ms);
     }
@@ -635,7 +701,8 @@ static bool run(const Scenario& scenario)
         m->largeMessages = scenario.largeMessages;
     }
     player.busyUs = scenario.playerBusyUs;
-    spectator.desyncAt = scenario.spectatorDesyncsAt;
+    spectator.desyncAt   = scenario.spectatorDesyncsAt;
+    spectator.desyncFrom = scenario.spectatorDesyncsFrom;
 
     player.session->SetHasGame(true, info);
     spectator.session->SetHasGame(true, info);
@@ -871,20 +938,105 @@ static bool run(const Scenario& scenario)
     // the host compared everyone's game with its own
     {
         SessionInfo info = host.session->GetInfo();
-        if (scenario.spectatorDesyncsAt == 0 && !info.desyncs.empty())
+        if (scenario.spectatorDesyncsAt == 0 && scenario.spectatorDesyncsFrom == 0 &&
+            (!info.desyncs.empty() || host.desyncEvents != 0))
         {
             std::printf("  FAIL: the host reported a desync that didn't happen\n");
             ok = false;
         }
-        if (scenario.spectatorDesyncsAt != 0)
+        // everyone hears of each time the spectator's game drifts apart and
+        // comes back together; at the end it's apart only if it drifted for good
+        int apart    = (scenario.spectatorDesyncsAt != 0) + (scenario.spectatorDesyncsFrom != 0);
+        int together = scenario.spectatorDesyncsAt != 0;
+        for (Machine* m : {&host, &player, &spectator})
         {
-            auto it = info.desyncs.find(spectator.id);
-            if (it == info.desyncs.end() || it->second != scenario.spectatorDesyncsAt || info.desyncs.size() != 1 ||
-                player.desyncEvents == 0 || spectator.desyncEvents == 0)
+            if (m->desyncEvents != apart || m->resyncEvents != together)
             {
-                std::printf("  FAIL: the spectator's desync at frame %u wasn't reported right\n", scenario.spectatorDesyncsAt);
+                std::printf("  FAIL: [%s] heard of %d desyncs and %d returns, not %d and %d\n", m->label,
+                            m->desyncEvents.load(), m->resyncEvents.load(), apart, together);
                 ok = false;
             }
+        }
+        if (scenario.spectatorDesyncsFrom != 0)
+        {
+            auto it = info.desyncs.find(spectator.id);
+            if (it == info.desyncs.end() || it->second != scenario.spectatorDesyncsFrom || info.desyncs.size() != 1)
+            {
+                std::printf("  FAIL: the spectator's desync from frame %u wasn't kept (%zu desyncs shown", scenario.spectatorDesyncsFrom, info.desyncs.size());
+                for (auto& [who, at] : info.desyncs)
+                {
+                    std::printf(", player %u at %u", unsigned(who), unsigned(at));
+                }
+                std::printf(")\n");
+                ok = false;
+            }
+        }
+        else if (!info.desyncs.empty())
+        {
+            std::printf("  FAIL: a desync that healed is still shown\n");
+            ok = false;
+        }
+    }
+
+    // Desync diagnostics: every machine logged the hash parts of each frame
+    // where the spectator's game drifted apart (not where it came back), and
+    // after the first desync saved its state once, at the end of the same
+    // frame as everyone else, from the final run of that frame
+    {
+        std::vector<int> drifts;
+        for (unsigned f : {scenario.spectatorDesyncsAt, scenario.spectatorDesyncsFrom})
+        {
+            if (f != 0)
+            {
+                drifts.push_back(int(f));
+            }
+        }
+        std::vector<Machine*> machines = {&host, &spectator};
+        if (scenario.playerLeavesAt == 0)
+        {
+            machines.push_back(&player);
+        }
+        for (Machine* m : machines)
+        {
+            if (m->partsLogged != drifts)
+            {
+                std::printf("  FAIL: [%s] logged the hash parts of %zu frames, not of the %zu where a game drifted apart\n",
+                            m->label, m->partsLogged.size(), drifts.size());
+                ok = false;
+            }
+            if (drifts.empty())
+            {
+                if (m->dumpSaves != 0)
+                {
+                    std::printf("  FAIL: [%s] saved its state without a desync\n", m->label);
+                    ok = false;
+                }
+                continue;
+            }
+            std::string name = m == &host ? "Host" : m == &player ? "Player" : "Watcher";
+            std::string ending = "-frame" + std::to_string(host.dumpFrame) + "-" + name + ".st";
+            if (m->dumpFrames.size() != 1 || m->dumpFrame != host.dumpFrame || m->dumpFrame <= unsigned(drifts[0]))
+            {
+                std::printf("  FAIL: [%s] saved its state at the end of %zu frames (the last %u), not once after frame %d, like the host (%u)\n",
+                            m->label, m->dumpFrames.size(), m->dumpFrame, drifts[0], host.dumpFrame);
+                ok = false;
+            }
+            else if (m->dumpState != m->stateAt[m->dumpFrame] || m->dumpState != host.stateAt[m->dumpFrame])
+            {
+                std::printf("  FAIL: [%s] the state it saved last isn't the one frame %u ended with\n", m->label, m->dumpFrame);
+                ok = false;
+            }
+            else if (m->dumpPath.rfind("Log/RMG-desync-", 0) != 0 || m->dumpPath.size() < ending.size() ||
+                     m->dumpPath.compare(m->dumpPath.size() - ending.size(), ending.size(), ending) != 0)
+            {
+                std::printf("  FAIL: [%s] the state's file is %s\n", m->label, m->dumpPath.c_str());
+                ok = false;
+            }
+        }
+        if (!drifts.empty())
+        {
+            std::printf("  state dumps at the end of frame %u, saved by the host %u, the player %u and the spectator %u times (more: a rollback ran it again)\n",
+                        host.dumpFrame, host.dumpSaves, player.dumpSaves, spectator.dumpSaves);
         }
     }
 
@@ -962,9 +1114,10 @@ int main()
     // The host pauses the game for a moment in the middle.
     {
         Scenario s;
-        s.name = "Lockstep, with a pause and the spectator desyncing at frame 500";
+        s.name = "Lockstep, with a pause, and the spectator apart at frame 500 only, then for good from 700";
         s.port = 47123;
-        s.spectatorDesyncsAt = 500;
+        s.spectatorDesyncsAt   = 500;
+        s.spectatorDesyncsFrom = 700;
         s.during = [](Machine& host, Machine&, Machine&) {
             std::this_thread::sleep_for(5s);
             host.session->SetPaused(true);
@@ -1005,7 +1158,8 @@ int main()
     // look around with the C buttons, which Mario Golf's mask ignores.
     {
         Scenario s;
-        s.name = "Golf, taking turns";
+        s.name = "Golf, taking turns, and the spectator apart at frame 150 only";
+        s.spectatorDesyncsAt = 150;
         s.port = 47124;
         s.internalName = "MarioGolf64";
         s.mode = Mode::Golf;
@@ -1048,7 +1202,8 @@ int main()
     // to Lockstep in the middle of the game.
     {
         Scenario s;
-        s.name = "Authority (the player), then Lockstep";
+        s.name = "Authority (the player), then Lockstep, and the spectator apart at frame 150 only";
+        s.spectatorDesyncsAt = 150;
         s.port = 47125;
         s.mode = Mode::Authority;
         s.playerIsAuthority = true;
@@ -1060,6 +1215,13 @@ int main()
             if (host.authoritiesSeen.count(player.id) == 0 || host.authoritiesSeen.count(HostPlayer) == 0)
             {
                 std::printf("  FAIL: the host's input wasn't written by the player and then the host\n");
+                return false;
+            }
+            // the state dump mark goes into the host's stream, which the player writes then
+            if (host.hostStreamBy[host.dumpFrame] != player.id)
+            {
+                std::printf("  FAIL: the player didn't write the host's stream at frame %u, which has the state dump mark\n",
+                            host.dumpFrame);
                 return false;
             }
             return true;
@@ -1202,7 +1364,8 @@ int main()
     // makes some guesses wrong. The host pauses in the middle.
     {
         Scenario s;
-        s.name = "Rollback at lag 0, with a pause";
+        s.name = "Rollback at lag 0, with a pause, and the spectator apart at frame 300 only";
+        s.spectatorDesyncsAt = 300;
         s.port = 47129;
         s.mode = Mode::Rollback;
         s.hostLag = 0;
@@ -1229,7 +1392,8 @@ int main()
     // lag: the lag covers what guessing doesn't (RollbackHide frames)
     {
         Scenario s;
-        s.name = "Rollback with 25 ms of delay each way and the automatic lag";
+        s.name = "Rollback with 25 ms of delay each way and the automatic lag, and the spectator apart from frame 400";
+        s.spectatorDesyncsFrom = 400;
         s.port = 47130;
         s.mode = Mode::Rollback;
         s.autoLag = true;

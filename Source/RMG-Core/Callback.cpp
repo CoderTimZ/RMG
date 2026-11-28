@@ -13,6 +13,10 @@
 #include "Library.hpp"
 
 #include <iostream>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <ctime>
 
 //
 // Local Structs
@@ -53,7 +57,24 @@ void CoreDebugCallback(void* context, int level, const char* message)
 
     if (l_PrintCallbacks)
     {
-        std::cout << contextString << messageString << std::endl;
+        // the local date and time to the millisecond, with the offset from UTC
+        // (2026-11-28 14:03:07.412-08:00), to line the output up with a recording
+        auto now = std::chrono::system_clock::now();
+        std::time_t seconds = std::chrono::system_clock::to_time_t(now);
+        int milliseconds = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count() % 1000);
+        std::tm local = *std::localtime(&seconds);
+        // the local fields read as if they were UTC, minus the real time, is the offset
+        std::tm asUtc = local;
+#ifdef _WIN32
+        long offset = static_cast<long>(_mkgmtime(&asUtc) - seconds) / 60;
+#else
+        long offset = static_cast<long>(timegm(&asUtc) - seconds) / 60;
+#endif // _WIN32
+        char time[40];
+        std::snprintf(time, sizeof(time), "%04d-%02d-%02d %02d:%02d:%02d.%03d%c%02ld:%02ld ",
+                      local.tm_year + 1900, local.tm_mon + 1, local.tm_mday, local.tm_hour, local.tm_min,
+                      local.tm_sec, milliseconds, offset < 0 ? '-' : '+', std::labs(offset) / 60, std::labs(offset) % 60);
+        std::cout << time << contextString << messageString << std::endl;
     }
 
     // convert string encoding accordingly

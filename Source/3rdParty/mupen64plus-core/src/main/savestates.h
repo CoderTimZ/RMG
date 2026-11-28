@@ -58,6 +58,12 @@ size_t savestates_rollback_size(void);
 void savestates_rollback_save(unsigned char* buffer);
 void savestates_rollback_load(unsigned char* buffer);
 
+/* For the new netplay's desync diagnostics: saves the machine to an m64p
+ * savestate file now, as a savestate slot is saved (the file is written in
+ * the background), but without moving on to the next slot. Returns 0 if it
+ * couldn't. */
+int savestates_save_m64p_file(const char* filepath);
+
 void savestates_select_slot(unsigned int s);
 unsigned int savestates_get_slot(void);
 void savestates_set_autoinc_slot(int b);

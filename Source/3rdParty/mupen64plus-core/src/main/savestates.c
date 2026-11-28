@@ -1629,6 +1629,10 @@ static void savestates_save_m64p_work(struct work_struct *work)
     {
         main_message(M64MSG_STATUS, OSD_BOTTOM_LEFT, "Could not open state file: %s", save->filepath);
         free(save->data);
+        free(save->filepath);
+        free(save);
+        /* (or the next save would wait for the lock forever) */
+        SDL_UnlockMutex(savestates_lock);
         StateChanged(M64CORE_STATE_SAVECOMPLETE, 0);
         return;
     }
@@ -1639,6 +1643,9 @@ static void savestates_save_m64p_work(struct work_struct *work)
         main_message(M64MSG_STATUS, OSD_BOTTOM_LEFT, "Could not write data to state file: %s", save->filepath);
         gzclose(f);
         free(save->data);
+        free(save->filepath);
+        free(save);
+        SDL_UnlockMutex(savestates_lock);
         StateChanged(M64CORE_STATE_SAVECOMPLETE, 0);
         return;
     }
@@ -1655,7 +1662,7 @@ static void savestates_save_m64p_work(struct work_struct *work)
 
 static void savestates_write_m64p(const struct device* dev, char* curr, const char* queue, int rollback);
 
-static int savestates_save_m64p(const struct device* dev, char *filepath)
+static int savestates_save_m64p(const struct device* dev, const char *filepath, int next_slot)
 {
     char queue[1024];
 
@@ -1671,9 +1678,11 @@ static int savestates_save_m64p(const struct device* dev, char *filepath)
 
     save->filepath = strdup(filepath);
 
-    if(autoinc_save_slot)
+    if(next_slot && autoinc_save_slot)
         savestates_inc_slot();
 
+    /* (zeroed past the end of the queue, so two states of the same machine compare equal) */
+    memset(queue, 0, sizeof(queue));
     save_eventqueue_infos(&dev->r4300.cp0, queue);
 
     // Allocate memory for the save state data
@@ -2102,6 +2111,11 @@ void savestates_rollback_load(unsigned char* buffer)
                           (unsigned char*)queue + M64P_QUEUE_SIZE + 4, &rollback);
 }
 
+int savestates_save_m64p_file(const char* filepath)
+{
+    return savestates_save_m64p(&g_dev, filepath, 0);
+}
+
 static int savestates_save_pj64(const struct device* dev,
                                 char *filepath, void *handle,
                                 int (*write_func)(void *, const void *, size_t))
@@ -2368,7 +2382,7 @@ int savestates_save(void)
     {
         switch (type)
         {
-            case savestates_type_m64p: ret = savestates_save_m64p(dev, filepath); break;
+            case savestates_type_m64p: ret = savestates_save_m64p(dev, filepath, 1); break;
             case savestates_type_pj64_zip: ret = savestates_save_pj64_zip(dev, filepath); break;
             case savestates_type_pj64_unc: ret = savestates_save_pj64_unc(dev, filepath); break;
             default: ret = 0; StateChanged(M64CORE_STATE_SAVECOMPLETE, ret); break;

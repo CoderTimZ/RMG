@@ -41,7 +41,8 @@ void LogDialog::AddMessages(const QList<CoreCallbackMessage>& messages)
 
     for (const auto& message : messages)
     {
-        text = message.Context;
+        // the time to the millisecond, to line the log up with a recording
+        text = message.Time.toString("HH:mm:ss.zzz") + " " + message.Context;
 
         switch (message.Type)
         {

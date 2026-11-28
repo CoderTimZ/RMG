@@ -10,6 +10,7 @@
 #include "NetplaySessionWindow.hpp"
 
 #include "Utilities/QtMessageBox.hpp"
+#include "LogFile.hpp"
 
 #include <RMG-Core/CachedRomHeaderAndSettings.hpp>
 #include <RMG-Core/Cheats.hpp>
@@ -466,6 +467,8 @@ void NetplaySessionWindow::handleEvent(const NetplayNew::Event& event)
         }
 
         CoreSetNetplayCheats(cheats);
+        // (next to the log file, which says where it saved one)
+        this->session->SetStateDumpDirectory(LogFileDirectory().toStdString());
         if (!CoreSetNetplayNewCallbacks(this->session->GetCallbacks()))
         {
             this->log("Couldn't attach the session to the emulator");
@@ -501,12 +504,21 @@ void NetplaySessionWindow::handleEvent(const NetplayNew::Event& event)
         emit this->ShowMessage("Netplay desync: " + text);
         break;
 
+    case NetplayNew::EventType::Resync:
+        this->log("Back in sync: " + text);
+        emit this->ShowMessage("Netplay: " + text);
+        break;
+
     case NetplayNew::EventType::Message:
         this->log(text);
         if (this->session->GetInfo().playing)
         {
             emit this->ShowMessage("Netplay: " + text);
         }
+        break;
+
+    case NetplayNew::EventType::Log:
+        this->log(text);
         break;
 
     case NetplayNew::EventType::Ended:
@@ -848,8 +860,10 @@ void NetplaySessionWindow::refresh(void)
 
 void NetplaySessionWindow::log(QString message)
 {
-    this->logList->addItem(QDateTime::currentDateTime().toString("HH:mm:ss") + "  " + message);
+    // the time to the millisecond, to line the log up with a recording
+    this->logList->addItem(QDateTime::currentDateTime().toString("HH:mm:ss.zzz") + "  " + message);
     this->logList->scrollToBottom();
+    LogFileWrite("[NETPLAY] " + message);
 
 #ifdef NETPLAY_NEW_TESTS
     // (tests, see SetAutoStart: the log is read from the output)

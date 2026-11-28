@@ -12,10 +12,12 @@
 #include <RMG-Core/m64p/api/m64p_plugin.h>
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <climits>
 #include <cmath>
 #include <cstring>
+#include <ctime>
 
 using namespace NetplayNew;
 
@@ -61,9 +63,11 @@ enum MessageType : uint8_t
     MsgPause,
     // input channel, guest -> host: u32 first frame, u8 count, count * u64 state hash
     MsgHashes,
-    // host -> all: u8 player, u32 frame; the player's game drifted apart from the host's
+    // host -> all: u8 player, u32 frame, u8 apart; the player's game drifted
+    // apart from the host's at that frame (apart 1), or is the same again (0)
     MsgDesync,
-    // owner -> (host ->) authority: u8 stream, u8 port index, u8 event; for the
+    // owner -> (host ->) authority: u8 stream, u8 port index, u8 event (a pak
+    // switch, or from the host the state dump mark, see DumpMark); for the
     // authority to put into the next frame it writes (an authority that just
     // handed the stream over sends it back to the host, which passes it on)
     MsgEvent,
@@ -82,6 +86,16 @@ enum MessageType : uint8_t
     // everyone (frames carry only its number), before the number goes anywhere
     MsgMessageBody,
 };
+
+// The top bit of a frame's event on the stream's first port: the host asks
+// every machine to save its state at the end of this frame, after the game's
+// first desync. It's the earliest frame nobody has run yet (nobody runs a
+// frame before the frame has arrived, except as a guess, which never has
+// the mark), so every machine sees it on the same frame, and the dumps can
+// be compared. The bits below it are a pak switch (pak values are small).
+// It goes to a stream's authority like a pak switch (MsgEvent), in the
+// stream execution plugin messages use (see MessageStreamLocked).
+constexpr uint8_t DumpMark = 0x80;
 
 // the most message bytes an authority puts into one frame (more wait for the
 // next); a message as big as a plugin may send goes into a frame by itself
@@ -188,6 +202,8 @@ Session::Session(EventHandler handler) : handler(std::move(handler))
     this->callbacks.send_message    = &Session::CoreSendPluginMessage;
     this->callbacks.get_message     = &Session::CoreGetPluginMessage;
     this->callbacks.speaker         = &Session::CoreSpeaker;
+    this->callbacks.log_hash_parts  = &Session::CoreLogHashParts;
+    this->callbacks.state_dump_path = &Session::CoreStateDumpPath;
     std::memset(this->portTable, 0, sizeof(this->portTable));
 }
 
@@ -798,6 +814,7 @@ const m64p_netplay_new_callbacks* Session::GetCallbacks(void)
 
 void Session::GameStopped(void)
 {
+    std::vector<Event> events;
     {
         std::lock_guard<std::mutex> lock(this->mutex);
         if (!this->info.playing)
@@ -823,14 +840,21 @@ void Session::GameStopped(void)
             }
         }
 
-        this->EndGameLocked();
+        this->EndGameLocked(events);
         if (this->info.isHost)
         {
             this->BroadcastLocked(this->BuildStateLocked());
         }
     }
     this->condition.notify_all();
-    this->Emit(EventType::StateChanged);
+    events.push_back({EventType::StateChanged, "", {}});
+    this->Emit(events);
+}
+
+void Session::SetStateDumpDirectory(const std::string& directory)
+{
+    std::lock_guard<std::mutex> lock(this->mutex);
+    this->dumpDirectory = directory;
 }
 
 //
@@ -875,7 +899,7 @@ void Session::OnDisconnected(PeerId peer)
         {
             // lost the host (or never reached it)
             this->ended = true;
-            this->EndGameLocked();
+            this->EndGameLocked(events);
             events.push_back({EventType::Ended,
                               this->info.connected ? "Lost the connection to the host" : "Couldn't connect to the host", {}});
         }
@@ -1109,7 +1133,7 @@ void Session::HandleHostMessage(PeerId peer, uint8_t type, PacketReader& reader,
             PacketWriter message;
             message.U8(MsgGameEnded).String(reason);
             this->BroadcastLocked(message.Data());
-            this->EndGameLocked();
+            this->EndGameLocked(events);
             this->BroadcastLocked(this->BuildStateLocked());
             events.push_back({EventType::GameEnded, reason, {}});
             events.push_back({EventType::StateChanged, "", {}});
@@ -1322,7 +1346,7 @@ void Session::HandleGuestMessage(uint8_t type, PacketReader& reader, std::vector
         std::string reason = reader.String();
         if (this->info.playing)
         {
-            this->EndGameLocked();
+            this->EndGameLocked(events);
             events.push_back({EventType::GameEnded, reason, {}});
         }
         break;
@@ -1330,7 +1354,7 @@ void Session::HandleGuestMessage(uint8_t type, PacketReader& reader, std::vector
 
     case MsgEnd:
         this->ended = true;
-        this->EndGameLocked();
+        this->EndGameLocked(events);
         events.push_back({EventType::Ended, reader.String(), {}});
         break;
 
@@ -1417,11 +1441,25 @@ void Session::HandleGuestMessage(uint8_t type, PacketReader& reader, std::vector
     {
         uint8_t player = reader.U8();
         uint32_t frame = reader.U32();
-        if (this->info.playing && this->info.desyncs.count(player) == 0)
+        bool apart     = reader.U8() != 0;
+        if (this->info.playing && apart != (this->info.desyncs.count(player) != 0))
         {
-            this->info.desyncs[player] = frame;
             std::string who = player == this->info.myId ? std::string("Your game") : this->PlayerNameLocked(player) + "'s game";
-            events.push_back({EventType::Desync, who + " drifted apart from the host's at frame " + std::to_string(frame), {}});
+            if (apart)
+            {
+                this->info.desyncs[player] = frame;
+                events.push_back({EventType::Desync, who + " drifted apart from the host's at frame " + std::to_string(frame), {}});
+                // every machine logs its hash's parts for that frame, to compare
+                if (std::find(this->partsToLog.begin(), this->partsToLog.end(), frame) == this->partsToLog.end())
+                {
+                    this->partsToLog.push_back(frame);
+                }
+            }
+            else
+            {
+                this->info.desyncs.erase(player);
+                events.push_back({EventType::Resync, who + " is the same as the host's again at frame " + std::to_string(frame), {}});
+            }
             events.push_back({EventType::StateChanged, "", {}});
         }
         break;
@@ -1680,8 +1718,11 @@ void Session::HandleHashes(PeerId peer, PacketReader& reader)
 
 void Session::CompareHashLocked(uint8_t player, uint32_t frame, uint64_t hash, std::vector<Event>& events)
 {
-    // the host compares everyone's game with its own, once per player
-    if (this->info.desyncs.count(player) != 0)
+    // the host compares everyone's game with its own, frame after frame, and
+    // tells everyone whenever a player's drifts apart or comes back together
+    // (a difference only in memory the game overwrites soon heals by itself)
+    auto last = this->lastCompared.find(player);
+    if (last != this->lastCompared.end() && frame <= last->second)
     {
         return;
     }
@@ -1699,18 +1740,36 @@ void Session::CompareHashLocked(uint8_t player, uint32_t frame, uint64_t hash, s
         return;
     }
 
-    if (mine->second == hash)
+    this->lastCompared[player] = frame;
+    bool apart = mine->second != hash;
+    if (apart == (this->info.desyncs.count(player) != 0))
     {
         return;
     }
 
-    this->info.desyncs[player] = frame;
+    if (apart)
+    {
+        this->info.desyncs[player] = frame;
+        events.push_back({EventType::Desync, this->PlayerNameLocked(player) + "'s game drifted apart from yours at frame " +
+                                                 std::to_string(frame), {}});
+        // the hash's parts for that frame go into every machine's log (the
+        // others' once the message below arrives), and the first desync of
+        // the game has every machine save its state
+        if (std::find(this->partsToLog.begin(), this->partsToLog.end(), frame) == this->partsToLog.end())
+        {
+            this->partsToLog.push_back(frame);
+        }
+        this->RequestDumpLocked();
+    }
+    else
+    {
+        this->info.desyncs.erase(player);
+        events.push_back({EventType::Resync, this->PlayerNameLocked(player) + "'s game is the same as yours again at frame " +
+                                                 std::to_string(frame), {}});
+    }
     PacketWriter message;
-    message.U8(MsgDesync).U8(player).U32(frame);
+    message.U8(MsgDesync).U8(player).U32(frame).U8(apart ? 1 : 0);
     this->BroadcastLocked(message.Data());
-
-    events.push_back({EventType::Desync, this->PlayerNameLocked(player) + "'s game drifted apart from yours at frame " +
-                                             std::to_string(frame), {}});
     events.push_back({EventType::StateChanged, "", {}});
 }
 
@@ -1888,7 +1947,15 @@ void Session::StartGameLocked(Mode mode, const uint8_t owners[4], const std::map
     this->myHashes.clear();
     this->otherHashes.clear();
     this->hashesSentThrough = 0;
+    this->lastCompared.clear();
     this->info.desyncs.clear();
+    this->partsToLog.clear();
+    this->dumpRequested = false;
+    this->dumpFrame     = -1;
+    this->dumpRuns      = 0;
+    this->dumpSaved     = false;
+    this->dumpFinal     = false;
+    this->dumpPath.clear();
     this->snapshots.clear();
     this->mismatch = -1;
     this->provisionalHashes.clear();
@@ -1923,8 +1990,17 @@ void Session::StartGameLocked(Mode mode, const uint8_t owners[4], const std::map
     }
 }
 
-void Session::EndGameLocked(void)
+void Session::EndGameLocked(std::vector<Event>& events)
 {
+    // a state dump whose frame never became final here (the game ended
+    // first) is kept, but may be from a run that guessed wrong
+    if (this->gameRunning && this->dumpFrame >= 0 && !this->dumpFinal)
+    {
+        events.push_back({EventType::Log, "The game ended before frame " + std::to_string(this->dumpFrame) +
+                                              " was final here, so the state saved to " + this->dumpPath +
+                                              " may not be the final one", {}});
+    }
+
     this->gameRunning  = false;
     this->info.playing = false;
     this->info.paused  = false;
@@ -2211,6 +2287,12 @@ void Session::WriteAuthoredLocked(Stream& stream, int64_t throughFrame)
                 stream.pendingEvents[k].pop_front();
             }
         }
+        // the state dump mark, on the first port, alongside any pak switch
+        if (stream.pendingMark && !events.empty())
+        {
+            events[0] |= DumpMark;
+            stream.pendingMark = false;
+        }
         // the messages waiting, as many as fit (at least one)
         std::vector<uint32_t> messages;
         size_t bytes = 0;
@@ -2266,6 +2348,11 @@ void Session::DelegateLocked(Stream& stream, uint8_t to)
             this->RouteEventLocked(stream, k, event);
         }
     }
+    if (stream.pendingMark)
+    {
+        stream.pendingMark = false;
+        this->RouteEventLocked(stream, 0, DumpMark);
+    }
     std::deque<uint32_t> messages;
     messages.swap(stream.pendingMessages);
     for (uint32_t seq : messages)
@@ -2280,7 +2367,14 @@ void Session::RouteEventLocked(Stream& stream, size_t port, uint8_t event)
     // guests through the host (which knows who the authority is)
     if (stream.authority == this->info.myId)
     {
-        stream.pendingEvents[port].push_back(event);
+        if (event & DumpMark)
+        {
+            stream.pendingMark = true;
+        }
+        if (event & ~DumpMark)
+        {
+            stream.pendingEvents[port].push_back(static_cast<uint8_t>(event & ~DumpMark));
+        }
         return;
     }
 
@@ -2413,6 +2507,22 @@ void Session::RequeueMessagesLocked(Stream& stream)
         {
             this->RouteMessageLocked(stream, seq);
             this->info.messagesResent++;
+        }
+    }
+
+    // So may the state dump mark. A mark that turns up twice does no harm:
+    // only the game's first one counts (see StateDumpPath).
+    if (this->dumpRequested && &stream == this->MessageStreamLocked() && !stream.pendingMark)
+    {
+        size_t width = stream.ports.size();
+        bool marked  = false;
+        for (size_t f = 0; f < stream.known.size() && !marked; f++)
+        {
+            marked = stream.known[f] && (stream.events[f * width] & DumpMark);
+        }
+        if (!marked)
+        {
+            this->RouteEventLocked(stream, 0, DumpMark);
         }
     }
 }
@@ -2952,8 +3062,10 @@ int Session::GetInput(unsigned int frame, int port, m64p_netplay_new_input* inpu
 
     size_t k = std::find(stream.ports.begin(), stream.ports.end(), port) - stream.ports.begin();
     auto answer = [&](const std::vector<uint32_t>& values, const std::vector<uint8_t>& events) {
+        // (the state dump mark is for the session, see StateDumpPath)
+        uint8_t pak    = static_cast<uint8_t>(events[k] & ~DumpMark);
         input->buttons = values[k];
-        input->pak     = events[k] != 0 ? events[k] : -1;
+        input->pak     = pak != 0 ? pak : -1;
         return 1;
     };
 
@@ -3328,9 +3440,16 @@ int Session::Rollback(unsigned int nextFrame, unsigned int* confirmed, int* snap
                 stats.rollbacks++;
                 stats.framesRerun += nextFrame - to;
                 stats.deepest = std::max(stats.deepest, nextFrame - to);
+
+                // the marked frame is run again: so is its state dump
+                if (!this->dumpFinal && this->dumpFrame >= to)
+                {
+                    this->dumpSaved = false;
+                }
             }
             this->mismatch = -1;
         }
+        this->CheckDumpFinalLocked();
 
         // a frame that may be guessed needs a saved state to go back to
         if (target < 0 && this->info.mode == Mode::Rollback && this->streams.count(this->info.myId) != 0)
@@ -3451,3 +3570,138 @@ int Session::Speaker(void)
     return this->gameRunning && this->info.isHost ? 1 : 0;
 }
 
+
+//
+// Desync diagnostics
+//
+
+int Session::CoreLogHashParts(void* context, unsigned int ready)
+{
+    return static_cast<Session*>(context)->LogHashParts(ready);
+}
+
+const char* Session::CoreStateDumpPath(void* context, unsigned int frame)
+{
+    return static_cast<Session*>(context)->StateDumpPath(frame);
+}
+
+void Session::RequestDumpLocked(void)
+{
+    // (host) Once per game, however often the games drift apart and back:
+    // the mark goes into the next frame the stream's authority writes, the
+    // host's own next frame when it writes its stream
+    if (!this->info.isHost || this->dumpRequested)
+    {
+        return;
+    }
+    Stream* stream = this->MessageStreamLocked();
+    if (stream == nullptr)
+    {
+        return;
+    }
+    this->dumpRequested = true;
+    this->RouteEventLocked(*stream, 0, DumpMark);
+}
+
+bool Session::MarkedLocked(const Stream& stream, uint32_t frame)
+{
+    // a frame that wasn't final when this machine ran it has the input it ran
+    // with (a guess never has the mark); a final one has its own
+    auto used = stream.used.find(frame);
+    if (used != stream.used.end())
+    {
+        return !used->second.events.empty() && (used->second.events[0] & DumpMark) != 0;
+    }
+    return frame < stream.count && (stream.events[static_cast<size_t>(frame) * stream.ports.size()] & DumpMark) != 0;
+}
+
+void Session::CheckDumpFinalLocked(void)
+{
+    // the run of the marked frame the core saved is final once every frame
+    // up to it is, unless one of them was guessed wrong (then it's run again)
+    if (this->dumpSaved && !this->dumpFinal && this->ConfirmedLocked() > this->dumpFrame &&
+        (this->mismatch < 0 || this->mismatch > this->dumpFrame))
+    {
+        this->dumpFinal = true;
+    }
+}
+
+int Session::LogHashParts(unsigned int ready)
+{
+    std::lock_guard<std::mutex> lock(this->mutex);
+    if (!this->gameRunning)
+    {
+        this->partsToLog.clear();
+        return -1;
+    }
+    // in order; a frame this machine hasn't got a final hash for yet waits
+    if (this->partsToLog.empty() || this->partsToLog.front() >= ready)
+    {
+        return -1;
+    }
+    uint32_t frame = this->partsToLog.front();
+    this->partsToLog.pop_front();
+    return static_cast<int>(frame);
+}
+
+const char* Session::StateDumpPath(unsigned int frame)
+{
+    std::vector<Event> events;
+    const char* path = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(this->mutex);
+        Stream* stream = this->MessageStreamLocked();
+        if (this->ended || !this->gameRunning || this->dumpFinal || stream == nullptr || !this->MarkedLocked(*stream, frame))
+        {
+            return nullptr;
+        }
+
+        // Only the game's first mark counts. One on an earlier frame than
+        // the one seen so far can turn up after a rollback, when the host sent
+        // the mark again (see RequeueMessagesLocked).
+        if (this->dumpFrame >= 0 && frame > this->dumpFrame)
+        {
+            return nullptr;
+        }
+        if (frame != this->dumpFrame)
+        {
+            // named so that every machine's file of the same desync pairs up
+            // with the others' (the frame, and who saved it)
+            std::string name = this->local.name;
+            for (char& c : name)
+            {
+                if (!std::isalnum(static_cast<unsigned char>(c)) && c != '-' && c != '_')
+                {
+                    c = '_';
+                }
+            }
+            if (name.empty())
+            {
+                name = "Player" + std::to_string(this->info.myId + 1);
+            }
+            std::time_t now = std::time(nullptr);
+            char time[32] = "";
+            std::strftime(time, sizeof(time), "%Y-%m-%d_%H-%M-%S", std::localtime(&now));
+            std::string directory = this->dumpDirectory;
+            if (!directory.empty() && directory.back() != '/' && directory.back() != '\\')
+            {
+                directory += '/';
+            }
+            this->dumpFrame = frame;
+            this->dumpRuns  = 0;
+            this->dumpPath  = directory + "RMG-desync-" + time + "-frame" + std::to_string(frame) + "-" + name + ".st";
+        }
+
+        // Every run of the frame is saved, over the last one, so the file
+        // is from the final run
+        this->dumpRuns++;
+        this->dumpSaved = true;
+        this->CheckDumpFinalLocked();
+        events.push_back({EventType::Log, (this->dumpRuns == 1 ? "Saving this machine's state at the end of frame " :
+                                                                 "Saving this machine's state again (a rollback ran it again) at the end of frame ") +
+                                              std::to_string(frame) + ", to compare with the other players', to " + this->dumpPath, {}});
+        path = this->dumpPath.c_str();
+    }
+    this->Emit(events);
+    return path;
+}

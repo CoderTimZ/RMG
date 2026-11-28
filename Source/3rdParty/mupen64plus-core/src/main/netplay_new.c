@@ -197,6 +197,12 @@ static unsigned int l_written_generation[STORAGE_COUNT];
 /* frames below this were final at the last frame boundary */
 static unsigned int l_confirmed = 0;
 
+/* Desync diagnostics: the file to save the machine's state to at the next
+ * point where a savestate can be saved (NULL: none), for the end of which
+ * frame (see state_dump_path in m64p_types.h) */
+static char* l_dump_path = NULL;
+static unsigned int l_dump_frame = 0;
+
 static void free_snapshots(void);
 static void rollback_boundary(void);
 static void flush_saves(unsigned int confirmed);
@@ -233,6 +239,8 @@ static unsigned int l_snapshots_missed = 0;
 
 static void selftest_frame_end(int rerun);
 static void selftest_hash_machine(uint32_t* out);
+static void reset_history(void);
+static void log_requested_parts(void);
 
 
 void netplay_new_local_controller_begin(int controller)
@@ -418,6 +426,9 @@ void netplay_new_start(void)
     input_plugin_rumble_reset();
     l_tracked_count = 0;
     l_confirmed = 0;
+    free(l_dump_path);
+    l_dump_path = NULL;
+    reset_history();
     memset(l_storages, 0, sizeof(l_storages));
     memset(l_save_generation, 0, sizeof(l_save_generation));
     memset(l_written_generation, 0, sizeof(l_written_generation));
@@ -690,109 +701,221 @@ int netplay_new_get_input(int port, uint32_t* input, int* pak)
 /* What has to match on every machine: memory, the CP0 registers (including
  * the timers) and the RSP's memory. The CPU's other registers aren't
  * included: the dynamic recompiler keeps some of them in host registers. A
- * difference there shows up in memory within a few frames anyway. XXH3 hashes
- * the 8 MB of RDRAM in well under a millisecond. */
-static uint64_t state_hash(void)
+ * difference there shows up in memory within a few frames anyway.
+ *
+ * The hash is made of parts, for desync diagnostics: a hash of each 16 KB
+ * page of RDRAM, of the CP0 registers and of the RSP's memory, which are
+ * then hashed together. That costs no more than hashing it all in one go
+ * (XXH3 hashes the 8 MB of RDRAM in well under a millisecond). The parts of
+ * the last HISTORY_HASHES hashes are kept, with the CPU's and the RCP's
+ * registers (outside the hash, but a desync often shows in them first), so
+ * that when the session learns of a desync, every machine can log the parts
+ * of that frame, and comparing two players' logs shows which memory differs
+ * (see log_requested_parts). */
+#define HASH_PAGE_SIZE 0x4000
+#define HASH_PAGES (RDRAM_MAX_SIZE / HASH_PAGE_SIZE)
+#define HISTORY_HASHES 128
+/* the pages on one line of the log (DebugMessage cuts lines at 512 bytes) */
+#define PAGES_PER_LINE 32
+
+enum { REG_GPR, REG_FPR, REG_HILO, REG_QUEUE, REG_MI, REG_PI, REG_SI, REG_AI, REG_AI_FIFO, REG_AI_STATE,
+       REG_VI, REG_SP, REG_SP2, REG_SP_STATE, REG_DP, REG_PIF, REG_COUNT };
+static const char* const l_reg_names[REG_COUNT] = {"gpr", "fpr", "hilo", "queue", "mi", "pi", "si", "ai", "aififo",
+                                                   "aistate", "vi", "sp", "sp2", "spstate", "dp", "pif"};
+
+struct hash_parts
 {
-    XXH3_state_t state;
-    XXH3_64bits_reset(&state);
-    XXH3_64bits_update(&state, g_dev.rdram.dram, g_dev.rdram.dram_size);
-    XXH3_64bits_update(&state, r4300_cp0_regs(&g_dev.r4300.cp0), CP0_REGS_COUNT * sizeof(uint32_t));
-    XXH3_64bits_update(&state, g_dev.sp.mem, SP_MEM_SIZE);
-    return XXH3_64bits_digest(&state);
+    /* which hash this is (higher is newer; 0: none yet) */
+    uint64_t seq;
+    /* the frames it's for, the frame it was taken in, and where (at a full
+     * sync, at the end of the frame, or forced after waiting for the RDP) */
+    unsigned int first;
+    unsigned int count;
+    unsigned int taken_in;
+    char where;
+    unsigned int pages;
+    uint64_t hash;
+    uint32_t cp0;
+    uint32_t sp;
+    uint32_t regs[REG_COUNT];
+    uint32_t page[HASH_PAGES];
+};
+static struct hash_parts l_history[HISTORY_HASHES];
+static unsigned int l_history_next = 0;
+static uint64_t l_history_seq = 0;
+
+static void reset_history(void)
+{
+    memset(l_history, 0, sizeof(l_history));
+    l_history_next = 0;
 }
 
-/* For tracking down desyncs: with the environment variable
- * RMG_NETPLAY_NEW_HASH_LOG=1, every frame's hash is also logged in parts (CP0,
- * the RSP's memory, and RDRAM in 16 KB pages, by address). Frames are
- * numbered the same on every machine, so comparing two players' logs shows
- * the first frame and the memory that differ. */
 static uint32_t hash32(const void* data, size_t size)
 {
     return (uint32_t)XXH3_64bits(data, size);
 }
 
-static void log_state_hash(unsigned int frame, uint64_t sent, char where)
+static void hash_machine(struct hash_parts* out)
 {
-    static int enabled = -1;
-    char line[480];
-    size_t length;
-    size_t page;
-    const size_t page_size = 0x4000;
-    const size_t pages_per_line = 40;
+    /* the parts, 64 bits each, which make up the hash (the history keeps 32) */
+    uint64_t parts[HASH_PAGES + 2];
     const uint8_t* rdram = (const uint8_t*)g_dev.rdram.dram;
     char queue[1024];
-    uint32_t cpu[3];
+    size_t pages = g_dev.rdram.dram_size / HASH_PAGE_SIZE;
+    size_t k;
 
+    if (pages > HASH_PAGES)
+        pages = HASH_PAGES;
+    for (k = 0; k < pages; ++k)
+    {
+        parts[k] = XXH3_64bits(rdram + k * HASH_PAGE_SIZE, HASH_PAGE_SIZE);
+        out->page[k] = (uint32_t)parts[k];
+    }
+    parts[pages] = XXH3_64bits(r4300_cp0_regs(&g_dev.r4300.cp0), CP0_REGS_COUNT * sizeof(uint32_t));
+    parts[pages + 1] = XXH3_64bits(g_dev.sp.mem, SP_MEM_SIZE);
+    out->pages = (unsigned int)pages;
+    out->cp0 = (uint32_t)parts[pages];
+    out->sp = (uint32_t)parts[pages + 1];
+    out->hash = XXH3_64bits(parts, (pages + 2) * sizeof(parts[0]));
+
+    /* what the hash leaves out */
+    memset(queue, 0, sizeof(queue));
+    save_eventqueue_infos(&g_dev.r4300.cp0, queue);
+    out->regs[REG_GPR] = hash32(r4300_regs(&g_dev.r4300), 32 * sizeof(int64_t));
+    out->regs[REG_FPR] = hash32(r4300_cp1_regs(&g_dev.r4300.cp1), 32 * sizeof(int64_t));
+    out->regs[REG_HILO] = (uint32_t)(*r4300_mult_hi(&g_dev.r4300) ^ *r4300_mult_lo(&g_dev.r4300));
+    out->regs[REG_QUEUE] = hash32(queue, sizeof(queue));
+    out->regs[REG_MI] = hash32(g_dev.mi.regs, sizeof(g_dev.mi.regs));
+    out->regs[REG_PI] = hash32(g_dev.pi.regs, sizeof(g_dev.pi.regs));
+    out->regs[REG_SI] = hash32(g_dev.si.regs, sizeof(g_dev.si.regs));
+    out->regs[REG_AI] = hash32(g_dev.ai.regs, sizeof(g_dev.ai.regs));
+    out->regs[REG_AI_FIFO] = hash32(g_dev.ai.fifo, sizeof(g_dev.ai.fifo));
+    out->regs[REG_AI_STATE] = (uint32_t)(g_dev.ai.last_read ^ (g_dev.ai.delayed_carry << 31));
+    out->regs[REG_VI] = hash32(g_dev.vi.regs, sizeof(g_dev.vi.regs));
+    out->regs[REG_SP] = hash32(g_dev.sp.regs, sizeof(g_dev.sp.regs));
+    out->regs[REG_SP2] = hash32(g_dev.sp.regs2, sizeof(g_dev.sp.regs2));
+    out->regs[REG_SP_STATE] = (uint32_t)(g_dev.sp.rsp_status ^ (g_dev.sp.rsp_wait << 16) ^ (g_dev.sp.first_run << 31));
+    out->regs[REG_DP] = hash32(g_dev.dp.dpc_regs, sizeof(g_dev.dp.dpc_regs));
+    out->regs[REG_PIF] = hash32(g_dev.pif.ram, PIF_RAM_SIZE);
+}
+
+/* Logs a hash's parts in a few lines that start with what and the frame, so
+ * that two players' logs can be compared line by line */
+static void log_parts(int level, const char* what, unsigned int frame, const struct hash_parts* p)
+{
+    char line[480];
+    size_t length;
+    unsigned int page;
+    int k;
+
+    DebugMessage(level, "%s %u: hash %016llx (frames %u-%u, taken in frame %u at %c) cp0 %08x sp %08x",
+                 what, frame, (unsigned long long)p->hash, p->first, p->first + p->count - 1, p->taken_in, p->where,
+                 (unsigned int)p->cp0, (unsigned int)p->sp);
+
+    length = (size_t)snprintf(line, sizeof(line), "%s %u:", what, frame);
+    for (k = 0; k < REG_COUNT && length < sizeof(line); ++k)
+        length += (size_t)snprintf(line + length, sizeof(line) - length, " %s %08x", l_reg_names[k], (unsigned int)p->regs[k]);
+    DebugMessage(level, "%s", line);
+
+    /* RDRAM in 16 KB pages, by address */
+    for (page = 0; page < p->pages; page += PAGES_PER_LINE)
+    {
+        unsigned int last = page + PAGES_PER_LINE < p->pages ? page + PAGES_PER_LINE : p->pages;
+        unsigned int i;
+        length = (size_t)snprintf(line, sizeof(line), "%s %u: pages %u-%u at %06x:", what, frame, page, last - 1,
+                                  page * HASH_PAGE_SIZE);
+        for (i = page; i < last && length < sizeof(line); ++i)
+            length += (size_t)snprintf(line + length, sizeof(line) - length, " %08x", (unsigned int)p->page[i]);
+        DebugMessage(level, "%s", line);
+    }
+}
+
+/* For tracking down desyncs by hand: with the environment variable
+ * RMG_NETPLAY_NEW_HASH_LOG=1, every hash is logged in parts. Frames are
+ * numbered the same on every machine, so comparing two players' logs shows
+ * the first frame and the memory that differ. */
+static int hash_log_enabled(void)
+{
+    static int enabled = -1;
     if (enabled < 0)
     {
         const char* value = getenv("RMG_NETPLAY_NEW_HASH_LOG");
         enabled = value != NULL && value[0] == '1';
     }
-    if (!enabled)
-        return;
-
-    /* the hash that was sent, and where it was taken (at a full sync, at the
-     * end of the frame, or forced after waiting for the RDP) */
-    snprintf(line, sizeof(line), "hash %u at %c sent %016llx cp0 %08x sp %08x",
-             frame, where, (unsigned long long)sent,
-             (unsigned int)hash32(r4300_cp0_regs(&g_dev.r4300.cp0), CP0_REGS_COUNT * sizeof(uint32_t)),
-             (unsigned int)hash32(g_dev.sp.mem, SP_MEM_SIZE));
-    DebugMessage(M64MSG_VERBOSE, "%s", line);
-
-    /* what the hash leaves out, which a desync often shows in first: the
-     * CPU's registers, the interrupt queue and the RCP's registers */
-    cpu[0] = hash32(r4300_regs(&g_dev.r4300), 32 * sizeof(int64_t));
-    cpu[1] = hash32(r4300_cp1_regs(&g_dev.r4300.cp1), 32 * sizeof(int64_t));
-    cpu[2] = (uint32_t)(*r4300_mult_hi(&g_dev.r4300) ^ *r4300_mult_lo(&g_dev.r4300));
-    memset(queue, 0, sizeof(queue));
-    save_eventqueue_infos(&g_dev.r4300.cp0, queue);
-    snprintf(line, sizeof(line), "hash %u state gpr %08x fpr %08x hilo %08x queue %08x mi %08x pi %08x si %08x ai %08x %08x %08x vi %08x sp %08x %08x %08x dp %08x pif %08x",
-             frame, cpu[0], cpu[1], cpu[2], hash32(queue, sizeof(queue)),
-             hash32(g_dev.mi.regs, sizeof(g_dev.mi.regs)),
-             hash32(g_dev.pi.regs, sizeof(g_dev.pi.regs)),
-             hash32(g_dev.si.regs, sizeof(g_dev.si.regs)),
-             hash32(g_dev.ai.regs, sizeof(g_dev.ai.regs)),
-             hash32(g_dev.ai.fifo, sizeof(g_dev.ai.fifo)),
-             (unsigned int)(g_dev.ai.last_read ^ (g_dev.ai.delayed_carry << 31)),
-             hash32(g_dev.vi.regs, sizeof(g_dev.vi.regs)),
-             hash32(g_dev.sp.regs, sizeof(g_dev.sp.regs)),
-             hash32(g_dev.sp.regs2, sizeof(g_dev.sp.regs2)),
-             (unsigned int)(g_dev.sp.rsp_status ^ (g_dev.sp.rsp_wait << 16) ^ (g_dev.sp.first_run << 31)),
-             hash32(g_dev.dp.dpc_regs, sizeof(g_dev.dp.dpc_regs)),
-             hash32(g_dev.pif.ram, PIF_RAM_SIZE));
-    DebugMessage(M64MSG_VERBOSE, "%s", line);
-
-    /* RDRAM in 16 KB pages, by address, a few dozen per line (the
-     * frontend cuts long messages) */
-    for (page = 0; page * page_size < g_dev.rdram.dram_size; page += pages_per_line)
-    {
-        size_t k;
-        length = (size_t)snprintf(line, sizeof(line), "hash %u rdram %x", frame, (unsigned int)page);
-        for (k = page; k < page + pages_per_line && k * page_size < g_dev.rdram.dram_size; ++k)
-        {
-            length += (size_t)snprintf(line + length, sizeof(line) - length, " %08x",
-                                       hash32(rdram + k * page_size, page_size));
-        }
-        DebugMessage(M64MSG_VERBOSE, "%s", line);
-    }
+    return enabled;
 }
 
 static void send_hashes(char where)
 {
-    uint64_t hash;
+    struct hash_parts* parts;
     unsigned int i;
 
     if (l_hash_count == 0)
         return;
 
-    hash = state_hash();
+    parts = &l_history[l_history_next];
+    l_history_next = (l_history_next + 1) % HISTORY_HASHES;
+    hash_machine(parts);
+    parts->seq = ++l_history_seq;
+    parts->first = l_hash_first;
+    parts->count = l_hash_count;
+    parts->taken_in = l_frame;
+    parts->where = where;
+
     for (i = 0; i < l_hash_count; ++i)
-    {
-        l_callbacks.frame_hash(l_callbacks.context, l_hash_first + i, hash, l_frame);
-        log_state_hash(l_hash_first + i, hash, where);
-    }
+        l_callbacks.frame_hash(l_callbacks.context, l_hash_first + i, parts->hash, l_frame);
+    if (hash_log_enabled())
+        log_parts(M64MSG_VERBOSE, "Hash of frame", l_hash_first, parts);
     l_hash_count = 0;
+}
+
+/* the newest kept parts of a frame's hash, or NULL */
+static const struct hash_parts* find_parts(unsigned int frame)
+{
+    const struct hash_parts* best = NULL;
+    int i;
+    for (i = 0; i < HISTORY_HASHES; ++i)
+    {
+        const struct hash_parts* p = &l_history[i];
+        if (p->seq != 0 && frame >= p->first && frame - p->first < p->count && (best == NULL || p->seq > best->seq))
+            best = p;
+    }
+    return best;
+}
+
+/* At a frame boundary: logs the parts of the frames the session learned
+ * drifted apart on some machine. Every machine logs the same frames: the
+ * host when it notices, the others when the host tells them. Only a hash
+ * taken with final input counts (one taken with guessed input may still
+ * change), so a frame waits until this machine has one. */
+static void log_requested_parts(void)
+{
+    unsigned int ready = l_hash_count > 0 ? l_hash_first : l_frame;
+    unsigned int i;
+    int frame;
+
+    if (ready > l_confirmed)
+        ready = l_confirmed;
+    /* (a hash taken in a later frame than the one it's for depends on that
+     * frame's input too) */
+    for (i = 1; i <= HISTORY_HASHES; ++i)
+    {
+        const struct hash_parts* p = &l_history[(l_history_next + HISTORY_HASHES - i) % HISTORY_HASHES];
+        if (p->seq == 0 || p->taken_in < l_confirmed)
+            break;
+        if (p->first < ready)
+            ready = p->first;
+    }
+
+    while (!l_ended && (frame = l_callbacks.log_hash_parts(l_callbacks.context, ready)) >= 0)
+    {
+        const struct hash_parts* p = find_parts((unsigned int)frame);
+        if (p != NULL)
+            log_parts(M64MSG_INFO, "Netplay: desync parts of frame", (unsigned int)frame, p);
+        else
+            DebugMessage(M64MSG_INFO, "Netplay: the hash parts of frame %d aren't kept anymore (only the last %d hashes are)",
+                         frame, HISTORY_HASHES);
+    }
 }
 
 void netplay_new_rdp_list(void)
@@ -811,6 +934,32 @@ void netplay_new_rdp_full_sync(void)
 
     send_hashes('s');
 }
+
+#ifdef NETPLAY_NEW_TESTS
+/* For testing desync diagnostics: with RMG_NETPLAY_NEW_TEST_DESYNC=f (or
+ * f,address), this machine changes a byte of RDRAM at the end of frame f
+ * (every run of it), at the address (hexadecimal) or else near the top of
+ * RDRAM, which most games leave alone, so the game stays apart from the
+ * others' for good */
+static void test_desync(void)
+{
+    static int parsed = 0;
+    static unsigned int frame = 0, address = 0;
+    static int enabled = 0;
+
+    if (!parsed)
+    {
+        const char* value = getenv("RMG_NETPLAY_NEW_TEST_DESYNC");
+        parsed = 1;
+        address = (unsigned int)g_dev.rdram.dram_size - 16;
+        enabled = value != NULL && sscanf(value, "%u,%x", &frame, &address) >= 1 && address < g_dev.rdram.dram_size;
+        if (enabled)
+            DebugMessage(M64MSG_INFO, "Netplay test: changing RDRAM at %06x at the end of frame %u", address, frame);
+    }
+    if (enabled && l_frame == frame)
+        ((uint8_t*)g_dev.rdram.dram)[address] ^= 0x5a;
+}
+#endif
 
 int netplay_new_frame_end(void)
 {
@@ -841,6 +990,10 @@ int netplay_new_frame_end(void)
 
     /* the execution plugins' messages for this frame */
     deliver_messages();
+
+#ifdef NETPLAY_NEW_TESTS
+    test_desync();
+#endif
 
     if (l_callbacks.frame_hash != NULL)
     {
@@ -875,6 +1028,19 @@ int netplay_new_frame_end(void)
         result = l_callbacks.frame_end(l_callbacks.context, l_frame, frame_busy_us(), 1000000 / rate,
                                        rerun ? M64P_NETPLAY_NEW_RERUN : 0);
     }
+
+    /* desync diagnostics: the session wants the machine's state at the end
+     * of this frame (it's saved at the first point where it can be) */
+    if (result >= 0 && l_callbacks.state_dump_path != NULL)
+    {
+        const char* path = l_callbacks.state_dump_path(l_callbacks.context, l_frame);
+        if (path != NULL)
+        {
+            free(l_dump_path);
+            l_dump_path = strdup(path);
+            l_dump_frame = l_frame;
+        }
+    }
     ++l_frame;
     l_read_this_frame = 0;
 
@@ -891,6 +1057,12 @@ int netplay_new_frame_end(void)
     }
 
     rollback_boundary();
+
+    /* (not while going back: the frames after the one gone back to are run again) */
+    if (l_callbacks.log_hash_parts != NULL && l_restore == NULL && !l_ended)
+    {
+        log_requested_parts();
+    }
 
     /* re-run frames run back to back (and so does the self-test) */
     if (rerun || l_selftest > 0)
@@ -1145,6 +1317,14 @@ static void restore_snapshot(struct snapshot* s, int tell)
 {
     size_t k;
     int i;
+
+    /* a state to save for the end of a frame that is run again now: the
+     * session asks for it again when that run ends */
+    if (l_dump_path != NULL && s->frame <= l_dump_frame)
+    {
+        free(l_dump_path);
+        l_dump_path = NULL;
+    }
 
     /* a GPU plugin may still be writing RDRAM for commands the RDP was given */
     plugin_wait_rdp_idle();
@@ -1422,6 +1602,10 @@ void netplay_new_stop(void)
     /* the newest final copy of each save file; frames after the last
      * boundary (part of a frame) are dropped like guesses */
     flush_saves(l_confirmed);
+
+    /* (a state the game ended before it could be saved) */
+    free(l_dump_path);
+    l_dump_path = NULL;
 }
 
 void netplay_new_interrupt_end(void)
@@ -1452,6 +1636,22 @@ void netplay_new_interrupt_end(void)
         l_restore = NULL;
         l_restore_selftest = 0;
         return;
+    }
+
+    /* Desync diagnostics: the state at the end of a frame, where a rollback
+     * snapshot would be safe (see below), which comes at the same point of
+     * the game on every machine. Saving it changes nothing in the machine. */
+    if (l_dump_path != NULL && !g_dev.r4300.cp0.interrupt_unsafe_state &&
+        (g_dev.sp.regs[SP_STATUS_REG] & SP_STATUS_HALT) && !l_rdp_busy)
+    {
+        plugin_wait_rdp_idle();
+        if (savestates_save_m64p_file(l_dump_path))
+        {
+            DebugMessage(M64MSG_INFO, "Netplay: saving the machine's state at the end of frame %u (in frame %u) to %s",
+                         l_dump_frame, l_frame, l_dump_path);
+        }
+        free(l_dump_path);
+        l_dump_path = NULL;
     }
 
     if (l_snapshot_wanted)

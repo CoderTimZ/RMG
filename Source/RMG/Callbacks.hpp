@@ -12,6 +12,7 @@
 
 #include <QList>
 #include <QObject>
+#include <QTime>
 
 #include <RMG-Core/Callback.hpp>
 
@@ -22,6 +23,8 @@ struct CoreCallbackMessage
     CoreDebugMessageType Type;
     QString              Context;
     QString              Message;
+    // when the message came in (shown in the log, to line it up with a recording)
+    QTime                Time;
 };
 
 class CoreCallbacks : public QObject

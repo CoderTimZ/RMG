@@ -32,7 +32,7 @@
 namespace NetplayNew
 {
 // bump whenever messages change; machines with different versions can't play together
-constexpr uint32_t ProtocolVersion = 8;
+constexpr uint32_t ProtocolVersion = 9;
 constexpr uint16_t DefaultPort     = 6420;
 // players and spectators, including the host
 constexpr int MaxPlayers = 8;
@@ -156,8 +156,9 @@ struct SessionInfo
     // during a game: who writes each player's input (player -> player)
     std::map<uint8_t, uint8_t> inputBy;
 
-    // during a game: players whose game drifted apart from the host's, and the
-    // first frame where it was noticed (player -> frame)
+    // during a game: players whose game is apart from the host's now, and the
+    // frame where it drifted apart (player -> frame); a player whose hashes
+    // match the host's again is taken out
     std::map<uint8_t, uint32_t> desyncs;
 
     // during a game, on this machine (Rollback mode)
@@ -215,8 +216,12 @@ enum class EventType
     Resumed,
     // a player's game drifted apart from the host's; text says who and where
     Desync,
+    // a player's game is the same as the host's again; text says who and where
+    Resync,
     // something to tell the user
     Message,
+    // something for the log only (desync diagnostics)
+    Log,
     // the session is over; text says why
     Ended,
 };
@@ -307,6 +312,10 @@ class Session
     // the game stopped on this machine (the user closed it or it failed)
     void GameStopped(void);
 
+    // where this machine saves its state after a game's first desync (UTF-8;
+    // empty: the current directory), see StateDumpPath
+    void SetStateDumpDirectory(const std::string& directory);
+
   private:
     struct Stream
     {
@@ -314,7 +323,8 @@ class Session
         // the stream's N64 ports, in ascending order
         std::vector<int> ports;
         // ports.size() values per frame: the buttons, and an event (0: none,
-        // otherwise the pak the port switches to on that frame);
+        // otherwise the pak the port switches to on that frame, and on the
+        // first port the state dump mark, see DumpMark);
         // known[f] says whether frame f arrived
         std::vector<uint32_t> frames;
         std::vector<uint8_t> events;
@@ -343,6 +353,9 @@ class Session
         // when this machine is the authority: events (per port) waiting for
         // the next frame it writes; each goes into exactly one frame
         std::vector<std::deque<uint8_t>> pendingEvents;
+        // when this machine is the authority: the host asked for a state
+        // dump, which marks the next frame it writes (see DumpMark)
+        bool pendingMark = false;
         // the execution plugins' messages in each frame (only frames that
         // have some), and when this machine is the authority, the ones
         // waiting for the next frame it writes: their numbers (the host
@@ -470,6 +483,24 @@ class Session
     std::map<uint32_t, uint64_t> myHashes;
     std::map<uint8_t, std::map<uint32_t, uint64_t>> otherHashes;
     uint32_t hashesSentThrough = 0;
+    // on the host: the last frame compared for each player (player -> frame);
+    // a hash sent again for an earlier frame is ignored, so the order of
+    // drifting apart and coming back together stays right
+    std::map<uint8_t, uint32_t> lastCompared;
+
+    // desync diagnostics: the frames whose hash parts the core logs next
+    // (see LogHashParts); on the host, whether it asked for this game's state
+    // dump; and this machine's dump (see StateDumpPath): the marked frame
+    // (-1: none yet), how often the core was asked to save it, whether the
+    // core saves the latest run of it, whether that run is final, and the file
+    std::deque<uint32_t> partsToLog;
+    bool dumpRequested = false;
+    int64_t dumpFrame = -1;
+    uint32_t dumpRuns = 0;
+    bool dumpSaved = false;
+    bool dumpFinal = false;
+    std::string dumpPath;
+    std::string dumpDirectory;
 
     // network handlers (transport thread)
     void OnConnected(PeerId peer);
@@ -494,7 +525,7 @@ class Session
     void BroadcastLocked(const std::vector<uint8_t>& message, uint8_t exceptPlayer = NoPlayer);
     void SendToPlayerLocked(uint8_t player, Channel channel, const std::vector<uint8_t>& message);
     void StartGameLocked(Mode mode, const uint8_t owners[4], const std::map<uint8_t, uint8_t>& authorities);
-    void EndGameLocked(void);
+    void EndGameLocked(std::vector<Event>& events);
     std::vector<uint8_t> BuildFramesLocked(uint8_t recipient);
     void SendFramesLocked(void);
     void SendFramesTo(PeerId peer, uint8_t recipient);
@@ -534,6 +565,13 @@ class Session
     void EnforceModeLocked(bool now);
     void ApplyPauseLocked(bool paused, const std::string& by, std::vector<Event>& events);
 
+    // desync diagnostics: (host) asks for this game's state dump, once;
+    // whether the input this machine used for a frame of a stream carries the
+    // mark; and whether the latest run of the marked frame is final
+    void RequestDumpLocked(void);
+    bool MarkedLocked(const Stream& stream, uint32_t frame);
+    void CheckDumpFinalLocked(void);
+
     // rollback
     bool CanRollbackLocked(std::string& reason);
     uint32_t ConfirmedLocked(void);
@@ -560,6 +598,8 @@ class Session
     static int CoreSendPluginMessage(void* context, const void* data, unsigned int size);
     static const void* CoreGetPluginMessage(void* context, unsigned int frame, unsigned int index, unsigned int* size);
     static int CoreSpeaker(void* context);
+    static int CoreLogHashParts(void* context, unsigned int ready);
+    static const char* CoreStateDumpPath(void* context, unsigned int frame);
 
     int Sync(m64p_netplay_new_sync kind, void* data, unsigned int size);
     int ConfigurePorts(const m64p_netplay_new_port local[4], m64p_netplay_new_port ports[4]);
@@ -572,6 +612,8 @@ class Session
     int SendPluginMessage(const void* data, unsigned int size);
     const void* GetPluginMessage(unsigned int frame, unsigned int index, unsigned int* size);
     int Speaker(void);
+    int LogHashParts(unsigned int ready);
+    const char* StateDumpPath(unsigned int frame);
 };
 } // namespace NetplayNew
 
