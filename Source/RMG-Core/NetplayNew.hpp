@@ -39,6 +39,10 @@ bool CoreAttachNetplayNew(void);
 
 // takes the callbacks back from the core, after the game ended
 void CoreDetachNetplayNew(void);
+
+// returns whether a new netplay session is attached and this machine
+// isn't its host
+bool CoreIsNetplayNewGuest(void);
 #endif // CORE_INTERNAL
 
 #endif // CORE_NETPLAYNEW_HPP

@@ -121,6 +121,11 @@ bool CoreAttachNetplayNew(void)
     return true;
 }
 
+bool CoreIsNetplayNewGuest(void)
+{
+    return l_HasCallbacks && !l_Callbacks.is_host;
+}
+
 void CoreDetachNetplayNew(void)
 {
     if (!m64p::Core.IsHooked())

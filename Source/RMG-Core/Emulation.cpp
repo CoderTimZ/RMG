@@ -104,8 +104,10 @@ static void apply_pif_rom_settings(void)
     }
 
     // when we're using the dynarec, return
+    // (a guest of the new netplay runs the game with the host's CPU
+    // emulator, and the core boots through the PIF ROM only if the host does)
     cpuEmulator = CoreSettingsGetIntValue(SettingsID::Core_CPU_Emulator);
-    if (cpuEmulator >= 2)
+    if (cpuEmulator >= 2 && !CoreIsNetplayNewGuest())
     {
         return;
     }

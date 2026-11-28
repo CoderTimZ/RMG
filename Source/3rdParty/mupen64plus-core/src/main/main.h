@@ -47,6 +47,9 @@ extern struct cheat_ctx g_cheat_ctx;
 
 extern void* g_mem_base;
 
+/* where the CPU starts: the PIF ROM if one is open (see open_pif) */
+extern uint32_t g_start_address;
+
 extern struct device g_dev;
 
 extern m64p_media_loader g_media_loader;

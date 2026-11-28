@@ -327,11 +327,12 @@ EXPORT int CALL RomOpen(void)
         vk_ssreadbacks = 0; // can cause desyncs
     }
 
-    // The same for RMG's new netplay: superscaled readbacks give the game
-    // what was drawn at each player's upscaling, from an upscaled copy of
-    // RDRAM on the GPU that a rollback doesn't restore
+    // The same for RMG's new netplay: vsync off, and superscaled readbacks,
+    // which give the game what was drawn at each player's upscaling, from an
+    // upscaled copy of RDRAM on the GPU that a rollback doesn't restore
     if (NetplayNewGame != NULL && NetplayNewGame() != 0)
     {
+        window_vsync   = 0;
         vk_ssreadbacks = 0;
     }
 

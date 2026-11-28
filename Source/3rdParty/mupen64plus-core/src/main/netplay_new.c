@@ -26,6 +26,7 @@
 
 #define M64P_CORE_PROTOTYPES 1
 #include "api/callbacks.h"
+#include "api/m64p_config.h"
 #include "api/m64p_plugin.h"
 #include "backends/file_storage.h"
 #include "backends/plugins_compat/plugins_compat.h"
@@ -33,6 +34,7 @@
 #include "device/r4300/interrupt.h"
 #include "main/main.h"
 #include "main/savestates.h"
+#include "osal/preproc.h"
 #include "plugin/plugin.h"
 
 #include <stdlib.h>
@@ -397,10 +399,10 @@ static void deliver_messages(void)
 }
 
 /* For plugins (they look it up in the core library): 1 while a game of the
- * new netplay runs. Parallel then turns its superscaled readbacks off, as it
- * does for the old netplay (they give the game pixels from its upscaled copy
- * of RDRAM on the GPU, which depends on each player's upscaling and which a
- * rollback doesn't save). */
+ * new netplay runs. Parallel then turns vsync and its superscaled readbacks
+ * off, as it does for the old netplay (the readbacks give the game pixels
+ * from its upscaled copy of RDRAM on the GPU, which depends on each player's
+ * upscaling and which a rollback doesn't save). */
 EXPORT int CALL NetplayNewGame(void)
 {
     return l_active;
@@ -483,10 +485,176 @@ void netplay_new_start(void)
     netplay_new_track_state(&g_gs_vi_counter, sizeof(g_gs_vi_counter));
 }
 
+static uint32_t hash32(const void* data, size_t size);
+
+/* The RSP plugins' settings that change how the game runs, which every
+ * machine takes from the host for the game (the session compares only the
+ * plugins' names) */
+static const struct { const char* section; const char* name; } l_rsp_settings[] = {
+    {"Rsp-HLE", "DisplayListToGraphicsPlugin"},
+    {"Rsp-HLE", "AudioListToAudioPlugin"},
+    {"rsp-cxd4", "DisplayListToGraphicsPlugin"},
+    {"rsp-cxd4", "AudioListToAudioPlugin"},
+    {"rsp-cxd4", "WaitForCPUHost"},
+    {"rsp-cxd4", "SupportCPUSemaphoreLock"},
+};
+enum { RSP_SETTINGS = sizeof(l_rsp_settings) / sizeof(l_rsp_settings[0]) };
+
+struct rsp_settings
+{
+    int32_t values[RSP_SETTINGS]; /* -1 where the setting doesn't exist */
+    /* the HLE RSP's fallback plugin (for the microcodes it doesn't know):
+     * its file name only, since each machine has it in its own folder ("" for
+     * none); has_fallback is 0 where the setting doesn't exist */
+    int32_t has_fallback;
+    char fallback[256];
+};
+
+struct section_search
+{
+    const char* name;
+    int found;
+};
+
+static void find_section_callback(void* context, const char* name)
+{
+    struct section_search* search = (struct section_search*)context;
+    if (osal_insensitive_strcmp(search->name, name) == 0)
+        search->found = 1;
+}
+
+/* a config section, if it exists (ConfigOpenSection would create it) */
+static m64p_handle find_config_section(const char* name)
+{
+    struct section_search search = {name, 0};
+    m64p_handle handle = NULL;
+
+    ConfigListSections(&search, find_section_callback);
+    if (!search.found || ConfigOpenSection(name, &handle) != M64ERR_SUCCESS)
+        return NULL;
+    return handle;
+}
+
+static const char* file_name_of(const char* path)
+{
+    const char* name = path;
+    for (const char* c = path; *c != '\0'; ++c)
+    {
+        if (*c == '/' || *c == '\\')
+            name = c + 1;
+    }
+    return name;
+}
+
+static void read_rsp_settings(struct rsp_settings* s, m64p_type types[RSP_SETTINGS])
+{
+    m64p_handle section;
+    m64p_type type;
+
+    memset(s, 0, sizeof(*s));
+    for (int i = 0; i < RSP_SETTINGS; ++i)
+    {
+        section = find_config_section(l_rsp_settings[i].section);
+        s->values[i] = -1;
+        if (section != NULL && ConfigGetParameterType(section, l_rsp_settings[i].name, &type) == M64ERR_SUCCESS &&
+            (type == M64TYPE_BOOL || type == M64TYPE_INT))
+        {
+            s->values[i] = ConfigGetParamInt(section, l_rsp_settings[i].name);
+            types[i] = type;
+        }
+    }
+
+    section = find_config_section("Rsp-HLE");
+    if (section != NULL && ConfigGetParameterType(section, "RspFallback", &type) == M64ERR_SUCCESS &&
+        type == M64TYPE_STRING)
+    {
+        s->has_fallback = 1;
+        strncpy(s->fallback, file_name_of(ConfigGetParamString(section, "RspFallback")), sizeof(s->fallback) - 1);
+    }
+}
+
+/* Gives the RSP plugin the host's settings. The plugins read them when the
+ * RSP is initiated (when it's attached, before the game), so a guest whose
+ * settings differ initiates its RSP again with the host's, then puts its own
+ * back in the config. */
+static void sync_rsp_settings(void)
+{
+    struct rsp_settings local, host;
+    m64p_type types[RSP_SETTINGS];
+    unsigned int changed = 0;
+    char fallback[512] = "";
+    m64p_handle hle = NULL;
+
+    read_rsp_settings(&local, types);
+    host = local;
+    netplay_new_sync_data(M64P_NETPLAY_NEW_SYNC_RSP_SETTINGS, &host, sizeof(host));
+    if (l_ended || l_callbacks.is_host)
+        return;
+    host.fallback[sizeof(host.fallback) - 1] = '\0';
+
+    for (int i = 0; i < RSP_SETTINGS; ++i)
+    {
+        if (host.values[i] < 0 || local.values[i] < 0 || host.values[i] == local.values[i])
+            continue;
+        int value = host.values[i];
+        ConfigSetParameter(find_config_section(l_rsp_settings[i].section), l_rsp_settings[i].name, types[i], &value);
+        DebugMessage(M64MSG_INFO, "Netplay: using the host's %s %s = %d (here %d)",
+                     l_rsp_settings[i].section, l_rsp_settings[i].name, host.values[i], local.values[i]);
+        changed |= 1u << i;
+    }
+
+    if (host.has_fallback && local.has_fallback && strcmp(host.fallback, local.fallback) != 0)
+    {
+        char host_path[sizeof(fallback)];
+        const char* path;
+
+        hle = find_config_section("Rsp-HLE");
+        path = ConfigGetParamString(hle, "RspFallback");
+        snprintf(fallback, sizeof(fallback), "%s", path);
+        if (host.fallback[0] != '\0' && path[0] == '\0')
+        {
+            DebugMessage(M64MSG_WARNING, "Netplay: the host's HLE RSP falls back to %s, this one to no plugin; this game may drift apart from the others",
+                         host.fallback);
+            hle = NULL;
+        }
+        else
+        {
+            /* the host's plugin, from this machine's folder for it */
+            snprintf(host_path, sizeof(host_path), "%.*s%s",
+                     host.fallback[0] != '\0' ? (int)(file_name_of(fallback) - fallback) : 0, fallback, host.fallback);
+            ConfigSetParameter(hle, "RspFallback", M64TYPE_STRING, host_path);
+            DebugMessage(M64MSG_INFO, "Netplay: using the host's Rsp-HLE RspFallback = \"%s\" (here \"%s\")", host_path, fallback);
+        }
+    }
+
+    if (changed == 0 && hle == NULL)
+        return;
+
+    plugin_start(M64PLUGIN_RSP);
+
+    for (int i = 0; i < RSP_SETTINGS; ++i)
+    {
+        if (changed & (1u << i))
+        {
+            int value = local.values[i];
+            ConfigSetParameter(find_config_section(l_rsp_settings[i].section), l_rsp_settings[i].name, types[i], &value);
+        }
+    }
+    if (hle != NULL)
+        ConfigSetParameter(hle, "RspFallback", M64TYPE_STRING, fallback);
+}
+
 void netplay_new_sync_settings(m64p_netplay_new_settings* settings)
 {
+    uint8_t* pif_rom = (uint8_t*)mem_base_u32(g_mem_base, MM_PIF_MEM);
+    uint32_t local_pif_rom;
+
     if (!l_active || l_ended)
         return;
+
+    /* the PIF ROM the game boots through, if any (see open_pif) */
+    local_pif_rom = (g_start_address == UINT32_C(0xbfc00000)) ? (hash32(pif_rom, PIF_ROM_SIZE) | 1) : 0;
+    settings->pif_rom = local_pif_rom;
 
     if (!l_callbacks.sync(l_callbacks.context, M64P_NETPLAY_NEW_SYNC_SETTINGS, settings, sizeof(*settings)))
     {
@@ -498,7 +666,38 @@ void netplay_new_sync_settings(m64p_netplay_new_settings* settings)
     if (!l_callbacks.sync(l_callbacks.context, M64P_NETPLAY_NEW_SYNC_CLOCK, &l_start_time, sizeof(l_start_time)))
     {
         end_session("the session ended while starting the game");
+        return;
     }
+
+    /* Booting through a PIF ROM runs its code instead of the HLE of it, so
+     * the game starts at another time. Every machine boots as the host does
+     * (the PIF ROM setting is each player's own; in a game of the new
+     * netplay RMG loads the PIF ROM whatever the local CPU emulator) */
+    if (settings->pif_rom == 0)
+    {
+        if (local_pif_rom != 0)
+        {
+            DebugMessage(M64MSG_INFO, "Netplay: booting without the PIF ROM, as the host does");
+            close_pif();
+        }
+        /* (a PIF ROM an earlier game loaded stays in memory) */
+        memset(pif_rom, 0, PIF_ROM_SIZE);
+    }
+    else if (local_pif_rom == 0)
+    {
+        end_session("the host boots the game through a PIF ROM, which isn't set up on this computer (Settings, Core)");
+        return;
+    }
+    else if (settings->pif_rom != local_pif_rom)
+    {
+        DebugMessage(M64MSG_WARNING, "Netplay: this computer's PIF ROM isn't the host's; this game may drift apart from the others");
+    }
+    else
+    {
+        DebugMessage(M64MSG_INFO, "Netplay: booting through the PIF ROM, as the host does");
+    }
+
+    sync_rsp_settings();
 }
 
 void netplay_new_sync_data(m64p_netplay_new_sync kind, void* data, size_t size)

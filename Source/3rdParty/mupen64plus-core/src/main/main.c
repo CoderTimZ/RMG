@@ -1797,7 +1797,9 @@ m64p_error main_run(void)
         ROM_SETTINGS.rumble = (unsigned char)netplay_settings.rumble;
         ROM_SETTINGS.transferpak = (unsigned char)netplay_settings.transferpak;
         ROM_SETTINGS.mempak = (unsigned char)netplay_settings.mempak;
-        ROM_SETTINGS.biopak = (unsigned char)netplay_settings.biopak;
+        /* the Bio Sensor pak beats with each computer's own clock (SDL_GetTicks),
+         * so it's left out of netplay */
+        ROM_SETTINGS.biopak = 0;
 
         eeprom_type = JDT_NONE;
         switch (ROM_SETTINGS.savetype) {
@@ -2099,6 +2101,19 @@ m64p_error main_run(void)
     // the execution plugin's frame count and the VI/s measurement start again for each game
     l_CurrentVI = 0;
     l_LastVITime = -1;
+
+    /* A game of the new netplay runs at normal speed with the speed limiter
+     * on (nobody can change them during it), whatever an earlier game left */
+    if (netplay_new_active() && (l_SpeedFactor != 100 || !l_MainSpeedLimit))
+    {
+        DebugMessage(M64MSG_INFO, "Netplay: resetting the speed (%d%%) and the speed limiter (%s) left by an earlier game",
+                     l_SpeedFactor, l_MainSpeedLimit ? "on" : "off");
+        l_SpeedFactor = 100;
+        l_MainSpeedLimit = 1;
+        audio.setSpeedFactor(l_SpeedFactor);
+        StateChanged(M64CORE_SPEED_FACTOR, l_SpeedFactor);
+        StateChanged(M64CORE_SPEED_LIMITER, l_MainSpeedLimit);
+    }
 
     if (netplay_new_active() && execution_plugin_attached())
         netplay_new_initiate_execution_plugin();

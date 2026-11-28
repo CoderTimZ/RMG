@@ -252,7 +252,7 @@ typedef struct {
  * choosing (the same everywhere) every machine's core hands it to its
  * plugin (get_message), so every game applies it at the same point. */
 
-#define M64P_NETPLAY_NEW_API_VERSION 0x010700
+#define M64P_NETPLAY_NEW_API_VERSION 0x010800
 
 /* the largest message send_message() takes */
 #define M64P_NETPLAY_NEW_MAX_MESSAGE 32768
@@ -270,7 +270,8 @@ typedef enum {
   M64P_NETPLAY_NEW_SYNC_FLASHRAM,
   M64P_NETPLAY_NEW_SYNC_SRAM,
   M64P_NETPLAY_NEW_SYNC_EXECUTION_SIZE, /* uint32_t: the size of the next one */
-  M64P_NETPLAY_NEW_SYNC_EXECUTION       /* the execution plugin's settings and state (see NetplayExport) */
+  M64P_NETPLAY_NEW_SYNC_EXECUTION,      /* the execution plugin's settings and state (see NetplayExport) */
+  M64P_NETPLAY_NEW_SYNC_RSP_SETTINGS    /* the RSP plugins' settings that change how the game runs (the core's own format) */
 } m64p_netplay_new_sync;
 
 /* Settings that change how the game runs, taken from the host */
@@ -287,6 +288,8 @@ typedef struct {
   uint32_t transferpak;
   uint32_t mempak;
   uint32_t biopak;
+  uint32_t pif_rom;     /* 0 if the game boots through the HLE of the PIF ROM, else
+                         * a hash of the PIF ROM it boots through (the core fills it in) */
 } m64p_netplay_new_settings;
 
 /* A controller's input on one frame */
