@@ -57,9 +57,11 @@ CORE_EXPORT bool CoreHasNetplayNew(void)
 
 CORE_EXPORT std::string CoreGetNetplayNewRollbackProblem(std::string rspPlugin, std::string gfxPlugin)
 {
-    // (GLideN64 copies nothing to RDRAM in a game of the new netplay, and
-    // Parallel doesn't read superscaled pixels back: the core tells them,
-    // see NetplayNewGame)
+    // (Pixels GLideN64 copies from the GPU to RDRAM can come out different
+    // in re-run frames, since a rollback doesn't restore the GPU's buffers;
+    // the desync check doesn't count such differences. Parallel doesn't read
+    // superscaled pixels back in a game of the new netplay: the core tells
+    // it, see NetplayNewGame.)
 
     // A rollback restores the RDP's settings and TMEM, which a video plugin
     // keeps outside RDRAM, only if the plugin hands them over (angrylion

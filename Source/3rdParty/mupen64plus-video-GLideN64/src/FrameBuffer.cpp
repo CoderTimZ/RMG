@@ -224,10 +224,8 @@ void FrameBuffer::copyRdram()
 
 	const u32 dataSize = stride * height;
 
-	// Auxiliary frame buffer (not in a game of RMG's new netplay: the marker is written when this plugin creates the
-	// buffer, which happens again after the window is resized, so it would make one player's RDRAM differ; the copy
-	// below checks the buffer's validity instead)
-	if (isAuxiliary() && config.frameBufferEmulation.copyAuxToRDRAM == 0 && !Config_isNetplayNewGame()) {
+	// Auxiliary frame buffer
+	if (isAuxiliary() && config.frameBufferEmulation.copyAuxToRDRAM == 0) {
 		// Write small amount of data to the start of the buffer.
 		// This is necessary for auxilary buffers: game can restore content of RDRAM when buffer is not needed anymore
 		// Thus content of RDRAM on moment of buffer creation will be the same as when buffer becomes obsolete.

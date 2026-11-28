@@ -6,7 +6,9 @@
 #include "gSP.h"
 #include "RDP.h"
 #include "VI.h"
-#include "DisplayWindow.h"
+#include "Config.h"
+#include "FrameBuffer.h"
+#include "DepthBuffer.h"
 #include <cstring>
 #include <type_traits>
 
@@ -75,7 +77,8 @@ EXPORT void CALL ResizeVideoOutput(int width, int height)
 // the machine: a frame run again must start with the settings it had the first
 // time, not the ones later frames left (a game's first display list can rely on
 // the scissor being 0, for example). The frame buffers on the GPU aren't part
-// of it; with the new netplay nothing is copied from them to RDRAM.
+// of it, so what a re-run frame copies from them to RDRAM can differ from the
+// first run in its pixels; the new netplay's desync check allows for that.
 static_assert(std::is_trivially_copyable<gDPInfo>::value && std::is_trivially_copyable<gSPInfo>::value &&
               std::is_trivially_copyable<VIInfo>::value,
               "the rollback state is copied as bytes");
@@ -144,8 +147,13 @@ EXPORT void CALL LoadRdpState(const void *data)
 	gSP.changed = ~0U;
 
 	// The current color and depth buffers are still the ones the abandoned frames bound: bind the ones gDP has now,
-	// or what's drawn before the game binds its own goes to the wrong buffers (with the depth rendered into RDRAM).
-	dwnd().rebindImages();
+	// or what's drawn before the game binds its own goes to the wrong buffers (with the depth rendered into RDRAM)
+	if (config.frameBufferEmulation.enable != 0 && gDP.colorImage.address != 0 && gDP.colorImage.width != 0) {
+		if (gDP.depthImageAddress != 0)
+			depthBufferList().saveBuffer(gDP.depthImageAddress);
+		frameBufferList().saveBuffer(gDP.colorImage.address, static_cast<u16>(gDP.colorImage.format),
+			static_cast<u16>(gDP.colorImage.size), static_cast<u16>(gDP.colorImage.width), false);
+	}
 }
 
 } // extern "C"

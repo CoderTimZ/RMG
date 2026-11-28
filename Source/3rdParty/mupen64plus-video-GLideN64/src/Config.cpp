@@ -165,44 +165,8 @@ bool isHWLightingAllowed()
 	return GBI.isHWLSupported();
 }
 
-int (*Config_netplayNewGame)(void) = nullptr;
-
 void Config::validate()
 {
-	// In a game of RMG's new netplay, every machine's RDRAM must stay the
-	// same. The frame buffers this plugin copies to RDRAM come from its own
-	// buffers on the GPU: they differ between graphics cards and resolutions,
-	// and after a rollback (which doesn't touch the GPU's buffers) re-run
-	// frames would copy different pixels than the first time. So nothing is
-	// copied (depth is rendered in software, which is exact).
-	// The settings that change what's written into RDRAM are also the same
-	// for every player: frame buffer emulation is on and depth is always
-	// rendered in software (with either off, nothing or something else is
-	// written); fills are always written (with the color copy from RDRAM on,
-	// they weren't, and that copy clears RDRAM); and the "adjust" aspect
-	// modes, which clip by the window's shape and so move the
-	// software-rendered depth by a pixel, become the plain ones. FBInfo is
-	// off (when the CPU reads a frame buffer through it, the GPU's pixels are
-	// copied into RDRAM; the custom settings turn it on for some games), and
-	// vertices are always clipped in software (as by default: the depth
-	// rendered in software is drawn from the clipped triangles).
-	// (The custom settings for a game are loaded before this, so they can't
-	// undo it.)
-	if (Config_isNetplayNewGame()) {
-		frameBufferEmulation.enable = 1;
-		frameBufferEmulation.copyToRDRAM = ctDisable;
-		frameBufferEmulation.copyAuxToRDRAM = 0;
-		frameBufferEmulation.copyDepthToRDRAM = cdSoftwareRender;
-		frameBufferEmulation.copyFromRDRAM = 0;
-		frameBufferEmulation.fbInfoDisabled = 1;
-		generalEmulation.enableClipping = 1;
-		if (frameBufferEmulation.aspect == aAdjust43)
-			frameBufferEmulation.aspect = a43;
-		else if (frameBufferEmulation.aspect == aAdjust169)
-			frameBufferEmulation.aspect = a169;
-		generalEmulation.hacks &= ~hack_subscreen;
-	}
-
 	if (frameBufferEmulation.enable != 0 && frameBufferEmulation.N64DepthCompare != dcDisable)
 		video.multisampling = 0;
 	if (frameBufferEmulation.nativeResFactor == 1) {
