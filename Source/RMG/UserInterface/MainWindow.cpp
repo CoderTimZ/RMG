@@ -265,6 +265,11 @@ void MainWindow::initializeUI(bool launchROM)
 
     this->ui_EventFilter = new EventFilter(this);
     this->ui_StatusBar_Label = new QLabel(this);
+    // a label's minimum width is its text's, and the statusbar's sets the
+    // window's, so a long core message (the netplay's desync logs run to
+    // hundreds of characters) would widen the window to fit it: let the
+    // label take the width the window has and clip the rest
+    this->ui_StatusBar_Label->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
     //this->ui_StatusBar_RenderModeLabel = new QLabel(this);
     this->ui_StatusBar_SpeedLabel = new QLabel(this);
 
