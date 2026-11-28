@@ -398,6 +398,31 @@ static void deliver_messages(void)
     }
 }
 
+int netplay_new_request_pacing(int speed_factor, int limiter)
+{
+    if (!l_active || l_ended || l_callbacks.request_pacing == NULL)
+        return 0;
+    return l_callbacks.request_pacing(l_callbacks.context, speed_factor, limiter);
+}
+
+/* the speed factor and the speed limiter that change at the end of this
+ * frame (a re-run frame changed them already when it ran live) */
+static void apply_pacing(void)
+{
+    int speed_factor = 0, limiter = 0;
+    int change;
+    uint64_t start;
+
+    if (l_callbacks.pacing == NULL || netplay_new_rerunning())
+        return;
+
+    start = SDL_GetPerformanceCounter();
+    change = l_callbacks.pacing(l_callbacks.context, l_frame, &speed_factor, &limiter);
+    l_frame_waited += SDL_GetPerformanceCounter() - start;
+    if (change && !l_ended)
+        main_netplay_new_pacing(speed_factor, limiter);
+}
+
 /* For plugins (they look it up in the core library): 1 while a game of the
  * new netplay runs. Parallel then turns vsync and its superscaled readbacks
  * off, as it does for the old netplay (the readbacks give the game pixels
@@ -1378,8 +1403,9 @@ int netplay_new_frame_end(void)
         take_event(port, &value);
     }
 
-    /* the execution plugins' messages for this frame */
+    /* the execution plugins' messages for this frame, and the host's speed */
     deliver_messages();
+    apply_pacing();
 
 #ifdef NETPLAY_NEW_TESTS
     test_desync();
@@ -1402,6 +1428,31 @@ int netplay_new_frame_end(void)
         {
             for (int i = 0; i < 4; ++i)
                 Controls[i].Present = 1;
+        }
+    }
+
+    /* For testing the host's speed changes without input: with
+     * RMG_NETPLAY_NEW_TEST_PACING=f:speed:limiter, this machine asks for
+     * that speed factor (percent, or -1) and speed limiter (1, 0, or -1) at
+     * the end of frame f, as RMG's System menu does */
+    {
+        static int pacing_frame = -2;
+        static int pacing_speed = -1, pacing_limiter = -1;
+        if (pacing_frame == -2)
+        {
+            const char* value = getenv("RMG_NETPLAY_NEW_TEST_PACING");
+            if (value == NULL || sscanf(value, "%d:%d:%d", &pacing_frame, &pacing_speed, &pacing_limiter) != 3)
+                pacing_frame = -1;
+            if (pacing_frame >= 0)
+                DebugMessage(M64MSG_INFO, "Netplay test: asking for speed %d%% and speed limiter %d at the end of frame %d",
+                             pacing_speed, pacing_limiter, pacing_frame);
+        }
+        if (pacing_frame >= 0 && l_frame == (unsigned int)pacing_frame && !netplay_new_rerunning())
+        {
+            if (pacing_speed > 0)
+                main_core_state_set(M64CORE_SPEED_FACTOR, pacing_speed);
+            if (pacing_limiter >= 0)
+                main_core_state_set(M64CORE_SPEED_LIMITER, pacing_limiter);
         }
     }
 

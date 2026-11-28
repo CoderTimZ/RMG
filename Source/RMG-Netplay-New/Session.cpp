@@ -83,8 +83,10 @@ enum MessageType : uint8_t
     // guest -> host: bytes data; the guest's execution plugin sent a message,
     // which the host numbers
     MsgNewMessage,
-    // host -> all: u32 number, bytes data; a message's bytes, sent once to
-    // everyone (frames carry only its number), before the number goes anywhere
+    // host -> all: u32 number, u8 pacing, bytes data; a message's bytes, sent
+    // once to everyone (frames carry only its number), before the number goes
+    // anywhere. pacing is 1 for the host's speed factor and speed limiter
+    // (see SendPacingLocked), 0 for an execution plugin's message.
     MsgMessageBody,
 };
 
@@ -231,6 +233,8 @@ Session::Session(EventHandler handler) : handler(std::move(handler))
     this->callbacks.speaker         = &Session::CoreSpeaker;
     this->callbacks.log_hash_parts  = &Session::CoreLogHashParts;
     this->callbacks.state_dump_path = &Session::CoreStateDumpPath;
+    this->callbacks.request_pacing  = &Session::CoreRequestPacing;
+    this->callbacks.pacing          = &Session::CorePacing;
     std::memset(this->portTable, 0, sizeof(this->portTable));
 }
 
@@ -661,6 +665,14 @@ bool Session::SetMode(Mode mode, uint8_t authorityPlayer, std::string& error)
 
         if (this->gameRunning)
         {
+            // the host changes the speed only in Lockstep (see RequestPacing);
+            // the other modes run at 100% with the speed limiter on
+            if (mode != Mode::Lockstep && (this->pacingSpeed != 100 || !this->pacingLimiter))
+            {
+                this->pacingSpeed   = 100;
+                this->pacingLimiter = true;
+                this->SendPacingLocked();
+            }
             if (golfStarts)
             {
                 // golf starts with the host holding every stream; from then on,
@@ -1451,10 +1463,15 @@ void Session::HandleGuestMessage(uint8_t type, PacketReader& reader, std::vector
     case MsgMessageBody:
     {
         uint32_t seq              = reader.U32();
+        bool pacing               = reader.U8() != 0;
         std::vector<uint8_t> data = reader.Bytes();
         if (this->gameRunning && seq != 0 && data.size() <= M64P_NETPLAY_NEW_MAX_MESSAGE)
         {
             this->messageBodies[seq] = std::move(data);
+            if (pacing)
+            {
+                this->pacingMessages.insert(seq);
+            }
             // frames that arrived before it are complete now
             for (auto& [player, stream] : this->streams)
             {
@@ -2075,8 +2092,11 @@ void Session::StartGameLocked(Mode mode, const uint8_t owners[4], const std::map
     this->messageSeq = 0;
     this->info.messagesResent = 0;
     this->messageBodies.clear();
+    this->pacingMessages.clear();
     this->inflightMessages.clear();
     this->messageBuffer.clear();
+    this->pacingSpeed   = 100;
+    this->pacingLimiter = true;
 
     for (int i = 0; i < 4; i++)
     {
@@ -2512,7 +2532,7 @@ Session::Stream* Session::MessageStreamLocked(void)
     return this->streams.empty() ? nullptr : &this->streams.begin()->second;
 }
 
-void Session::AddMessageLocked(Stream& stream, std::vector<uint8_t> data)
+void Session::AddMessageLocked(Stream& stream, std::vector<uint8_t> data, bool pacing)
 {
     // (host) Every message gets a number, and its bytes go to everyone now,
     // once, on the reliable channel; frames carry only the number. They go
@@ -2521,9 +2541,13 @@ void Session::AddMessageLocked(Stream& stream, std::vector<uint8_t> data)
     // message in mind until it's in a final frame (see RequeueMessagesLocked).
     uint32_t seq = ++this->messageSeq;
     PacketWriter packet;
-    packet.U8(MsgMessageBody).U32(seq).Bytes(data);
+    packet.U8(MsgMessageBody).U32(seq).U8(pacing ? 1 : 0).Bytes(data);
     this->BroadcastLocked(packet.Data());
     this->messageBodies[seq]    = std::move(data);
+    if (pacing)
+    {
+        this->pacingMessages.insert(seq);
+    }
     this->inflightMessages[seq] = stream.player;
     this->RouteMessageLocked(stream, seq);
 }
@@ -3627,15 +3651,13 @@ int Session::SendPluginMessage(const void* data, unsigned int size)
     return 1;
 }
 
-const void* Session::GetPluginMessage(unsigned int frame, unsigned int index, unsigned int* size)
+bool Session::MessagesAtLocked(std::unique_lock<std::mutex>& lock, uint32_t frame, std::vector<uint32_t>& messages)
 {
-    std::unique_lock<std::mutex> lock(this->mutex);
-    *size = 0;
-
+    messages.clear();
     Stream* stream = this->MessageStreamLocked();
     if (stream == nullptr || !this->gameRunning || frame < MessageDelayFrames)
     {
-        return nullptr;
+        return false;
     }
 
     // the messages the frame MessageDelayFrames back carries, waited for like
@@ -3645,14 +3667,26 @@ const void* Session::GetPluginMessage(unsigned int frame, unsigned int index, un
     Stream::Used* used = this->FetchLocked(lock, *stream, carrier, &ended);
     if (ended)
     {
-        return nullptr;
+        return false;
     }
     if (used != nullptr)
     {
         used->messagesRead = true;
     }
 
-    std::vector<uint32_t> messages = used != nullptr ? used->messages : this->MessagesOfLocked(*stream, carrier);
+    messages = used != nullptr ? used->messages : this->MessagesOfLocked(*stream, carrier);
+    return !messages.empty();
+}
+
+const void* Session::GetPluginMessage(unsigned int frame, unsigned int index, unsigned int* size)
+{
+    std::unique_lock<std::mutex> lock(this->mutex);
+    *size = 0;
+
+    // (the host's pacing isn't the plugin's: the core gets it from Pacing)
+    std::vector<uint32_t> messages;
+    this->MessagesAtLocked(lock, frame, messages);
+    std::erase_if(messages, [this](uint32_t seq) { return this->pacingMessages.count(seq) != 0; });
     if (index >= messages.size())
     {
         return nullptr;
@@ -3677,6 +3711,101 @@ int Session::Speaker(void)
     // is over, so this doesn't change during a game)
     std::lock_guard<std::mutex> lock(this->mutex);
     return this->gameRunning && this->info.isHost ? 1 : 0;
+}
+
+//
+// Pacing: the speed factor and the speed limiter
+//
+
+int Session::CoreRequestPacing(void* context, int speedFactor, int limiter)
+{
+    return static_cast<Session*>(context)->RequestPacing(speedFactor, limiter);
+}
+
+int Session::CorePacing(void* context, unsigned int frame, int* speedFactor, int* limiter)
+{
+    return static_cast<Session*>(context)->Pacing(frame, speedFactor, limiter);
+}
+
+int Session::RequestPacing(int speedFactor, int limiter)
+{
+    // Only the host changes them, for everyone, and only in Lockstep: in the
+    // other modes a machine runs on without waiting for the others (on
+    // guesses in Rollback, on one writer's frames in Authority and Golf), so
+    // a faster one would leave the rest behind. The session switches to
+    // Lockstep first.
+    Mode mode;
+    uint8_t authorityPlayer;
+    {
+        std::lock_guard<std::mutex> lock(this->mutex);
+        if (!this->info.isHost || this->ended || !this->gameRunning)
+        {
+            return 0;
+        }
+        mode            = this->info.mode;
+        authorityPlayer = this->info.authorityPlayer;
+    }
+    std::string error;
+    if (mode != Mode::Lockstep && !this->SetMode(Mode::Lockstep, authorityPlayer, error))
+    {
+        return 0;
+    }
+
+    std::lock_guard<std::mutex> lock(this->mutex);
+    if (this->ended || !this->gameRunning)
+    {
+        return 0;
+    }
+    if (speedFactor > 0)
+    {
+        this->pacingSpeed = speedFactor;
+    }
+    if (limiter >= 0)
+    {
+        this->pacingLimiter = limiter != 0;
+    }
+    this->SendPacingLocked();
+    return 1;
+}
+
+void Session::SendPacingLocked(void)
+{
+    // (host) a message like an execution plugin's, so it applies at the same
+    // frame on every machine, MessageDelayFrames after the frame carrying it
+    Stream* stream = this->MessageStreamLocked();
+    if (stream == nullptr)
+    {
+        return;
+    }
+    uint16_t speed = static_cast<uint16_t>(this->pacingSpeed);
+    this->AddMessageLocked(*stream,
+                           {static_cast<uint8_t>(speed & 0xFF), static_cast<uint8_t>(speed >> 8),
+                            static_cast<uint8_t>(this->pacingLimiter ? 1 : 0)},
+                           true);
+}
+
+int Session::Pacing(unsigned int frame, int* speedFactor, int* limiter)
+{
+    std::unique_lock<std::mutex> lock(this->mutex);
+    std::vector<uint32_t> messages;
+    if (!this->MessagesAtLocked(lock, frame, messages))
+    {
+        return 0;
+    }
+    // the last one, if a frame carries several
+    int found = 0;
+    for (uint32_t seq : messages)
+    {
+        auto body = this->messageBodies.find(seq);
+        if (this->pacingMessages.count(seq) == 0 || body == this->messageBodies.end() || body->second.size() != 3)
+        {
+            continue;
+        }
+        *speedFactor = body->second[0] | (body->second[1] << 8);
+        *limiter     = body->second[2];
+        found        = 1;
+    }
+    return found;
 }
 
 

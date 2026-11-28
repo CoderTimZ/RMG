@@ -55,6 +55,11 @@ CORE_EXPORT bool CoreHasNetplayNew(void)
     return l_HasCallbacks;
 }
 
+CORE_EXPORT bool CoreIsNetplayNewGuest(void)
+{
+    return l_HasCallbacks && !l_Callbacks.is_host;
+}
+
 CORE_EXPORT std::string CoreGetNetplayNewRollbackProblem(std::string rspPlugin, std::string gfxPlugin)
 {
     // (Pixels GLideN64 copies from the GPU to RDRAM can come out different
@@ -119,11 +124,6 @@ bool CoreAttachNetplayNew(void)
     }
 
     return true;
-}
-
-bool CoreIsNetplayNewGuest(void)
-{
-    return l_HasCallbacks && !l_Callbacks.is_host;
 }
 
 void CoreDetachNetplayNew(void)

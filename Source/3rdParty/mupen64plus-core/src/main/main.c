@@ -507,12 +507,20 @@ void main_speedup(int percent)
 
 static void main_speedset(int percent)
 {
-    if (netplay_is_init() || netplay_new_active())
+    if (netplay_is_init())
         return;
 
     if (percent < 1 || percent > 1000)
     {
         DebugMessage(M64MSG_WARNING, "Invalid speed setting %i percent", percent);
+        return;
+    }
+    /* in the new netplay, the host's change goes to everyone and applies
+     * at the same frame on every machine (main_netplay_new_pacing); a
+     * guest can't change it */
+    if (netplay_new_active())
+    {
+        netplay_new_request_pacing(percent, -1);
         return;
     }
     // disable fast-forward if it's enabled
@@ -559,10 +567,38 @@ void main_set_fastforward(int enable)
 
 static void main_set_speedlimiter(int enable)
 {
-    if ((netplay_is_init() && !netplay_lag()) || netplay_new_active())
+    if (netplay_is_init() && !netplay_lag())
         return;
 
+    /* (see main_speedset) */
+    if (netplay_new_active())
+    {
+        netplay_new_request_pacing(-1, enable ? 1 : 0);
+        return;
+    }
+
     l_MainSpeedLimit = enable ? 1 : 0;
+}
+
+/* The new netplay: the speed factor and the speed limiter the host chose,
+ * at the end of the same frame on every machine. They only change how fast
+ * the game runs here (the limiter's sleep and the audio's resampling), not
+ * what it does. */
+void main_netplay_new_pacing(int speed_factor, int limiter)
+{
+    if (speed_factor >= 1 && speed_factor <= 1000 && speed_factor != l_SpeedFactor)
+    {
+        l_SpeedFactor = speed_factor;
+        main_message(M64MSG_STATUS, OSD_BOTTOM_LEFT, "%s %d%%", "Playback speed:", l_SpeedFactor);
+        audio.setSpeedFactor(l_SpeedFactor);
+        StateChanged(M64CORE_SPEED_FACTOR, l_SpeedFactor);
+    }
+    if ((limiter ? 1 : 0) != l_MainSpeedLimit)
+    {
+        l_MainSpeedLimit = limiter ? 1 : 0;
+        main_message(M64MSG_STATUS, OSD_BOTTOM_LEFT, l_MainSpeedLimit ? "Speed limiter enabled" : "Speed limiter disabled");
+        StateChanged(M64CORE_SPEED_LIMITER, l_MainSpeedLimit);
+    }
 }
 
 void main_speedlimiter_toggle(void)
@@ -2102,8 +2138,9 @@ m64p_error main_run(void)
     l_CurrentVI = 0;
     l_LastVITime = -1;
 
-    /* A game of the new netplay runs at normal speed with the speed limiter
-     * on (nobody can change them during it), whatever an earlier game left */
+    /* A game of the new netplay starts at normal speed with the speed
+     * limiter on (only the host can change them during it, for everyone),
+     * whatever an earlier game left */
     if (netplay_new_active() && (l_SpeedFactor != 100 || !l_MainSpeedLimit))
     {
         DebugMessage(M64MSG_INFO, "Netplay: resetting the speed (%d%%) and the speed limiter (%s) left by an earlier game",

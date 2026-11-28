@@ -887,10 +887,12 @@ void MainWindow::updateActions(bool inEmulation, bool isPaused)
     this->action_System_Screenshot->setEnabled(inEmulation);
     this->action_System_Screenshot->setShortcut(QKeySequence(keyBinding));
     keyBinding = QString::fromStdString(CoreSettingsGetStringValue(SettingsID::KeyBinding_LimitFPS));
-    this->action_System_LimitFPS->setEnabled(inEmulation && !(CoreHasInitNetplay() || CoreHasNetplayNew()));
+    // in the new netplay, the host changes them for everyone (the session
+    // switches to Lockstep for it)
+    this->action_System_LimitFPS->setEnabled(inEmulation && !(CoreHasInitNetplay() || CoreIsNetplayNewGuest()));
     this->action_System_LimitFPS->setShortcut(QKeySequence(keyBinding));
     this->action_System_LimitFPS->setChecked(CoreIsSpeedLimiterEnabled());
-    this->menuSpeedFactor->setEnabled(inEmulation && !(CoreHasInitNetplay() || CoreHasNetplayNew()));
+    this->menuSpeedFactor->setEnabled(inEmulation && !(CoreHasInitNetplay() || CoreIsNetplayNewGuest()));
     keyBinding = QString::fromStdString(CoreSettingsGetStringValue(SettingsID::KeyBinding_SaveState));
     // the core ignores savestates during netplay
     this->action_System_SaveState->setEnabled(inEmulation && !CoreHasNetplayNew());
@@ -2906,6 +2908,21 @@ void MainWindow::on_Core_StateCallback(CoreStateCallbackType type, int value)
         case CoreStateCallbackType::SpeedFactor:
         {
             OnScreenDisplaySetMessage("Playback speed: " + std::to_string(value) + "%");
+            // (in the new netplay it changes a moment after the host chose
+            // it, and goes back to 100% when the host leaves Lockstep)
+            for (QAction* speedAction : this->menuSpeedFactor->actions())
+            {
+                if (speedAction->objectName() == "actionSpeed" + QString::number(value))
+                {
+                    speedAction->setChecked(true);
+                }
+            }
+        } break;
+        case CoreStateCallbackType::SpeedLimiter:
+        {
+            // (only the new netplay reports it)
+            this->action_System_LimitFPS->setChecked(value != 0);
+            OnScreenDisplaySetMessage(value != 0 ? "Speed limiter enabled" : "Speed limiter disabled");
         } break;
         case CoreStateCallbackType::AudioVolume:
         {

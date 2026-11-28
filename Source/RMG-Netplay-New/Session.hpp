@@ -32,7 +32,7 @@
 namespace NetplayNew
 {
 // bump whenever messages change; machines with different versions can't play together
-constexpr uint32_t ProtocolVersion = 11;
+constexpr uint32_t ProtocolVersion = 12;
 constexpr uint16_t DefaultPort     = 6420;
 // players and spectators, including the host
 constexpr int MaxPlayers = 8;
@@ -473,10 +473,16 @@ class Session
     // stream), which it sends to the stream's authority again if a player
     // who wrote the stream leaves
     std::map<uint32_t, std::vector<uint8_t>> messageBodies;
+    // the messages that are the host's pacing (u16 speed factor, u8 speed
+    // limiter), which the core applies instead of the plugin getting them
+    std::set<uint32_t> pacingMessages;
     uint32_t messageSeq = 0;
     std::map<uint32_t, uint8_t> inflightMessages;
     // the message get_message returned last
     std::vector<uint8_t> messageBuffer;
+    // (host) the speed factor and the speed limiter it sent last
+    int pacingSpeed    = 100;
+    bool pacingLimiter = true;
 
     // desync detection: this machine's hashes, and on the host everyone's
     // hashes that it can't compare yet (player -> frame -> hash)
@@ -564,7 +570,12 @@ class Session
     // host plays no port); (host) numbering a new one and sending its bytes
     // to everyone; and passing one on to its stream's authority
     Stream* MessageStreamLocked(void);
-    void AddMessageLocked(Stream& stream, std::vector<uint8_t> data);
+    void AddMessageLocked(Stream& stream, std::vector<uint8_t> data, bool pacing = false);
+    // (host) sends pacingSpeed and pacingLimiter to everyone, as a message
+    void SendPacingLocked(void);
+    // the messages (of any kind) that apply at the end of a frame, waited
+    // for like its input; false if there are none, or the game ended
+    bool MessagesAtLocked(std::unique_lock<std::mutex>& lock, uint32_t frame, std::vector<uint32_t>& messages);
     void RouteMessageLocked(Stream& stream, uint32_t seq);
     void ForgetFinalMessagesLocked(Stream& stream, uint32_t from, uint32_t to);
     // the messages a frame carries, without any whose number an earlier frame
@@ -617,6 +628,8 @@ class Session
     static int CoreSpeaker(void* context);
     static int CoreLogHashParts(void* context, unsigned int ready);
     static const char* CoreStateDumpPath(void* context, unsigned int frame);
+    static int CoreRequestPacing(void* context, int speedFactor, int limiter);
+    static int CorePacing(void* context, unsigned int frame, int* speedFactor, int* limiter);
 
     int Sync(m64p_netplay_new_sync kind, void* data, unsigned int size);
     int ConfigurePorts(const m64p_netplay_new_port local[4], m64p_netplay_new_port ports[4]);
@@ -631,6 +644,8 @@ class Session
     int Speaker(void);
     int LogHashParts(unsigned int ready);
     const char* StateDumpPath(unsigned int frame);
+    int RequestPacing(int speedFactor, int limiter);
+    int Pacing(unsigned int frame, int* speedFactor, int* limiter);
 };
 } // namespace NetplayNew
 

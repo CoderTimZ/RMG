@@ -81,6 +81,8 @@ void main_speedup(int percent);
 void main_speeddown(int percent);
 void main_set_fastforward(int enable);
 void main_speedlimiter_toggle(void);
+/* the new netplay's speed factor and speed limiter, at the end of a frame */
+void main_netplay_new_pacing(int speed_factor, int limiter);
 
 void main_take_next_screenshot(void);
 

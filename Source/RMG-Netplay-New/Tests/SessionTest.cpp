@@ -107,6 +107,8 @@ struct Machine
     // sent, and the ones each frame delivered (in the end, after re-runs)
     std::vector<std::string> sent;
     std::vector<std::vector<std::string>> delivered;
+    // the host's pacing as the core applied it: (frame, speed factor, limiter)
+    std::vector<std::array<int, 3>> pacing;
     bool speaker = false;
     // send a message on every frame from this one for 30 frames (0: don't)
     unsigned messageBurstAt = 0;
@@ -309,6 +311,8 @@ static void emulate(Machine& m, bool isHost, InputFunction inputOf)
     unsigned nextSample = 0;
     unsigned rerunUntil = 0;
     unsigned confirmed = 0;
+    int speedFactor = 100;
+    bool limiter    = true;
 
     // at a frame boundary; returns true if the game went back (frame is the
     // frame to run next)
@@ -509,6 +513,16 @@ static void emulate(Machine& m, bool isHost, InputFunction inputOf)
             }
         }
 
+        // like the core: the host's speed, after the messages (a re-run
+        // frame applied it when it ran live); it isn't part of the state
+        int newSpeed = 0, newLimiter = 0;
+        if (!rerun && cb->pacing(cb->context, frame, &newSpeed, &newLimiter))
+        {
+            m.pacing.push_back({int(frame), newSpeed, newLimiter});
+            speedFactor = newSpeed;
+            limiter     = newLimiter != 0;
+        }
+
         for (int port = 0; port < 4; port++)
         {
             state = (state ^ m.seen[frame][port]) * 0x100000001b3ull;
@@ -572,10 +586,12 @@ static void emulate(Machine& m, bool isHost, InputFunction inputOf)
             continue;
         }
 
-        // a frame takes about 16 ms, with jitter (unless catching up or re-run)
+        // a frame takes about 16 ms at 100%, with jitter (unless catching up
+        // or re-run); without the speed limiter, as long as emulating it
         if (!rerun && !(r & M64P_NETPLAY_NEW_SKIP_LIMITER))
         {
-            std::this_thread::sleep_for(std::chrono::microseconds(14000 + rng() % 5000 + ((r & M64P_NETPLAY_NEW_SLOW_DOWN) ? 1000 : 0)));
+            unsigned us = 14000 + rng() % 5000 + ((r & M64P_NETPLAY_NEW_SLOW_DOWN) ? 1000 : 0);
+            std::this_thread::sleep_for(std::chrono::microseconds(limiter ? us * 100 / unsigned(speedFactor) : m.busyUs));
         }
     }
     m.finalFrames = confirmed;
@@ -1515,6 +1531,74 @@ int main()
             set_mode(*host.session, Mode::Rollback);
         };
         s.check = rolledBack;
+        scenarios.push_back(s);
+    }
+
+    // The host changes the speed in Authority mode: the session switches to
+    // Lockstep, and every machine gets the speed factor, then the speed
+    // limiter off, at the same frames. A guest can't change them. Switching
+    // to Golf puts them back to 100% and on, everywhere.
+    {
+        Scenario s;
+        s.name = "The host changes the speed in Authority (to Lockstep), then Golf puts it back";
+        s.port = 47138;
+        s.mode = Mode::Authority;
+        s.playerIsAuthority = true;
+        auto problems = std::make_shared<std::string>();
+        s.during = [problems](Machine& host, Machine& player, Machine&) {
+            std::this_thread::sleep_for(3s);
+            const m64p_netplay_new_callbacks* cb = host.session->GetCallbacks();
+            if (!cb->request_pacing(cb->context, 200, -1))
+            {
+                *problems += "  FAIL: the host couldn't change the speed\n";
+            }
+            if (host.session->GetInfo().mode != Mode::Lockstep)
+            {
+                *problems += "  FAIL: changing the speed didn't switch to Lockstep\n";
+            }
+            const m64p_netplay_new_callbacks* guest = player.session->GetCallbacks();
+            if (guest->request_pacing(guest->context, 50, -1))
+            {
+                *problems += "  FAIL: a guest changed the speed\n";
+            }
+            std::this_thread::sleep_for(1s);
+            cb->request_pacing(cb->context, -1, 0);
+            std::this_thread::sleep_for(500ms);
+            set_mode(*host.session, Mode::Golf);
+        };
+        s.check = [problems](Machine& host, Machine& player, Machine& spectator) {
+            std::printf("%s", problems->c_str());
+            if (!problems->empty())
+            {
+                return false;
+            }
+            for (Machine* m : {&host, &player, &spectator})
+            {
+                std::printf("  [%s] pacing:", m->label);
+                for (const auto& [frame, speed, limiter] : m->pacing)
+                {
+                    std::printf(" frame %d %d%% limiter %s;", frame, speed, limiter ? "on" : "off");
+                }
+                std::printf("\n");
+            }
+            if (host.pacing.size() != 3 || host.pacing[0][1] != 200 || host.pacing[0][2] != 1 ||
+                host.pacing[1][1] != 200 || host.pacing[1][2] != 0 || host.pacing[2][1] != 100 || host.pacing[2][2] != 1)
+            {
+                std::printf("  FAIL: the host's pacing wasn't 200%% on, 200%% off, then 100%% on\n");
+                return false;
+            }
+            if (player.pacing != host.pacing || spectator.pacing != host.pacing)
+            {
+                std::printf("  FAIL: the pacing changed at different frames, or to different values\n");
+                return false;
+            }
+            if (host.session->GetInfo().mode != Mode::Golf)
+            {
+                std::printf("  FAIL: the session isn't in Golf in the end\n");
+                return false;
+            }
+            return true;
+        };
         scenarios.push_back(s);
     }
 

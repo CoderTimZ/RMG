@@ -101,6 +101,11 @@ void netplay_new_interrupt_end(void);
  * shown, played or rumbled, and nothing waits for it. */
 int netplay_new_rerunning(void);
 
+/* This machine's user asked for a speed factor (percent, or -1 to keep it)
+ * and the speed limiter on or off (or -1); the session applies it on every
+ * machine at a later frame. Returns 0 if they can't (a guest). */
+int netplay_new_request_pacing(int speed_factor, int limiter);
+
 /* The save files (EEPROM, SRAM, FlashRAM, memory paks), which rollback
  * keeps with each saved state. Writing them to disk waits until the game
  * that wrote them is final (see netplay_new_defer_save). */

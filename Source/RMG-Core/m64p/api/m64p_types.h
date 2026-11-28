@@ -252,7 +252,7 @@ typedef struct {
  * choosing (the same everywhere) every machine's core hands it to its
  * plugin (get_message), so every game applies it at the same point. */
 
-#define M64P_NETPLAY_NEW_API_VERSION 0x010800
+#define M64P_NETPLAY_NEW_API_VERSION 0x010900
 
 /* the largest message send_message() takes */
 #define M64P_NETPLAY_NEW_MAX_MESSAGE 32768
@@ -410,6 +410,22 @@ typedef struct {
    * same point on every machine), unless it goes back to an earlier frame
    * before that. */
   const char* (*state_dump_path)(void* context, unsigned int frame);
+
+  /* Pacing: the speed factor and the speed limiter (both may be NULL; then
+   * neither changes during a game). They change only how fast the game
+   * runs on each machine, never what it does.
+   *
+   * This machine's user asked for a speed factor (percent, or -1 to keep
+   * it) and the speed limiter on or off (1 or 0, or -1 to keep it). Returns
+   * 0 if they can't change it (only the host can). It doesn't apply here
+   * at once: pacing() says when. */
+  int (*request_pacing)(void* context, int speed_factor, int limiter);
+
+  /* Asked at the end of every frame, after get_message: returns 1 and sets
+   * the speed factor and the speed limiter when they change at the end of
+   * this frame (the same frame on every machine), else 0. May block like
+   * get_input. */
+  int (*pacing)(void* context, unsigned int frame, int* speed_factor, int* limiter);
 } m64p_netplay_new_callbacks;
 
 /* ----------------------------------------- */
