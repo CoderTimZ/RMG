@@ -70,10 +70,17 @@ struct Machine
     std::atomic<int> pausedEvents{0};
     std::atomic<int> desyncEvents{0};
     std::atomic<int> resyncEvents{0};
-    // pretend this machine's game is different for this one frame (0: it isn't)
+    // pretend this machine's game drifts apart at this frame, for ApartFrames
+    // frames, then is the same again (0: it doesn't)
     unsigned desyncAt = 0;
     // pretend this machine's game drifts apart for good from this frame on (0: it doesn't)
     unsigned desyncFrom = 0;
+    // pretend this machine's memory alone differs from this frame on, like
+    // pixels from another graphics card (0: it doesn't)
+    unsigned memoryFrom = 0;
+    // pretend this machine's core state differs for this one frame only, like
+    // a game drawing by a pixel that differs (0: it doesn't)
+    unsigned blipAt = 0;
     // desync diagnostics, as the stand-in core got them: the frames whose
     // hash parts it logged, and the state dumps it saved (every frame asked
     // for, how often, and the last one: its frame, file and state)
@@ -209,6 +216,23 @@ static int pak_switch_of(bool host, unsigned frame)
         }
     }
     return -1;
+}
+
+// how long a game that drifts apart and back (desyncAt) differs: longer than
+// an episode the session calls a desync (CoreApartFrames, 30)
+constexpr unsigned ApartFrames = 60;
+
+// whether the pretend game's core state differs from everyone else's at a frame
+static bool CoreDiffers(const Machine& m, unsigned frame)
+{
+    return (m.desyncAt != 0 && frame >= m.desyncAt && frame < m.desyncAt + ApartFrames) ||
+           (m.desyncFrom != 0 && frame >= m.desyncFrom) || (m.blipAt != 0 && frame == m.blipAt);
+}
+
+// whether anything differs (memory differs whenever the core state does)
+static bool Differs(const Machine& m, unsigned frame)
+{
+    return CoreDiffers(m, frame) || (m.memoryFrom != 0 && frame >= m.memoryFrom);
 }
 
 static void emulate(Machine& m, bool isHost, InputFunction inputOf)
@@ -489,9 +513,14 @@ static void emulate(Machine& m, bool isHost, InputFunction inputOf)
         {
             state = (state ^ m.seen[frame][port]) * 0x100000001b3ull;
         }
-        // (only the hash reported for that frame differs, not the state carried into the next)
+        // (only the hash reported for that frame differs, not the state carried
+        // into the next; its upper half is the core state, the lower memory)
         uint64_t hash = state;
-        if ((m.desyncAt != 0 && frame == m.desyncAt) || (m.desyncFrom != 0 && frame >= m.desyncFrom))
+        if (CoreDiffers(m, frame))
+        {
+            hash ^= uint64_t(1) << 32;
+        }
+        if (Differs(m, frame))
         {
             hash ^= 1;
         }
@@ -567,10 +596,15 @@ struct Scenario
     unsigned playerBusyUs = 3000;
     InputFunction inputOf;
     unsigned playerLeavesAt = 0;
-    // the spectator's game is different for one frame (and then the same again)
+    // the spectator's game drifts apart at this frame, and is the same again
+    // ApartFrames later
     unsigned spectatorDesyncsAt = 0;
     // the spectator's game drifts apart for good from this frame on
     unsigned spectatorDesyncsFrom = 0;
+    // only the spectator's memory differs from this frame on (no desync)
+    unsigned spectatorMemoryFrom = 0;
+    // the spectator's core state differs for this one frame only (no desync)
+    unsigned spectatorBlipAt = 0;
     // RMG_NETPLAY_NEW_DELAY_MS for this scenario (0: none)
     unsigned delayMs = 0;
     // the execution plugin every machine has (none: empty)
@@ -703,6 +737,8 @@ static bool run(const Scenario& scenario)
     player.busyUs = scenario.playerBusyUs;
     spectator.desyncAt   = scenario.spectatorDesyncsAt;
     spectator.desyncFrom = scenario.spectatorDesyncsFrom;
+    spectator.memoryFrom = scenario.spectatorMemoryFrom;
+    spectator.blipAt     = scenario.spectatorBlipAt;
 
     player.session->SetHasGame(true, info);
     spectator.session->SetHasGame(true, info);
@@ -979,18 +1015,32 @@ static bool run(const Scenario& scenario)
     }
 
     // Desync diagnostics: every machine logged the hash parts of each frame
-    // where the spectator's game drifted apart (not where it came back), and
-    // after the first desync saved its state once, at the end of the same
-    // frame as everyone else, from the final run of that frame
+    // where the spectator's game started to differ in any way and where it
+    // drifted apart (not where it came back), and after the first desync saved
+    // its state once, at the end of the same frame as everyone else, from the
+    // final run of that frame
     {
+        std::vector<int> logged;
         std::vector<int> drifts;
+        for (unsigned f = 1; f < spectator.stateAt.size(); f++)
+        {
+            if (Differs(spectator, f) && !Differs(spectator, f - 1))
+            {
+                logged.push_back(int(f));
+            }
+        }
         for (unsigned f : {scenario.spectatorDesyncsAt, scenario.spectatorDesyncsFrom})
         {
             if (f != 0)
             {
                 drifts.push_back(int(f));
+                if (std::find(logged.begin(), logged.end(), int(f)) == logged.end())
+                {
+                    logged.push_back(int(f));
+                }
             }
         }
+        std::sort(logged.begin(), logged.end());
         std::vector<Machine*> machines = {&host, &spectator};
         if (scenario.playerLeavesAt == 0)
         {
@@ -998,10 +1048,10 @@ static bool run(const Scenario& scenario)
         }
         for (Machine* m : machines)
         {
-            if (m->partsLogged != drifts)
+            if (m->partsLogged != logged)
             {
-                std::printf("  FAIL: [%s] logged the hash parts of %zu frames, not of the %zu where a game drifted apart\n",
-                            m->label, m->partsLogged.size(), drifts.size());
+                std::printf("  FAIL: [%s] logged the hash parts of %zu frames, not of the %zu where a game started to differ\n",
+                            m->label, m->partsLogged.size(), logged.size());
                 ok = false;
             }
             if (drifts.empty())
@@ -1158,8 +1208,9 @@ int main()
     // look around with the C buttons, which Mario Golf's mask ignores.
     {
         Scenario s;
-        s.name = "Golf, taking turns, and the spectator apart at frame 150 only";
+        s.name = "Golf, taking turns, the spectator apart at frame 150 for a moment, and its core state different at 400 alone";
         s.spectatorDesyncsAt = 150;
+        s.spectatorBlipAt    = 400;
         s.port = 47124;
         s.internalName = "MarioGolf64";
         s.mode = Mode::Golf;
@@ -1364,8 +1415,10 @@ int main()
     // makes some guesses wrong. The host pauses in the middle.
     {
         Scenario s;
-        s.name = "Rollback at lag 0, with a pause, and the spectator apart at frame 300 only";
-        s.spectatorDesyncsAt = 300;
+        s.name = "Rollback at lag 0, with a pause, the spectator apart at frame 300 for a moment, then its memory alone different from 600 (and its core state at 900 alone)";
+        s.spectatorDesyncsAt  = 300;
+        s.spectatorMemoryFrom = 600;
+        s.spectatorBlipAt     = 900;
         s.port = 47129;
         s.mode = Mode::Rollback;
         s.hostLag = 0;

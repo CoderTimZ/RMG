@@ -64,7 +64,8 @@ enum MessageType : uint8_t
     // input channel, guest -> host: u32 first frame, u8 count, count * u64 state hash
     MsgHashes,
     // host -> all: u8 player, u32 frame, u8 apart; the player's game drifted
-    // apart from the host's at that frame (apart 1), or is the same again (0)
+    // apart from the host's at that frame (apart 1), or is the same again (0),
+    // or only differs there in a way that's logged (DesyncLogOnly)
     MsgDesync,
     // owner -> (host ->) authority: u8 stream, u8 port index, u8 event (a pak
     // switch, or from the host the state dump mark, see DumpMark); for the
@@ -136,6 +137,32 @@ constexpr uint32_t HashBatch = 10;
 
 // hashes older than this many frames are forgotten
 constexpr uint32_t HashWindow = 60 * 60;
+
+// The desync check (see CompareHashLocked): a player's game drifted apart
+// once its core state has differed in CoreApartFrames compared frames, with
+// gaps of fewer than CoreGapFrames frames where it's the same, and is back
+// together once it has been the same for CoreTogetherFrames in a row.
+// - A real split never heals: the games hold different values, and the
+//   branches they take on them differ in every game frame they're used, so
+//   the core state keeps differing.
+// - A cosmetic difference (pixels from the GPU) can reach the core state only
+//   where the game branches on a pixel: part of drawing one picture, over
+//   with it. Separate blips like that never add up, since a run ends at the
+//   first gap of CoreGapFrames.
+// - Half a second (30 frames at 60 VI/s) is far longer than such a moment,
+//   and short enough that a split is reported long before players notice it.
+// - A game updates every 2 or 3 VIs at 30 or 20 fps, and a split can show in
+//   only those frames, so gaps under 10 VIs don't end a run.
+// - Back together takes four times as long as drifting apart, so a split
+//   game that happens to be the same for a moment doesn't flap.
+constexpr uint32_t CoreApartFrames    = 30;
+constexpr uint32_t CoreGapFrames      = 10;
+constexpr uint32_t CoreTogetherFrames = 120;
+// differences that aren't desyncs have their hash parts logged this many
+// times a game at most
+constexpr uint32_t MaxPartsLogged = 8;
+// MsgDesync's third field when the others are only to log their hash parts
+constexpr uint8_t DesyncLogOnly = 2;
 
 uint64_t now_ms(void)
 {
@@ -1441,19 +1468,25 @@ void Session::HandleGuestMessage(uint8_t type, PacketReader& reader, std::vector
     {
         uint8_t player = reader.U8();
         uint32_t frame = reader.U32();
-        bool apart     = reader.U8() != 0;
+        uint8_t kind   = reader.U8();
+        bool apart     = kind == 1;
+        if (kind == DesyncLogOnly)
+        {
+            // only for the logs: every machine logs its hash's parts for that frame
+            if (std::find(this->partsToLog.begin(), this->partsToLog.end(), frame) == this->partsToLog.end())
+            {
+                this->partsToLog.push_back(frame);
+            }
+            break;
+        }
         if (this->info.playing && apart != (this->info.desyncs.count(player) != 0))
         {
             std::string who = player == this->info.myId ? std::string("Your game") : this->PlayerNameLocked(player) + "'s game";
             if (apart)
             {
+                // (the host has every machine log its hash's parts for that frame, see LogPartsLocked)
                 this->info.desyncs[player] = frame;
                 events.push_back({EventType::Desync, who + " drifted apart from the host's at frame " + std::to_string(frame), {}});
-                // every machine logs its hash's parts for that frame, to compare
-                if (std::find(this->partsToLog.begin(), this->partsToLog.end(), frame) == this->partsToLog.end())
-                {
-                    this->partsToLog.push_back(frame);
-                }
             }
             else
             {
@@ -1718,12 +1751,26 @@ void Session::HandleHashes(PeerId peer, PacketReader& reader)
 
 void Session::CompareHashLocked(uint8_t player, uint32_t frame, uint64_t hash, std::vector<Event>& events)
 {
-    // the host compares everyone's game with its own, frame after frame, and
-    // tells everyone whenever a player's drifts apart or comes back together
-    // (a difference only in memory the game overwrites soon heals by itself)
-    auto last = this->lastCompared.find(player);
-    if (last != this->lastCompared.end() && frame <= last->second)
+    // The host compares everyone's game with its own, frame after frame. A
+    // frame's hash has two halves (see frame_hash in m64p_types.h): the core
+    // state (the CPU's registers, CP0 with where the frame's interrupt found
+    // the CPU, the event queue, the input path) and memory.
+    //
+    // A real split in the game spreads to the core state and stays: other
+    // values make the game take other branches, which moves where the CPU is
+    // and when what it starts finishes. A cosmetic difference, pixels a video
+    // plugin copied from the GPU (they differ between graphics cards and
+    // resolutions, and in frames re-run after a rollback), stays in memory,
+    // or reaches the core state only for a moment (while the game copies them,
+    // or draws by them). So only a core state that differs in CoreApartFrames
+    // compared frames, with gaps of fewer than CoreGapFrames, counts as
+    // drifting apart; everything else is only logged (with the hash parts on
+    // every machine, to compare by hand).
+    auto& c = this->comparisons[player];
+    if (c.compared && frame <= c.last)
     {
+        // (a hash sent again for an earlier frame, which would put drifting
+        // apart and coming back together out of order)
         return;
     }
 
@@ -1740,37 +1787,98 @@ void Session::CompareHashLocked(uint8_t player, uint32_t frame, uint64_t hash, s
         return;
     }
 
-    this->lastCompared[player] = frame;
-    bool apart = mine->second != hash;
-    if (apart == (this->info.desyncs.count(player) != 0))
+    c.compared = true;
+    c.last     = frame;
+    const bool coreDiffers   = (mine->second >> 32) != (hash >> 32);
+    const bool memoryDiffers = static_cast<uint32_t>(mine->second) != static_cast<uint32_t>(hash);
+    const bool apart         = this->info.desyncs.count(player) != 0;
+    const std::string who    = this->PlayerNameLocked(player);
+
+    // the log: where any difference starts and ends
+    const bool differs = coreDiffers || memoryDiffers;
+    if (differs != c.differs)
+    {
+        c.differs = differs;
+        if (differs)
+        {
+            events.push_back({EventType::Log, who + "'s game differs from yours from frame " + std::to_string(frame) +
+                                                  (coreDiffers ? " (core state and " : " (") +
+                                                  (memoryDiffers ? "memory)" : "core state only)"), {}});
+            this->LogPartsLocked(player, frame, false);
+        }
+        else
+        {
+            events.push_back({EventType::Log, who + "'s game is the same as yours again at frame " + std::to_string(frame), {}});
+        }
+    }
+
+    // (a run of differing core states goes on over a few frames where they
+    // happen to be the same: a game that updates every 2nd or 3rd frame can
+    // differ only in those)
+    if (coreDiffers)
+    {
+        if (c.coreRun++ == 0)
+        {
+            c.coreFrom = frame;
+        }
+        c.coreSame = 0;
+    }
+    else if (++c.coreSame >= CoreGapFrames)
+    {
+        c.coreRun = 0;
+    }
+
+    if (!apart && c.coreRun >= CoreApartFrames)
+    {
+        // drifted apart, from the first frame its core state differed
+        this->info.desyncs[player] = c.coreFrom;
+        events.push_back({EventType::Desync, who + "'s game drifted apart from yours at frame " + std::to_string(c.coreFrom), {}});
+        // the hash's parts for that frame go into every machine's log (the
+        // others' once the message below arrives), and the first desync of
+        // the game has every machine save its state
+        this->LogPartsLocked(player, c.coreFrom, true);
+        this->RequestDumpLocked();
+    }
+    else if (apart && c.coreSame >= CoreTogetherFrames)
+    {
+        // back together: the core state has been the same for a while (memory
+        // can still differ by pixels from the GPU)
+        this->info.desyncs.erase(player);
+        events.push_back({EventType::Resync, who + "'s game is the same as yours again at frame " +
+                                                 std::to_string(frame + 1 - CoreTogetherFrames), {}});
+    }
+    else
     {
         return;
     }
 
-    if (apart)
-    {
-        this->info.desyncs[player] = frame;
-        events.push_back({EventType::Desync, this->PlayerNameLocked(player) + "'s game drifted apart from yours at frame " +
-                                                 std::to_string(frame), {}});
-        // the hash's parts for that frame go into every machine's log (the
-        // others' once the message below arrives), and the first desync of
-        // the game has every machine save its state
-        if (std::find(this->partsToLog.begin(), this->partsToLog.end(), frame) == this->partsToLog.end())
-        {
-            this->partsToLog.push_back(frame);
-        }
-        this->RequestDumpLocked();
-    }
-    else
-    {
-        this->info.desyncs.erase(player);
-        events.push_back({EventType::Resync, this->PlayerNameLocked(player) + "'s game is the same as yours again at frame " +
-                                                 std::to_string(frame), {}});
-    }
+    bool nowApart = this->info.desyncs.count(player) != 0;
     PacketWriter message;
-    message.U8(MsgDesync).U8(player).U32(frame).U8(apart ? 1 : 0);
+    message.U8(MsgDesync).U8(player).U32(nowApart ? c.coreFrom : frame + 1 - CoreTogetherFrames).U8(nowApart ? 1 : 0);
     this->BroadcastLocked(message.Data());
     events.push_back({EventType::StateChanged, "", {}});
+}
+
+void Session::LogPartsLocked(uint8_t player, uint32_t frame, bool desync)
+{
+    // (host) Every machine logs its hash's parts of the frame, to compare. A
+    // difference that isn't a desync is logged a few times a game at most,
+    // since pixels from the GPU can come and go all game long.
+    auto& c = this->comparisons[player];
+    if ((c.partsLogged && c.partsFrame == frame) || (!desync && this->partsLogged >= MaxPartsLogged))
+    {
+        return;
+    }
+    c.partsLogged = true;
+    c.partsFrame  = frame;
+    this->partsLogged++;
+    if (std::find(this->partsToLog.begin(), this->partsToLog.end(), frame) == this->partsToLog.end())
+    {
+        this->partsToLog.push_back(frame);
+    }
+    PacketWriter message;
+    message.U8(MsgDesync).U8(player).U32(frame).U8(DesyncLogOnly);
+    this->BroadcastLocked(message.Data());
 }
 
 void Session::OnTick(void)
@@ -1947,7 +2055,8 @@ void Session::StartGameLocked(Mode mode, const uint8_t owners[4], const std::map
     this->myHashes.clear();
     this->otherHashes.clear();
     this->hashesSentThrough = 0;
-    this->lastCompared.clear();
+    this->comparisons.clear();
+    this->partsLogged = 0;
     this->info.desyncs.clear();
     this->partsToLog.clear();
     this->dumpRequested = false;

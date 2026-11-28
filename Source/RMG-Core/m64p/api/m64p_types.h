@@ -343,11 +343,15 @@ typedef struct {
    * covers what rollbacks cost this machine. */
   int (*frame_end)(void* context, unsigned int frame, unsigned int busy_us, unsigned int frame_us, int flags);
 
-  /* A hash of the emulated machine for the end of a frame (made from
-   * hashes of RDRAM's 16 KB pages, the CP0 registers and the RSP's memory),
-   * for noticing when players' games drift apart. The hash is taken during frame taken_in (at the end of
-   * the frame, or at a later full sync of the RDP), so it depends on the
-   * input up to that frame. Called before frame_end. May be NULL. */
+  /* A hash of the emulated machine for the end of a frame, for noticing
+   * when players' games drift apart, in two halves. The upper 32 bits hash
+   * the core state at the end of the frame: the CPU's and the FPU's
+   * registers, CP0, the event queue, the SI's registers and the PIF's RAM.
+   * The lower 32 bits hash memory (RDRAM's 16 KB pages and the RSP's
+   * memory), which can differ by pixels a video plugin copied from the GPU.
+   * Memory is hashed during frame taken_in (at the end of the frame, or at
+   * a later full sync of the RDP), so the hash depends on the input up to
+   * that frame. Called before frame_end. May be NULL. */
   void (*frame_hash)(void* context, unsigned int frame, uint64_t hash, unsigned int taken_in);
 
   /* Rollback (may be NULL, together with snapshot). Called at every frame
@@ -389,8 +393,8 @@ typedef struct {
   /* Desync diagnostics (both may be NULL).
    *
    * Asked at every frame boundary: a frame whose hash the core should log
-   * in parts (the hashes of the RDRAM pages, the CP0 registers and the RSP's
-   * memory that frame_hash's hash is made of, plus the CPU's and the RCP's
+   * in parts (the hashes of the RDRAM pages, the RSP's memory and the core
+   * state's parts that frame_hash's hash is made of, plus the RCP's
    * registers), or -1 for none. ready is the first frame the core has no
    * final hash for yet; a later frame waits until the core gets there. The
    * core keeps the parts of its last 128 hashes. */

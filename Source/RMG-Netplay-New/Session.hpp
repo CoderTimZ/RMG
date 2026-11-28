@@ -32,7 +32,7 @@
 namespace NetplayNew
 {
 // bump whenever messages change; machines with different versions can't play together
-constexpr uint32_t ProtocolVersion = 9;
+constexpr uint32_t ProtocolVersion = 10;
 constexpr uint16_t DefaultPort     = 6420;
 // players and spectators, including the host
 constexpr int MaxPlayers = 8;
@@ -483,10 +483,26 @@ class Session
     std::map<uint32_t, uint64_t> myHashes;
     std::map<uint8_t, std::map<uint32_t, uint64_t>> otherHashes;
     uint32_t hashesSentThrough = 0;
-    // on the host: the last frame compared for each player (player -> frame);
-    // a hash sent again for an earlier frame is ignored, so the order of
-    // drifting apart and coming back together stays right
-    std::map<uint8_t, uint32_t> lastCompared;
+    // on the host, for each player: the last frame compared (a hash sent
+    // again for an earlier frame is ignored, so the order of drifting apart
+    // and coming back together stays right), whether that frame differed at
+    // all, and how many compared frames its core state has differed in (from
+    // which frame) and then been the same for (see CompareHashLocked)
+    struct Comparison
+    {
+        bool compared     = false;
+        uint32_t last     = 0;
+        bool differs      = false;
+        uint32_t coreRun  = 0;
+        uint32_t coreFrom = 0;
+        uint32_t coreSame = 0;
+        // the last frame whose hash parts every machine was asked to log
+        bool partsLogged    = false;
+        uint32_t partsFrame = 0;
+    };
+    std::map<uint8_t, Comparison> comparisons;
+    // (host) how often this game's differences had their parts logged
+    uint32_t partsLogged = 0;
 
     // desync diagnostics: the frames whose hash parts the core logs next
     // (see LogHashParts); on the host, whether it asked for this game's state
@@ -515,6 +531,7 @@ class Session
     void HandleInputUpdate(PeerId peer, PacketReader& reader);
     void HandleHashes(PeerId peer, PacketReader& reader);
     void CompareHashLocked(uint8_t player, uint32_t frame, uint64_t hash, std::vector<Event>& events);
+    void LogPartsLocked(uint8_t player, uint32_t frame, bool desync);
     void RecordHashLocked(uint32_t frame, uint64_t hash, std::vector<Event>& events);
     void FinalizeHashesLocked(std::vector<Event>& events);
 
