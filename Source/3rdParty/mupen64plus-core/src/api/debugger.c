@@ -39,6 +39,10 @@
 #include "m64p_debugger.h"
 #include "m64p_types.h"
 #include "main/main.h"
+#include "main/rom.h"
+#include "main/savestates.h"
+#include "device/r4300/interrupt.h"
+#include "plugin/plugin.h"
 
 unsigned int op;
 
@@ -240,9 +244,86 @@ EXPORT void * CALL DebugMemGetPointer(m64p_dbg_memptr_type mem_ptr_type)
             return g_dev.ri.regs;
         case M64P_DBG_PTR_AI_REG:
             return g_dev.ai.regs;
+        case M64P_DBG_PTR_CART_ROM:
+            return (g_rom_size > 0) ? mem_base_u32(g_mem_base, MM_CART_ROM) : NULL;
         default:
             DebugMessage(M64MSG_ERROR, "Bug: DebugMemGetPointer() called with invalid m64p_dbg_memptr_type");
             return NULL;
+    }
+}
+
+/* DebugMemoryStateRequest's request: 1 save, 2 load (0 none), into or from l_memory_state */
+static int l_memory_state_job = 0;
+static unsigned char* l_memory_state = NULL;
+
+EXPORT unsigned int CALL DebugMemoryStateSize(void)
+{
+    if (!g_EmulatorRunning)
+        return 0;
+    return (unsigned int)(savestates_rollback_size() + plugin_rdp_state_size() + plugin_rsp_state_size());
+}
+
+EXPORT void CALL DebugMemoryStateRequest(int load, void* buffer)
+{
+    l_memory_state = (unsigned char*)buffer;
+    l_memory_state_job = (buffer == NULL || !g_EmulatorRunning) ? 0 : (load ? 2 : 1);
+}
+
+/* at the end of gen_interrupt, where savestates are made and the new netplay's rollback loads */
+void debugger_memory_state_interrupt_end(void)
+{
+    struct r4300_core* r4300 = &g_dev.r4300;
+    size_t size = savestates_rollback_size();
+    unsigned int rdp_size, rsp_size;
+
+    if (l_memory_state_job == 0)
+        return;
+
+    /* not from inside an instruction or a memory access (the recompiled code writes the registers it holds back
+     * afterwards, see netplay_new_interrupt_end): at the next interrupt check instead */
+    if (r4300->cp0.interrupt_unsafe_state)
+    {
+        if (get_event(&r4300->cp0.q, CHECK_INT) == NULL)
+            add_interrupt_event(&r4300->cp0, CHECK_INT, 0);
+        return;
+    }
+
+    rdp_size = plugin_rdp_state_size();
+    rsp_size = plugin_rsp_state_size();
+
+    /* a GPU plugin may still be writing RDRAM for commands the RDP was given */
+    plugin_wait_rdp_idle();
+    if (l_memory_state_job == 1)
+    {
+        savestates_rollback_save(l_memory_state);
+        if (rdp_size > 0)
+            plugin_save_rdp_state(l_memory_state + size);
+        if (rsp_size > 0)
+            plugin_save_rsp_state(l_memory_state + size + rdp_size);
+    }
+    else
+    {
+        savestates_rollback_load(l_memory_state);
+        if (rdp_size > 0)
+            plugin_load_rdp_state(l_memory_state + size);
+        if (rsp_size > 0)
+            plugin_load_rsp_state(l_memory_state + size + rdp_size);
+    }
+
+    l_memory_state_job = 0;
+    l_memory_state = NULL;
+}
+
+EXPORT unsigned int CALL DebugMemGetSize(m64p_dbg_memptr_type mem_ptr_type)
+{
+    switch (mem_ptr_type)
+    {
+        case M64P_DBG_PTR_RDRAM:
+            return (unsigned int)g_dev.rdram.dram_size;
+        case M64P_DBG_PTR_CART_ROM:
+            return (g_rom_size > 0) ? (unsigned int)g_rom_size : 0;
+        default:
+            return 0;
     }
 }
 

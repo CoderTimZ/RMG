@@ -114,6 +114,7 @@ bool MainWindow::Init(QApplication* app, bool showUI, bool launchROM)
 
     this->initializeUI(launchROM);
     this->initializeActions();
+    this->setupLuaScripts();
     this->configureUI(app, showUI);
 
     this->connectActionSignals();
@@ -185,6 +186,62 @@ void MainWindow::OpenROM(QString file, QString disk, bool fullscreen, bool quitA
     this->launchEmulationThread(file, disk, true, stateSlot);
 }
 
+void MainWindow::AddLuaScripts(QStringList files)
+{
+    for (const QString& file : files)
+    {
+        this->luaScriptsDialog->AddScript(file);
+    }
+}
+
+void MainWindow::setupLuaScripts(void)
+{
+    this->luaScriptsDialog = new Dialog::LuaScriptsDialog(this);
+
+    // System > Lua Scripts..., after Cheats...
+    this->action_System_LuaScripts = new QAction(QIcon::fromTheme("file-list-line"), "Lua Scripts...", this);
+    this->menuSystem->insertAction(this->action_System_GSButton, this->action_System_LuaScripts);
+
+    connect(this->action_System_LuaScripts, &QAction::triggered, this, [this]()
+    {
+        this->luaScriptsDialog->show();
+        this->luaScriptsDialog->raise();
+        this->luaScriptsDialog->activateWindow();
+    });
+
+    // scripts run in the background: the window doesn't open by itself, the
+    // status bar says when one failed
+    connect(this->luaScriptsDialog, &Dialog::LuaScriptsDialog::ScriptFailed, this, [this](QString name)
+    {
+        this->showStatusBarMessage("Lua script " + name + " stopped with an error (see System > Lua Scripts...)");
+    });
+    connect(this->luaScriptsDialog, &Dialog::LuaScriptsDialog::ScriptsOffForNetplay, this, [this]()
+    {
+        this->showStatusBarMessage("Lua scripts don't run during netplay");
+    });
+    connect(this->luaScriptsDialog, &Dialog::LuaScriptsDialog::ShowMessage, this, [](QString message)
+    {
+        OnScreenDisplaySetMessage(message.toStdString());
+    });
+}
+
+void MainWindow::showStatusBarMessage(QString message)
+{
+    if (!this->ui_ShowStatusbar)
+    {
+        return;
+    }
+
+    this->ui_StatusBar_Label->setText(message);
+
+    // reset label deletion timer
+    if (this->ui_ResetStatusBarTimerId != 0)
+    {
+        this->killTimer(this->ui_ResetStatusBarTimerId);
+    }
+    this->ui_ResetStatusBarTimerId = this->startTimer(this->ui_StatusBarTimerTimeout * 1000);
+}
+
 void MainWindow::closeEvent(QCloseEvent *event)
 {
     bool inEmulation = this->emulationThread->isRunning();
@@ -248,6 +305,7 @@ void MainWindow::closeEvent(QCloseEvent *event)
 #endif // NETPLAY_NEW
 
     this->logDialog.close();
+    this->luaScriptsDialog->close();
 
     CoreSettingsSave();
     CoreShutdown();
@@ -913,6 +971,12 @@ void MainWindow::updateActions(bool inEmulation, bool isPaused)
     keyBinding = QString::fromStdString(CoreSettingsGetStringValue(SettingsID::KeyBinding_GSButton));
     this->action_System_GSButton->setEnabled(inEmulation && !(CoreHasInitNetplay() || CoreHasNetplayNew()));
     this->action_System_GSButton->setShortcut(QKeySequence(keyBinding));
+    // Lua scripts don't run during netplay
+    if (this->action_System_LuaScripts != nullptr)
+    {
+        this->action_System_LuaScripts->setEnabled(!(CoreHasInitNetplay() || CoreHasNetplayNew()));
+        this->luaScriptsDialog->SetNetplay(CoreHasInitNetplay() || CoreHasNetplayNew());
+    }
     keyBinding = QString::fromStdString(CoreSettingsGetStringValue(SettingsID::KeyBinding_Exit));
     this->action_System_Exit->setShortcut(QKeySequence(keyBinding));
 

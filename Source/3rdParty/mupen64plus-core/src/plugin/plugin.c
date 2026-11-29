@@ -65,6 +65,15 @@ unsigned int execution_jumps = 0;
 unsigned int execution_sync_exceptions = 0;
 int execution_reload_pending = 0;
 
+/* Whose each hook is: the execution plugin's, the frontend's (RMG's Lua scripts, see DebugSetMemoryHook), or both.
+ * The maps above have a word's bit while either has it, and execution's Execute..Write64 are the dispatchers below,
+ * which call the plugin's own functions (l_plugin) for its hooks and the frontend's for its hooks. */
+static uint8_t l_plugin_hooks[EXECUTION_HOOK_MAPS][EXECUTION_HOOK_WORDS / 8];
+static uint8_t l_frontend_hooks[EXECUTION_HOOK_MAPS][EXECUTION_HOOK_WORDS / 8];
+static unsigned int l_frontend_hook_count = 0;
+static m64p_memory_hooks l_frontend_hook_functions;
+static execution_plugin_functions l_plugin;
+
 /* local data structures and functions */
 static const gfx_plugin_functions dummy_gfx = {
     dummyvideo_PluginGetVersion,
@@ -662,8 +671,13 @@ static m64p_error plugin_start_rsp(void)
     return M64ERR_SUCCESS;
 }
 
+static void install_execution_dispatchers(void);
+
 static void clear_execution_hooks(void)
 {
+    memset(l_plugin_hooks, 0, sizeof(l_plugin_hooks));
+    memset(l_frontend_hooks, 0, sizeof(l_frontend_hooks));
+    l_frontend_hook_count = 0;
     memset(execution_hooks, 0, sizeof(execution_hooks));
     memset(execution_hook_pages, 0, sizeof(execution_hook_pages));
     memset(execution_hook_page_flags, 0, sizeof(execution_hook_page_flags));
@@ -673,6 +687,7 @@ static void clear_execution_hooks(void)
 static void plugin_disconnect_execution(void)
 {
     execution = dummy_execution;
+    install_execution_dispatchers();
     clear_execution_hooks();
     execution_branch_cancelled = 0;
     execution_reload_pending = 0;
@@ -752,6 +767,7 @@ static m64p_error plugin_connect_execution(m64p_dynlib_handle plugin_handle)
             return M64ERR_INCOMPATIBLE;
         }
 
+        install_execution_dispatchers();
         l_ExecutionAttached = 1;
     }
     else {
@@ -893,7 +909,7 @@ EXPORT void CALL ExecutionInvalidateCode(uint32_t addr, uint32_t size)
 }
 
 /* Sets or clears a word's bit in a kind's hook map, and its page's bit (on while any word in the page has one) */
-static void execution_set_hook(uint32_t addr, int kind, int on)
+static void set_shared_hook(uint32_t addr, int kind, int on)
 {
     uint32_t word = (addr >> 2) & (EXECUTION_HOOK_WORDS - 1);
     uint32_t page = (addr >> 12) & (EXECUTION_HOOK_PAGES - 1);
@@ -942,9 +958,132 @@ static void execution_set_hook(uint32_t addr, int kind, int on)
 #endif
 }
 
+static int hook_bit(const uint8_t* map, uint32_t addr)
+{
+    uint32_t word = (addr >> 2) & (EXECUTION_HOOK_WORDS - 1);
+    return (map[word >> 3] >> (word & 7)) & 1;
+}
+
+static void set_hook_bit(uint8_t* map, uint32_t addr, int on)
+{
+    uint32_t word = (addr >> 2) & (EXECUTION_HOOK_WORDS - 1);
+    if (on)
+        map[word >> 3] |= (uint8_t)(1 << (word & 7));
+    else
+        map[word >> 3] &= (uint8_t)~(1 << (word & 7));
+}
+
+/* whether any word of size bytes at addr (an aligned access) has a hook in the map */
+static int hooks_access(const uint8_t* map, uint32_t addr, uint32_t size)
+{
+    return hook_bit(map, addr) || (size == 8 && hook_bit(map, addr + 4));
+}
+
+/* the plugin's set_hook */
+static void execution_set_hook(uint32_t addr, int kind, int on)
+{
+    if (kind < M64HOOK_EXECUTE || kind > M64HOOK_WRITE)
+        return;
+
+    set_hook_bit(l_plugin_hooks[kind], addr, on);
+    set_shared_hook(addr, kind, hook_bit(l_plugin_hooks[kind], addr) | hook_bit(l_frontend_hooks[kind], addr));
+}
+
+static void dispatch_execute(uint32_t pc)
+{
+    if (l_frontend_hook_functions.execute != NULL && hook_bit(l_frontend_hooks[M64HOOK_EXECUTE], pc))
+        l_frontend_hook_functions.execute(pc);
+    if (hook_bit(l_plugin_hooks[M64HOOK_EXECUTE], pc))
+        l_plugin.execute(pc);
+}
+
+static void dispatch_execute_done(uint32_t pc)
+{
+    if (hook_bit(l_plugin_hooks[M64HOOK_EXECUTE], pc))
+        l_plugin.executeDone(pc);
+}
+
+#define DISPATCH_ACCESS(name, kind, type, frontend)                                                    static void dispatch_##name(type* value, uint32_t pc, uint32_t addr)                                    {                                                                                                           if (hooks_access(l_plugin_hooks[kind], addr, sizeof(type)))                                                 l_plugin.name(value, pc, addr);                                                                     if (l_frontend_hook_functions.frontend != NULL && hooks_access(l_frontend_hooks[kind], addr, sizeof(type)))         l_frontend_hook_functions.frontend(pc, addr, sizeof(type), (uint64_t)*value);                   }
+DISPATCH_ACCESS(read8,   M64HOOK_READ,  uint8_t,  read)
+DISPATCH_ACCESS(read16,  M64HOOK_READ,  uint16_t, read)
+DISPATCH_ACCESS(read32,  M64HOOK_READ,  uint32_t, read)
+DISPATCH_ACCESS(read64,  M64HOOK_READ,  uint64_t, read)
+DISPATCH_ACCESS(write8,  M64HOOK_WRITE, uint8_t,  write)
+DISPATCH_ACCESS(write16, M64HOOK_WRITE, uint16_t, write)
+DISPATCH_ACCESS(write32, M64HOOK_WRITE, uint32_t, write)
+DISPATCH_ACCESS(write64, M64HOOK_WRITE, uint64_t, write)
+
+/* execution's Execute..Write64 become the dispatchers, after the plugin's (or the dummies) were put there */
+static void install_execution_dispatchers(void)
+{
+    l_plugin.execute     = execution.execute;
+    l_plugin.executeDone = execution.executeDone;
+    l_plugin.read8       = execution.read8;
+    l_plugin.read16      = execution.read16;
+    l_plugin.read32      = execution.read32;
+    l_plugin.read64      = execution.read64;
+    l_plugin.write8      = execution.write8;
+    l_plugin.write16     = execution.write16;
+    l_plugin.write32     = execution.write32;
+    l_plugin.write64     = execution.write64;
+
+    execution.execute     = dispatch_execute;
+    execution.executeDone = dispatch_execute_done;
+    execution.read8       = dispatch_read8;
+    execution.read16      = dispatch_read16;
+    execution.read32      = dispatch_read32;
+    execution.read64      = dispatch_read64;
+    execution.write8      = dispatch_write8;
+    execution.write16     = dispatch_write16;
+    execution.write32     = dispatch_write32;
+    execution.write64     = dispatch_write64;
+}
+
+EXPORT void CALL DebugSetMemoryHooks(const m64p_memory_hooks* hooks)
+{
+    if (hooks != NULL)
+        l_frontend_hook_functions = *hooks;
+    else
+        memset(&l_frontend_hook_functions, 0, sizeof(l_frontend_hook_functions));
+}
+
+EXPORT void CALL DebugSetMemoryHook(unsigned int addr, int kind, int on)
+{
+    int was_on;
+
+    if (!g_EmulatorRunning || kind < M64HOOK_EXECUTE || kind > M64HOOK_WRITE)
+        return;
+
+    was_on = hook_bit(l_frontend_hooks[kind], addr);
+    if (was_on == (on != 0))
+        return;
+    set_hook_bit(l_frontend_hooks[kind], addr, on);
+
+    if (on && l_frontend_hook_count++ == 0)
+    {
+#if defined(NEW_DYNAREC) && !defined(NO_ASM)
+        /* the recompiled code without a plugin leaves out what a hook needs (see execution_plugin_attached) */
+        if (g_dev.r4300.emumode == EMUMODE_DYNAREC)
+            new_dynarec_execution_memory_hooks_changed();
+#endif
+    }
+    else if (!on)
+        --l_frontend_hook_count;
+
+    set_shared_hook(addr, kind, hook_bit(l_plugin_hooks[kind], addr) | hook_bit(l_frontend_hooks[kind], addr));
+}
+
+EXPORT void CALL DebugSetPC(unsigned int addr)
+{
+    if (!g_EmulatorRunning)
+        return;
+    execution_jump(addr);
+}
+
+/* (also while the frontend has hooks: the recompiled code then checks what a plugin's hook may change) */
 int execution_plugin_attached(void)
 {
-    return l_ExecutionAttached;
+    return l_ExecutionAttached || l_frontend_hook_count > 0;
 }
 
 void initiate_execution_plugin(void)

@@ -327,6 +327,12 @@ EXPORT m64p_error CALL CoreDoCommand(m64p_command Command, int ParamInt, void *P
         case M64CMD_SET_FRAME_CALLBACK:
             *(void**)&g_FrameCallback = ParamPtr;
             return M64ERR_SUCCESS;
+        case M64CMD_SET_PAUSED_CALLBACK:
+            *(void**)&g_PausedCallback = ParamPtr;
+            return M64ERR_SUCCESS;
+        case M64CMD_SET_INPUT_CALLBACK:
+            *(void**)&g_InputCallback = ParamPtr;
+            return M64ERR_SUCCESS;
         case M64CMD_TAKE_NEXT_SCREENSHOT:
             if (!g_EmulatorRunning)
                 return M64ERR_INVALID_STATE;

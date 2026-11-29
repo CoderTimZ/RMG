@@ -72,6 +72,7 @@ set(RMG_SOURCES
     UserInterface/Dialog/AboutDialog.ui
     UserInterface/Dialog/LogDialog.cpp
     UserInterface/Dialog/LogDialog.ui
+    UserInterface/Dialog/LuaScriptsDialog.cpp
     UserInterface/NoFocusDelegate.cpp
     UserInterface/EventFilter.cpp
     UserInterface/UIResources.rc

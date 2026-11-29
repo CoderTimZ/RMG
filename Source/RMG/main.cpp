@@ -183,6 +183,9 @@ int main(int argc, char **argv)
 
     UserInterface::MainWindow window;
 
+    // where RMG was started from, for relative paths on the command line
+    QString startDirectory = QDir::currentPath();
+
 #ifdef PORTABLE_INSTALL
     // only change current directory
     // when we're in portable directory mode
@@ -217,6 +220,8 @@ int main(int argc, char **argv)
     QCommandLineOption quitAfterEmulationOption({"q", "quit-after-emulation"}, "Quits RMG when emulation has finished");
     QCommandLineOption loadStateSlot("load-state-slot", "Loads save state slot when launching the ROM", "Slot Number");
     QCommandLineOption diskOption("disk", "64DD Disk to open ROM in combination with", "64DD Disk");
+    // as BizHawk's EmuHawk has it (--lua=<file>), which Archipelago's launcher passes
+    QCommandLineOption luaOption("lua", "Runs a Lua script (BizHawk's Lua API) with the game; can be given more than once", "Lua Script");
 
 #ifndef PORTABLE_INSTALL
     parser.addOption(libPathOption);
@@ -230,6 +235,7 @@ int main(int argc, char **argv)
     parser.addOption(quitAfterEmulationOption);
     parser.addOption(loadStateSlot);
     parser.addOption(diskOption);
+    parser.addOption(luaOption);
     parser.addPositionalArgument("ROM", "ROM to open");
 
     // parse arguments
@@ -273,6 +279,14 @@ int main(int argc, char **argv)
     {
         return 1;
     }
+
+    // Lua scripts, which run in the background (their window doesn't open)
+    QStringList luaScripts;
+    for (const QString& script : parser.values(luaOption))
+    {
+        luaScripts.append(QDir(startDirectory).absoluteFilePath(script));
+    }
+    window.AddLuaScripts(luaScripts);
 
     if (!args.empty())
     {

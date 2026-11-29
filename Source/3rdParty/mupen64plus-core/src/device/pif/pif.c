@@ -35,6 +35,7 @@
 #include "device/rcp/si/si_controller.h"
 #include "plugin/plugin.h"
 #include "main/netplay.h"
+#include "main/main.h"
 
 #define __STDC_FORMAT_MACROS
 #include <inttypes.h>
@@ -394,6 +395,21 @@ void update_pif_ram(struct pif* pif)
         if (*pif->channels[i].rx & 0xc0) continue;
 
         execution.input(i, (BUTTONS*)pif->channels[i].rx_buf);
+    }
+
+    /* and the frontend (RMG's Lua scripts: joypad.get/set, event.oninputpoll) */
+    if (g_InputCallback != NULL) {
+        int read = 0;
+        for (int i = 0; i < 4; i++) {
+            if (!pif->channels[i].tx) continue;
+            if (pif->channels[i].tx_buf[0] != JCMD_CONTROLLER_READ) continue;
+            if (*pif->channels[i].rx & 0xc0) continue;
+
+            g_InputCallback(i, (unsigned int*)pif->channels[i].rx_buf);
+            read = 1;
+        }
+        if (read)
+            g_InputCallback(-1, NULL);
     }
 
 #ifdef DEBUG_PIF

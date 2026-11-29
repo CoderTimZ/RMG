@@ -129,6 +129,65 @@ typedef void * (*ptr_DebugMemGetPointer)(m64p_dbg_memptr_type);
 EXPORT void * CALL DebugMemGetPointer(m64p_dbg_memptr_type);
 #endif
 
+/* DebugMemGetSize()
+ *
+ * This function returns the size in bytes of the block DebugMemGetPointer
+ * returns for M64P_DBG_PTR_RDRAM or M64P_DBG_PTR_CART_ROM (0 for the others,
+ * and when no game runs). It works without the debugger.
+ */
+typedef unsigned int (*ptr_DebugMemGetSize)(m64p_dbg_memptr_type);
+#if defined(M64P_CORE_PROTOTYPES)
+EXPORT unsigned int CALL DebugMemGetSize(m64p_dbg_memptr_type);
+#endif
+
+/* DebugSetMemoryHooks(), DebugSetMemoryHook()
+ *
+ * A frontend's hooks on the game's code and memory (RMG's Lua scripts), through
+ * the same mechanism as the execution plugins' hooks, so they work with every
+ * CPU emulator, the dynamic recompiler included. DebugSetMemoryHooks sets the
+ * functions they call (NULL: none); DebugSetMemoryHook turns a kind of hook
+ * (m64p_execution_hook in m64p_plugin.h: 0 execute, 1 read, 2 write) on or off
+ * for the 32-bit word of RDRAM at addr (modulo 8 MB, so a KSEG0 address and its
+ * KSEG1 mirror share it: the functions check the full address). The hooks are
+ * cleared when a game starts and ends. Both work without the debugger, on the
+ * emulation thread while a game runs.
+ */
+typedef void (*ptr_DebugSetMemoryHooks)(const m64p_memory_hooks*);
+typedef void (*ptr_DebugSetMemoryHook)(unsigned int, int, int);
+#if defined(M64P_CORE_PROTOTYPES)
+EXPORT void CALL DebugSetMemoryHooks(const m64p_memory_hooks*);
+EXPORT void CALL DebugSetMemoryHook(unsigned int addr, int kind, int on);
+#endif
+
+/* DebugSetPC()
+ *
+ * Moves the game's code on to addr, as an execution plugin's jump() does (from
+ * a hook: instead of the instruction about to run, or after the current one).
+ * On the emulation thread while a game runs.
+ */
+typedef void (*ptr_DebugSetPC)(unsigned int);
+#if defined(M64P_CORE_PROTOTYPES)
+EXPORT void CALL DebugSetPC(unsigned int addr);
+#endif
+
+/* DebugMemoryStateSize(), DebugMemoryStateRequest()
+ *
+ * In-memory savestates for a frontend (RMG's Lua memorysavestate): the
+ * machine's state with the video and RSP plugins' state, as the new netplay's
+ * rollback keeps them (no save files). DebugMemoryStateSize is how many bytes
+ * one takes while this game runs. DebugMemoryStateRequest(load, buffer) saves
+ * the machine into buffer (load 0) or loads it from buffer (load 1) at the next
+ * point where savestates are safe: normally right after the frame callback
+ * returns, in the same interrupt. The buffer must stay valid until then; a
+ * NULL buffer cancels a request that hasn't happened yet.
+ */
+typedef unsigned int (*ptr_DebugMemoryStateSize)(void);
+typedef void (*ptr_DebugMemoryStateRequest)(int, void*);
+#if defined(M64P_CORE_PROTOTYPES)
+EXPORT unsigned int CALL DebugMemoryStateSize(void);
+EXPORT void CALL DebugMemoryStateRequest(int load, void* buffer);
+#endif
+
 /* DebugMemRead**()
  *
  * These functions retrieve a value from the emulated N64 memory. The returned

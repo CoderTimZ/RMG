@@ -41,6 +41,7 @@ enum class SettingsID
     GUI_LastUpdateCheck,
     GUI_ConfirmExitWhileInGame,
     GUI_Version,
+    GUI_LuaRecentScripts,
 
     // GUI Crop Settings (see RenderCropWidget: the VI's pixels across, and its lines,
     // 480 for NTSC and 576 for PAL)

@@ -175,8 +175,25 @@ typedef enum {
   M64CMD_DISK_OPEN,
   M64CMD_DISK_CLOSE,
   M64CMD_NETPLAY_NEW_SET_CALLBACKS,
-  M64CMD_SET_VIDEO_CROP
+  M64CMD_SET_VIDEO_CROP,
+  M64CMD_SET_PAUSED_CALLBACK, /* a m64p_frame_callback the core calls on the emulation thread about every 10 ms while
+                                 the game is paused, with the current frame number (RMG's Lua scripts run on it) */
+  M64CMD_SET_INPUT_CALLBACK   /* a m64p_controller_callback for the controller reads the game gets an answer to */
 } m64p_command;
+
+/* M64CMD_SET_INPUT_CALLBACK: called on the emulation thread for each controller the game read, with its port (0-3)
+ * and the buttons it reads (a BUTTONS, see m64p_plugin.h), which the callback may change; then once with port -1
+ * and NULL after the game's controller reads of that poll */
+typedef void (*m64p_controller_callback)(int port, unsigned int* buttons);
+
+/* The functions a frontend's memory hooks call (see DebugSetMemoryHooks in m64p_debugger.h), on the emulation thread
+ * as the CPU runs: execute before the instruction at pc runs, read after a load from addr (its value), write before a
+ * store to addr (the value it stores); size is in bytes */
+typedef struct {
+  void (*execute)(uint32_t pc);
+  void (*read)(uint32_t pc, uint32_t addr, uint32_t size, uint64_t value);
+  void (*write)(uint32_t pc, uint32_t addr, uint32_t size, uint64_t value);
+} m64p_memory_hooks;
 
 typedef struct {
   uint32_t address;
@@ -560,7 +577,8 @@ typedef enum {
   M64P_DBG_PTR_SI_REG,
   M64P_DBG_PTR_VI_REG,
   M64P_DBG_PTR_RI_REG,
-  M64P_DBG_PTR_AI_REG
+  M64P_DBG_PTR_AI_REG,
+  M64P_DBG_PTR_CART_ROM  /* the cartridge ROM while a game runs: 32-bit words in host byte order, like the RDRAM */
 } m64p_dbg_memptr_type;
 
 typedef enum {

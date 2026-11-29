@@ -234,6 +234,21 @@ set(IMGUI_SOURCES
 add_library(imgui STATIC ${IMGUI_SOURCES})
 target_include_directories(imgui PRIVATE ${IMGUI_DIR})
 
+# Lua 5.4 (lua.org), for RMG's BizHawk-compatible Lua scripts (RMG-Core/Lua.cpp);
+# lua.c and luac.c are the standalone interpreter and compiler, not the library.
+# It's built as C++, so a Lua error unwinds RMG-Core's C++ functions with an
+# exception (running their destructors) instead of a longjmp; include lua.h,
+# lualib.h and lauxlib.h directly, not lua.hpp (whose extern "C" is for a C build)
+set(LUA_DIR ${CMAKE_CURRENT_SOURCE_DIR}/lua/src)
+file(GLOB LUA_SOURCES ${LUA_DIR}/*.c)
+list(REMOVE_ITEM LUA_SOURCES ${LUA_DIR}/lua.c ${LUA_DIR}/luac.c)
+set_source_files_properties(${LUA_SOURCES} PROPERTIES LANGUAGE CXX)
+add_library(lua STATIC ${LUA_SOURCES})
+target_include_directories(lua PUBLIC ${LUA_DIR})
+if (NOT WIN32)
+    target_compile_definitions(lua PRIVATE LUA_USE_POSIX)
+endif()
+
 set(SDL_GAMECONTROLLERDB_DIR ${CMAKE_CURRENT_SOURCE_DIR}/SDL_GameControllerDB)
 set(SDL_GAMECONTROLLERDB_BUILD_DIR ${CMAKE_CURRENT_BINARY_DIR}/SDL_GameControllerDB)
 set(SDL_GAMECONTROLLERDB_SOURCES_IN
@@ -281,6 +296,7 @@ ExternalProject_Get_property(mupen64plus-video-parallel BUILD_BYPRODUCTS)
 set(MUPEN64PLUS_PLUGIN_GFX_PARALLEL ${BUILD_BYPRODUCTS} PARENT_SCOPE)
 
 set(IMGUI_DIR ${CMAKE_CURRENT_SOURCE_DIR}/imgui PARENT_SCOPE)
+set(LUA_DIR ${LUA_DIR} PARENT_SCOPE)
 
 ExternalProject_Get_property(SDL_GameControllerDB BUILD_BYPRODUCTS)
 set(SDL_GAMECONTROLLERDB ${BUILD_BYPRODUCTS} PARENT_SCOPE)

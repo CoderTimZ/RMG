@@ -34,6 +34,7 @@
 #include <string.h>
 
 #include "api/callbacks.h"
+#include "api/debugger.h"
 #include "api/m64p_types.h"
 #include "device/pif/bootrom_hle.h"
 #include "device/r4300/cached_interp.h"
@@ -688,5 +689,8 @@ void gen_interrupt(struct r4300_core* r4300)
 
     /* the new netplay's rollback saves and loads where savestates do */
     netplay_new_interrupt_end();
+
+    /* and a frontend's in-memory savestates (RMG's Lua memorysavestate) */
+    debugger_memory_state_interrupt_end();
 }
 

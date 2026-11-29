@@ -10,6 +10,7 @@
 #define CORE_INTERNAL
 #include "ConvertStringEncoding.hpp"
 #include "Callback.hpp"
+#include "Lua.hpp"
 #include "Library.hpp"
 
 #include <iostream>
@@ -92,6 +93,12 @@ void CoreDebugCallback(void* context, int level, const char* message)
 
 void CoreStateCallback(void*, m64p_core_param param, int value)
 {
+    // the Lua scripts' event.onloadstate and onsavestate
+    if ((param == M64CORE_STATE_LOADCOMPLETE || param == M64CORE_STATE_SAVECOMPLETE) && value != 0)
+    {
+        CoreLuaStateEvent(param == M64CORE_STATE_LOADCOMPLETE);
+    }
+
     if (!l_SetupCallbacks)
     {
         return;

@@ -51,6 +51,8 @@ set(RMG_CORE_SOURCES
     File.cpp
     Key.cpp
     Rom.cpp
+    Lua.cpp
+    LuaSocket.cpp
 )
 
 if (NETPLAY)
@@ -74,6 +76,7 @@ endif(WIN32)
 target_link_libraries(RMG-Core
     ${MINIZIP_LIBRARIES}
     lzma
+    lua
 )
 
 target_include_directories(RMG-Core PRIVATE 

@@ -100,6 +100,8 @@
 m64p_handle g_CoreConfig = NULL;
 
 m64p_frame_callback g_FrameCallback = NULL;
+m64p_frame_callback g_PausedCallback = NULL;
+m64p_controller_callback g_InputCallback = NULL;
 
 int         g_RomWordsLittleEndian = 0; // after loading, ROM words are in native N64 byte order (big endian). We will swap them on x86
 int         g_EmulatorRunning = 0;      // need separate boolean to tell if emulator is running, since --nogui doesn't use a thread
@@ -1125,6 +1127,10 @@ static void pause_loop(void)
         {
             SDL_Delay(10);
             main_check_inputs();
+
+            /* the frontend's work that goes on while paused (RMG's Lua scripts keep talking to their clients) */
+            if (g_rom_pause && g_PausedCallback != NULL)
+                (*g_PausedCallback)(l_CurrentFrame);
         }
     }
 }

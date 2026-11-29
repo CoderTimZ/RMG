@@ -26,6 +26,7 @@
 #include "Dialog/NetplayNew/NetplaySessionWindow.hpp"
 #endif // NETPLAY_NEW
 #include "Dialog/LogDialog.hpp"
+#include "Dialog/LuaScriptsDialog.hpp"
 
 #ifdef UPDATER
 #include <QNetworkReply>
@@ -51,6 +52,9 @@ class MainWindow : public QMainWindow, private Ui::MainWindow
 
     bool Init(QApplication* app, bool showUI, bool launchROM);
     void OpenROM(QString file, QString disk, bool fullscreen, bool quitAfterEmulation, int stateSlot);
+
+    // adds Lua scripts that start with the game (--lua), without showing their window
+    void AddLuaScripts(QStringList files);
 
   private:
     Thread::EmulationThread *emulationThread = nullptr;
@@ -122,6 +126,11 @@ class MainWindow : public QMainWindow, private Ui::MainWindow
     QString ui_WindowTitle;
 
     Dialog::LogDialog logDialog;
+
+    Dialog::LuaScriptsDialog* luaScriptsDialog = nullptr;
+    QAction* action_System_LuaScripts = nullptr;
+    void setupLuaScripts(void);
+    void showStatusBarMessage(QString message);
 #ifdef NETPLAY
     Dialog::NetplaySessionDialog* netplaySessionDialog = nullptr;
 #endif // NETPLAY

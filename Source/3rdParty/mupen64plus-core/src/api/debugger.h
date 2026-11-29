@@ -43,5 +43,8 @@ extern void DebuggerCallback(eDbgCallbackType type, unsigned int param);
 extern void CoreCompareCallback(void);
 extern void CoreCompareDataSync(int length, void *ptr);
 
+/* RMG: a frontend's in-memory savestate request (DebugMemoryStateRequest), done at the end of gen_interrupt */
+extern void debugger_memory_state_interrupt_end(void);
+
 #endif /* API_DEBUGGER_H */
 

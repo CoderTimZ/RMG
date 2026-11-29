@@ -163,6 +163,9 @@ static l_Setting get_setting(SettingsID settingId)
     case SettingsID::GUI_Version:
         setting = {SETTING_SECTION_GUI, "Version", CoreGetVersion()};
         break;
+    case SettingsID::GUI_LuaRecentScripts:
+        setting = {SETTING_SECTION_GUI, "LuaRecentScripts", std::string("")};
+        break;
 
     case SettingsID::GUI_Crop:
         setting = {SETTING_SECTION_GUI, "Crop", false};
