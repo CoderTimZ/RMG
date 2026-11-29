@@ -95,6 +95,7 @@ MainWindow::MainWindow() : QMainWindow(nullptr)
 
 MainWindow::~MainWindow()
 {
+    delete this->luaScriptsDialog;
 }
 
 bool MainWindow::Init(QApplication* app, bool showUI, bool launchROM)
@@ -196,7 +197,8 @@ void MainWindow::AddLuaScripts(QStringList files)
 
 void MainWindow::setupLuaScripts(void)
 {
-    this->luaScriptsDialog = new Dialog::LuaScriptsDialog(this);
+    // no parent: a dialog with a parent always stays above it
+    this->luaScriptsDialog = new Dialog::LuaScriptsDialog(nullptr);
 
     // System > Lua Scripts..., after Cheats...
     this->action_System_LuaScripts = new QAction(QIcon::fromTheme("file-list-line"), "Lua Scripts...", this);
