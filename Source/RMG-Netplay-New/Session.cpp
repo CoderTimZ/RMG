@@ -3566,8 +3566,9 @@ int Session::Rollback(unsigned int nextFrame, unsigned int* confirmed, int* snap
             auto it = this->snapshots.upper_bound(static_cast<uint32_t>(this->mismatch));
             if (it == this->snapshots.begin())
             {
-                // (can't happen: nothing is guessed without a saved frame before it)
-                events.push_back({EventType::Message, "Couldn't go back to frame " + std::to_string(this->mismatch) +
+                // (can't happen: nothing is guessed without a saved frame before it;
+                // a desync, as this game keeps the wrong guess)
+                events.push_back({EventType::Desync, "Couldn't go back to frame " + std::to_string(this->mismatch) +
                                                       " to correct a wrong guess", {}});
             }
             else

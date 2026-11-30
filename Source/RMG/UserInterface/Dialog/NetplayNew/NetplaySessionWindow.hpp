@@ -88,6 +88,9 @@ class NetplaySessionWindow : public QDialog
     // the lookup's request while it runs
     QNetworkReply* ipv4Reply = nullptr;
     bool ended = false;
+    // the players in the session at the last event, for noticing one join or leave
+    std::vector<uint8_t> lastPlayers;
+    bool playersKnown = false;
 #ifdef NETPLAY_NEW_TESTS
     int autoStartPlayers = 0;
     int autoStartMode = 0;

@@ -21,6 +21,7 @@
 #include <RMG-Netplay-New/Packet.hpp>
 
 #include <QAbstractItemView>
+#include <QApplication>
 #include <QCheckBox>
 #include <QCloseEvent>
 #include <QDateTime>
@@ -481,6 +482,7 @@ void NetplaySessionWindow::handleEvent(const NetplayNew::Event& event)
         {
             this->log(file.isEmpty() ? "Couldn't find the game on this computer" : "Couldn't read the host's cheats");
             this->session->GameStopped();
+            QApplication::alert(this);
             break;
         }
 
@@ -491,6 +493,7 @@ void NetplaySessionWindow::handleEvent(const NetplayNew::Event& event)
         {
             this->log("Couldn't attach the session to the emulator");
             this->session->GameStopped();
+            QApplication::alert(this);
             break;
         }
 
@@ -502,6 +505,9 @@ void NetplaySessionWindow::handleEvent(const NetplayNew::Event& event)
     case NetplayNew::EventType::GameEnded:
         this->log("The game ended: " + text);
         emit this->ShowMessage("Netplay: " + text);
+        // (only another player ends it this way: stopping the game here
+        // doesn't send this event here)
+        QApplication::alert(this);
         break;
 
     case NetplayNew::EventType::Waiting:
@@ -520,6 +526,8 @@ void NetplaySessionWindow::handleEvent(const NetplayNew::Event& event)
     case NetplayNew::EventType::Desync:
         this->log("Desync: " + text);
         emit this->ShowMessage("Netplay desync: " + text);
+        // blink the window's taskbar button until it's looked at
+        QApplication::alert(this);
         break;
 
     case NetplayNew::EventType::Resync:
@@ -547,7 +555,34 @@ void NetplaySessionWindow::handleEvent(const NetplayNew::Event& event)
         {
             this->show();
         }
+        QApplication::alert(this);
         break;
+    }
+
+    // blink the taskbar button when a player leaves (or drops) mid-game, or
+    // joins before a game; every machine sees that in the session's players
+    {
+        NetplayNew::SessionInfo info = this->session->GetInfo();
+        std::vector<uint8_t> players;
+        for (const NetplayNew::PlayerInfo& player : info.players)
+        {
+            players.push_back(player.id);
+        }
+        auto missing = [](const std::vector<uint8_t>& from, const std::vector<uint8_t>& in) {
+            return std::any_of(from.begin(), from.end(),
+                               [&in](uint8_t id) { return std::find(in.begin(), in.end(), id) == in.end(); });
+        };
+        if (this->playersKnown && !this->ended &&
+            (info.playing ? missing(this->lastPlayers, players) : missing(players, this->lastPlayers)))
+        {
+            QApplication::alert(this);
+        }
+        // (a guest knows the players once the host's first state arrives)
+        if (info.isHost || !players.empty())
+        {
+            this->lastPlayers  = players;
+            this->playersKnown = true;
+        }
     }
 
     this->refresh();
