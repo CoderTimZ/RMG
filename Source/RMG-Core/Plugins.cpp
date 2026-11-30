@@ -513,7 +513,14 @@ CORE_EXPORT bool CoreApplyRomPluginSettings(void)
         return false;
     }
 
+    CoreRomHeader romHeader;
+    if (!CoreGetCurrentRomHeader(romHeader))
+    {
+        return false;
+    }
+
     const std::string section = CoreGetRomSettingsSection(romSettings);
+    const std::string executionSection = CoreGetRomExecutionPluginSection(romHeader, romSettings);
 
     const std::array<std::string, 5> settings =
     {
@@ -521,7 +528,7 @@ CORE_EXPORT bool CoreApplyRomPluginSettings(void)
         CoreSettingsGetStringValue(SettingsID::Game_GFX_Plugin, section),
         CoreSettingsGetStringValue(SettingsID::Game_AUDIO_Plugin, section),
         CoreSettingsGetStringValue(SettingsID::Game_INPUT_Plugin, section),
-        CoreSettingsGetStringValue(SettingsID::Game_EXECUTION_Plugin, section),
+        CoreSettingsGetStringValue(SettingsID::Game_EXECUTION_Plugin, executionSection),
     };
 
     return apply_plugin_settings(settings);

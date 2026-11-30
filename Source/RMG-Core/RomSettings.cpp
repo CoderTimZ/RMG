@@ -18,6 +18,7 @@
 #include "m64p/Api.hpp"
 
 #include <cstring>
+#include <format>
 
 //
 // Local Variables
@@ -171,13 +172,8 @@ CORE_EXPORT bool CoreApplyRomSettingsOverlay(void)
 
     std::string section = CoreGetRomSettingsSection(settings);
 
-    // don't do anything when section doesn't exist
-    if (!CoreSettingsSectionExists(section))
-    {
-        return false;
-    }
-
-    // or when we don't override the settings
+    // don't do anything when we don't override the settings
+    // (which is also the case when the section doesn't exist)
     if (!CoreSettingsGetBoolValue(SettingsID::Game_OverrideSettings, section))
     {
         return false;
@@ -192,14 +188,37 @@ CORE_EXPORT bool CoreApplyRomSettingsOverlay(void)
     return CoreApplyRomSettings(settings);
 }
 
+CORE_EXPORT bool CoreGetRomSharesVersions(const CoreRomSettings& settings)
+{
+    // the flag lives in the internal name's section, so every
+    // ROM with that name (a hack, a randomizer seed) reads the same one
+    return !settings.InternalName.empty() &&
+            CoreSettingsGetBoolValue(SettingsID::Game_ShareVersions, settings.InternalName);
+}
+
 CORE_EXPORT std::string CoreGetRomSettingsSection(const CoreRomSettings& settings)
 {
-    // RMG's setting, not the core's copy of it: that one is only
-    // updated when emulation starts, after the plugins are chosen
-    if (CoreSettingsGetIntValue(SettingsID::CoreOverLay_SaveFileNameFormat) == 0 &&
-        !settings.InternalName.empty())
+    if (CoreGetRomSharesVersions(settings))
     {
         return settings.InternalName;
+    }
+
+    // a ROM of its own: what its section doesn't set comes from the
+    // internal name's section (and then from the global settings)
+    CoreSettingsSetSectionFallback(settings.MD5, settings.InternalName);
+    return settings.MD5;
+}
+
+CORE_EXPORT std::string CoreGetRomExecutionPluginSection(const CoreRomHeader& header, const CoreRomSettings& settings, int shareVersions)
+{
+    // an execution plugin hooks the code of the releases it was made for: ROMs that
+    // share their versions share it per region, and a ROM of its own only gets one
+    // chosen for it (its section's fallback doesn't apply to the execution plugin)
+    const bool shares = shareVersions < 0 ? CoreGetRomSharesVersions(settings) :
+                                            (shareVersions != 0 && !settings.InternalName.empty());
+    if (shares)
+    {
+        return std::format("{}-{:02X}", settings.InternalName, header.CountryCode & 0xFF);
     }
 
     return settings.MD5;
@@ -214,6 +233,9 @@ CORE_EXPORT std::string CoreGetRomCropSettingsSection(const CoreRomHeader& heade
     {
         validGameID = validGameID && ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9'));
     }
+    // except "ED" in its middle: the placeholder homebrew and some hacks use
+    // (with the save type in the header), which unrelated ROMs share
+    validGameID = validGameID && header.GameID.substr(1, 2) != "ED";
 
     if (validGameID)
     {

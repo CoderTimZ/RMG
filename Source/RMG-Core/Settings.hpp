@@ -148,6 +148,10 @@ enum class SettingsID
     Game_RSP_Plugin,
     Game_EXECUTION_Plugin,
 
+    // Whether every ROM with the game's internal name shares its saves and
+    // settings (stored in the internal name's section)
+    Game_ShareVersions,
+
     // GUI KeyBindings
     KeyBinding_RemoveDuplicates,
     KeyBinding_StartROM,
@@ -511,6 +515,10 @@ bool CoreSettingsDeleteSection(std::string section);
 
 // returns whether a key in the given section exists
 bool CoreSettingsKeyExists(std::string section, std::string key);
+
+// makes reads of a key that section doesn't have come from fallback
+// instead (an empty fallback removes it); writes still go to section
+bool CoreSettingsSetSectionFallback(std::string section, std::string fallback);
 
 // sets setting as int value
 bool CoreSettingsSetValue(SettingsID settingId, int value);

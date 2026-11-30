@@ -1769,12 +1769,9 @@ void ControllerWidget::LoadSettings()
         (CoreGetCurrentRomSettings(romSettings) &&
          CoreGetCurrentRomHeader(romHeader)))
     {
-        int format = CoreSettingsGetIntValue(SettingsID::Core_SaveFileNameFormat);
-        if (format == 0) {
-            this->gameSection = section + " Game " + QString::fromStdString(romSettings.InternalName);
-        } else {
-            this->gameSection = section + " Game " + QString::fromStdString(romSettings.MD5);
-        }
+        // controls are kept per game, the same for every ROM with its internal name
+        this->gameSection = section + " Game " + QString::fromStdString(romSettings.InternalName.empty() ?
+                                                                          romSettings.MD5 : romSettings.InternalName);
 
         // use internal rom name
         QString name = QString::fromStdString(romHeader.Name);

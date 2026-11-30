@@ -98,6 +98,34 @@ SettingsDialog::SettingsDialog(QWidget *parent, QString file) : QDialog(parent)
     {
         this->gameSection = CoreGetRomSettingsSection(this->currentGameSettings);
         this->gameCropSection = CoreGetRomCropSettingsSection(this->currentGameHeader, this->currentGameSettings);
+        this->gameExecutionSection = CoreGetRomExecutionPluginSection(this->currentGameHeader, this->currentGameSettings);
+
+        // whether the game's ROMs share their saves and settings: a setting of
+        // the internal name, so it reaches every ROM with that name
+        const QString internalName = QString::fromStdString(this->currentGameSettings.InternalName);
+        // the choices: 0 = ROM hash (this ROM's own, the default), 1 = internal name (shared);
+        // the tooltip is broken into short lines, as Qt doesn't wrap a plain text one
+        const QString quotedName = "\"" + internalName + "\"";
+        const QString shareVersionsToolTip = (internalName.isEmpty() ?
+            QString("This ROM has no internal name,\n"
+                    "so it keeps its saves and settings by its ROM MD5 hash.") :
+            "ROM MD5 Hash: this ROM keeps its own battery saves,\n"
+            "cheat choices and execution plugin. Other game settings\n"
+            "come from " + quotedName + " unless set here.\n"
+            "\n"
+            "ROM Internal Name: every ROM named " + quotedName + "\n"
+            "shares game settings and cheat choices. ROMs of the\n"
+            "same region also share battery saves and the execution plugin.\n"
+            "\n"
+            "Save states are always kept per ROM.");
+        this->gameShareVersionsLabel->setToolTip(shareVersionsToolTip);
+        this->gameShareVersionsComboBox->setToolTip(shareVersionsToolTip);
+        this->gameShareVersionsComboBox->setEnabled(!internalName.isEmpty());
+        this->gameShareVersionsComboBox->setCurrentIndex(CoreGetRomSharesVersions(this->currentGameSettings) ? 1 : 0);
+        connect(this->gameShareVersionsComboBox, &QComboBox::currentIndexChanged, this, [this](int index)
+        {
+            this->changeGameShareVersions(index == 1);
+        });
 
         // no need to show emulation info text,
         // when we're not running/paused
@@ -298,7 +326,6 @@ void SettingsDialog::loadCoreSettings(void)
     int counterFactor = CoreSettingsGetIntValue(SettingsID::CoreOverlay_CountPerOp);
     const int cpuEmulator = CoreSettingsGetIntValue(SettingsID::CoreOverlay_CPU_Emulator);
     const QString videoCaptureBackend = QString::fromStdString(CoreSettingsGetStringValue(SettingsID::CoreOverlay_GbCameraVideoCaptureBackend1));
-    const int saveFilenameFormat = CoreSettingsGetIntValue(SettingsID::CoreOverLay_SaveFileNameFormat);
     int siDmaDuration = CoreSettingsGetIntValue(SettingsID::CoreOverlay_SiDmaDuration);
     const bool randomizeInterrupt = CoreSettingsGetBoolValue(SettingsID::CoreOverlay_RandomizeInterrupt);
     const bool usePIFROM = CoreSettingsGetBoolValue(SettingsID::Core_PIF_Use);
@@ -308,7 +335,6 @@ void SettingsDialog::loadCoreSettings(void)
 
     this->coreCpuEmulatorComboBox->setCurrentIndex(cpuEmulator);
     this->coreVideoCaptureBackendComboBox->setCurrentIndex(videoCaptureBackend == "sdl3" ? 1 : 0);
-    this->coreSaveFilenameFormatComboBox->setCurrentIndex(saveFilenameFormat);
     this->coreRandomizeTimingCheckBox->setChecked(randomizeInterrupt);
 
     this->usePifRomGroupBox->setChecked(usePIFROM);
@@ -329,14 +355,68 @@ void SettingsDialog::loadCoreSettings(void)
     this->coreSiDmaDurationSpinBox->setValue(siDmaDuration);
 }
 
+CoreRomSettings SettingsDialog::gameRomSettingsIn(std::string section)
+{
+    // the ROM database's settings, unless the section overrides them
+    CoreRomSettings settings = this->defaultGameSettings;
+    if (!section.empty() && CoreSettingsGetBoolValue(SettingsID::Game_OverrideSettings, section))
+    {
+        settings.SaveType = CoreSettingsGetIntValue(SettingsID::Game_SaveType, section);
+        settings.DisableExtraMem = CoreSettingsGetBoolValue(SettingsID::Game_DisableExtraMem, section);
+        settings.TransferPak = CoreSettingsGetBoolValue(SettingsID::Game_TransferPak, section);
+        settings.CountPerOp = CoreSettingsGetIntValue(SettingsID::Game_CountPerOp, section);
+        settings.SiDMADuration = CoreSettingsGetIntValue(SettingsID::Game_SiDmaDuration, section);
+    }
+    return settings;
+}
+
+std::string SettingsDialog::gamePluginSection(SettingsID id)
+{
+    // the execution plugin is kept per region (or per ROM), apart from the others
+    return id == SettingsID::Game_EXECUTION_Plugin ? this->gameExecutionSection : this->gameSection;
+}
+
+std::string SettingsDialog::gameInheritedSection(void)
+{
+    // a ROM that doesn't share its settings gets what it doesn't set itself
+    // from the internal name's section, so it only stores what differs
+    return (this->gameShareVersionsComboBox->currentIndex() == 1) ? std::string() : this->currentGameSettings.InternalName;
+}
+
+void SettingsDialog::changeGameShareVersions(bool checked)
+{
+    const std::string oldSection = this->gameSection;
+    if (checked)
+    {
+        this->gameSection = this->currentGameSettings.InternalName;
+    }
+    else
+    {
+        CoreSettingsSetSectionFallback(this->currentGameSettings.MD5, this->currentGameSettings.InternalName);
+        this->gameSection = this->currentGameSettings.MD5;
+    }
+    if (this->gameCropSection == oldSection)
+    {
+        this->gameCropSection = this->gameSection;
+    }
+    this->gameExecutionSection = CoreGetRomExecutionPluginSection(this->currentGameHeader, this->currentGameSettings, checked ? 1 : 0);
+
+    // show what the ROM gets from the section it'll use
+    this->loadGameSettings();
+    this->loadGameCoreSettings();
+    this->loadGamePluginSettings();
+    this->loadGameCropSettings();
+}
+
 void SettingsDialog::loadGameSettings(void)
 {
+    const CoreRomSettings settings = this->gameRomSettingsIn(this->gameSection);
     this->gameGoodNameLineEdit->setText(QString::fromStdString(this->currentGameSettings.GoodName));
-    this->gameMemorySizeComboBox->setCurrentIndex(!this->currentGameSettings.DisableExtraMem);
-    this->gameSaveTypeComboBox->setCurrentIndex(this->currentGameSettings.SaveType);
-    this->gameCounterFactorComboBox->setCurrentIndex(this->currentGameSettings.CountPerOp - 1);
-    this->gameTransferPakComboBox->setCurrentIndex(this->currentGameSettings.TransferPak);
-    this->gameSiDmaDurationSpinBox->setValue(this->currentGameSettings.SiDMADuration);
+    this->gameMemorySizeComboBox->setCurrentIndex(!settings.DisableExtraMem);
+    this->gameSaveTypeComboBox->setCurrentIndex(settings.SaveType);
+    this->gameCounterFactorComboBox->setCurrentIndex(settings.CountPerOp - 1);
+    this->gameTransferPakComboBox->setCurrentIndex(settings.TransferPak);
+    this->gameSiDmaDurationSpinBox->setValue(settings.SiDMADuration);
 }
 
 void SettingsDialog::loadGameCoreSettings(void)
@@ -370,7 +450,7 @@ void SettingsDialog::loadGamePluginSettings(void)
 
     for (int i = 0; i < 5; i++)
     {
-        pluginFileName = QString::fromStdString(CoreSettingsGetStringValue(settingsId[i], this->gameSection));
+        pluginFileName = QString::fromStdString(CoreSettingsGetStringValue(settingsId[i], this->gamePluginSection(settingsId[i])));
 
         if (!pluginFileName.isEmpty())
         {
@@ -404,7 +484,7 @@ void SettingsDialog::loadGamePluginSettings(void)
     {
         comboBox = comboBoxArray[i];
 
-        if (CoreSettingsGetStringValue(settingsId[i], this->gameSection).empty())
+        if (CoreSettingsGetStringValue(settingsId[i], this->gamePluginSection(settingsId[i])).empty())
         { // skip empty values
             continue;
         }
@@ -553,7 +633,6 @@ void SettingsDialog::loadDefaultCoreSettings(void)
     const int cpuEmulator = CoreSettingsGetDefaultIntValue(SettingsID::CoreOverlay_CPU_Emulator);
     const QString videoCaptureBackend = QString::fromStdString(CoreSettingsGetDefaultStringValue(SettingsID::CoreOverlay_GbCameraVideoCaptureBackend1));
     int siDmaDuration = CoreSettingsGetDefaultIntValue(SettingsID::CoreOverlay_SiDmaDuration);
-    const int saveFilenameFormat = CoreSettingsGetDefaultIntValue(SettingsID::CoreOverLay_SaveFileNameFormat);
     const bool randomizeInterrupt = CoreSettingsGetDefaultBoolValue(SettingsID::CoreOverlay_RandomizeInterrupt);
     const bool usePIFROM = CoreSettingsGetDefaultBoolValue(SettingsID::Core_PIF_Use);
     const QString ntscPifROM = QString::fromStdString(CoreSettingsGetDefaultStringValue(SettingsID::Core_PIF_NTSC));
@@ -562,7 +641,6 @@ void SettingsDialog::loadDefaultCoreSettings(void)
 
     this->coreCpuEmulatorComboBox->setCurrentIndex(cpuEmulator);
     this->coreVideoCaptureBackendComboBox->setCurrentIndex(videoCaptureBackend == "sdl3" ? 1 : 0);
-    this->coreSaveFilenameFormatComboBox->setCurrentIndex(saveFilenameFormat);
     this->coreRandomizeTimingCheckBox->setChecked(randomizeInterrupt);
 
     this->usePifRomGroupBox->setChecked(usePIFROM);
@@ -707,6 +785,15 @@ void SettingsDialog::saveSettings(void)
     {
         // clean 'game settings'
         CoreSettingsDeleteSection(this->gameSection);
+        // the internal name's section holds the share setting (written when
+        // it's on, or was, so other games don't get a section for nothing)
+        const std::string internalName = this->currentGameSettings.InternalName;
+        const bool shareVersions = (this->gameShareVersionsComboBox->currentIndex() == 1);
+        if (!internalName.empty() &&
+            (shareVersions || CoreSettingsGetBoolValue(SettingsID::Game_ShareVersions, internalName)))
+        {
+            CoreSettingsSetValue(SettingsID::Game_ShareVersions, internalName, shareVersions);
+        }
         this->saveGameSettings();
         this->saveGameCoreSettings();
         this->saveGamePluginSettings();
@@ -732,7 +819,6 @@ void SettingsDialog::saveCoreSettings(void)
     int counterFactor = this->coreCounterFactorComboBox->currentIndex() + 1;
     const int cpuEmulator = this->coreCpuEmulatorComboBox->currentIndex();
     const int videoCaptureBackend = this->coreVideoCaptureBackendComboBox->currentIndex();
-    const int saveFilenameFormat = this->coreSaveFilenameFormatComboBox->currentIndex();
     int siDmaDuration = this->coreSiDmaDurationSpinBox->value();
     const bool randomizeInterrupt = this->coreRandomizeTimingCheckBox->isChecked();
     const bool usePIF = this->usePifRomGroupBox->isChecked();
@@ -742,7 +828,6 @@ void SettingsDialog::saveCoreSettings(void)
 
     CoreSettingsSetValue(SettingsID::CoreOverlay_CPU_Emulator, cpuEmulator);
     CoreSettingsSetValue(SettingsID::CoreOverlay_GbCameraVideoCaptureBackend1, std::string((videoCaptureBackend == 1) ? "sdl3" : ""));
-    CoreSettingsSetValue(SettingsID::CoreOverLay_SaveFileNameFormat, saveFilenameFormat);
     CoreSettingsSetValue(SettingsID::CoreOverlay_RandomizeInterrupt, randomizeInterrupt);
     CoreSettingsSetValue(SettingsID::Core_PIF_Use, usePIF);
     CoreSettingsSetValue(SettingsID::Core_PIF_NTSC, ntscPifROM.toStdString());
@@ -769,11 +854,14 @@ void SettingsDialog::saveGameSettings(void)
     const bool transferPak = this->gameTransferPakComboBox->currentIndex() != 0;
     const int siDmaDuration = this->gameSiDmaDurationSpinBox->value();
 
-    if ((this->defaultGameSettings.DisableExtraMem != disableExtraMem) ||
-        (this->defaultGameSettings.SaveType != saveType) ||
-        (this->defaultGameSettings.CountPerOp != countPerOp) ||
-        (this->defaultGameSettings.TransferPak != transferPak) ||
-        (this->defaultGameSettings.SiDMADuration != siDmaDuration))
+    // what the ROM would get without settings of its own
+    const CoreRomSettings inherited = this->gameRomSettingsIn(this->gameInheritedSection());
+
+    if ((inherited.DisableExtraMem != disableExtraMem) ||
+        (inherited.SaveType != saveType) ||
+        (inherited.CountPerOp != countPerOp) ||
+        (inherited.TransferPak != transferPak) ||
+        (inherited.SiDMADuration != siDmaDuration))
     {
         CoreSettingsSetValue(SettingsID::Game_OverrideSettings, this->gameSection, true);
         CoreSettingsSetValue(SettingsID::Game_TransferPak, this->gameSection, transferPak);
@@ -803,10 +891,17 @@ void SettingsDialog::saveGameCoreSettings(void)
     const int overclockingFactor = gameOverclockingFactorSpinBox->value();
     const bool randomizeInterrupt = gameRandomizeTimingCheckBox->isChecked();
 
-    const bool defaultOverrideEnabled = CoreSettingsGetDefaultBoolValue(SettingsID::Game_OverrideCoreSettings);
-    const int defaultCpuEmulator = CoreSettingsGetDefaultIntValue(SettingsID::Game_CPU_Emulator);
-    const int defaultoverclockingFactor = CoreSettingsGetDefaultIntValue(SettingsID::Game_CountPerOpDenomPot);
-    const bool defaultRandomizeInterrupt = CoreSettingsGetDefaultBoolValue(SettingsID::Game_RandomizeInterrupt);
+    // what the ROM would get without settings of its own
+    const std::string inheritedSection = this->gameInheritedSection();
+    const bool inherit = !inheritedSection.empty();
+    const bool defaultOverrideEnabled = inherit ? CoreSettingsGetBoolValue(SettingsID::Game_OverrideCoreSettings, inheritedSection) :
+                                                  CoreSettingsGetDefaultBoolValue(SettingsID::Game_OverrideCoreSettings);
+    const int defaultCpuEmulator = inherit ? CoreSettingsGetIntValue(SettingsID::Game_CPU_Emulator, inheritedSection) :
+                                             CoreSettingsGetDefaultIntValue(SettingsID::Game_CPU_Emulator);
+    const int defaultoverclockingFactor = inherit ? CoreSettingsGetIntValue(SettingsID::Game_CountPerOpDenomPot, inheritedSection) :
+                                                    CoreSettingsGetDefaultIntValue(SettingsID::Game_CountPerOpDenomPot);
+    const bool defaultRandomizeInterrupt = inherit ? CoreSettingsGetBoolValue(SettingsID::Game_RandomizeInterrupt, inheritedSection) :
+                                                     CoreSettingsGetDefaultBoolValue(SettingsID::Game_RandomizeInterrupt);
 
     if ((defaultOverrideEnabled != overrideEnabled) ||
         (defaultCpuEmulator != cpuEmulator) ||
@@ -830,15 +925,28 @@ void SettingsDialog::saveGamePluginSettings(void)
                                      SettingsID::Game_EXECUTION_Plugin};
     QComboBox *comboBox;
     SettingsID id;
+    const std::string inheritedSection = this->gameInheritedSection();
 
     for (int i = 0; i < 5; i++)
     {
         comboBox = comboBoxArray[i];
         id = settingsIdArray[i];
 
-        if (comboBox->currentIndex() != 0)
+        // an empty value is the core plugin setting; only store what differs
+        // from what the ROM would get without it (which can be an empty value)
+        const std::string value = comboBox->currentIndex() != 0 ? comboBox->currentData().toString().toStdString() : std::string();
+        if (id == SettingsID::Game_EXECUTION_Plugin)
+        { // the execution plugin has its own section and inherits nothing
+            if (!value.empty() || !CoreSettingsGetStringValue(id, this->gameExecutionSection).empty())
+            {
+                CoreSettingsSetValue(id, this->gameExecutionSection, value);
+            }
+            continue;
+        }
+        const std::string inherited = inheritedSection.empty() ? std::string() : CoreSettingsGetStringValue(id, inheritedSection);
+        if (value != inherited)
         {
-            CoreSettingsSetValue(id, this->gameSection, comboBox->currentData().toString().toStdString());
+            CoreSettingsSetValue(id, this->gameSection, value);
         }
     }
 }

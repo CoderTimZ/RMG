@@ -59,7 +59,11 @@ static void apply_coresettings_overlay(void)
     CoreSettingsSetValue(SettingsID::Core_CountPerOp, CoreSettingsGetIntValue(SettingsID::CoreOverlay_CountPerOp));
     CoreSettingsSetValue(SettingsID::Core_CountPerOpDenomPot, CoreSettingsGetIntValue(SettingsID::CoreOverlay_CountPerOpDenomPot));
     CoreSettingsSetValue(SettingsID::Core_SiDmaDuration, CoreSettingsGetIntValue(SettingsID::CoreOverlay_SiDmaDuration));
-    CoreSettingsSetValue(SettingsID::Core_SaveFileNameFormat, CoreSettingsGetIntValue(SettingsID::CoreOverLay_SaveFileNameFormat));
+    // battery saves are named by the internal name and region when the game
+    // shares them between its versions (2), else by the name and a part of the MD5 (1)
+    CoreRomSettings romSettings;
+    const bool shareVersions = CoreGetCurrentDefaultRomSettings(romSettings) && CoreGetRomSharesVersions(romSettings);
+    CoreSettingsSetValue(SettingsID::Core_SaveFileNameFormat, shareVersions ? 2 : 1);
     CoreSettingsSetValue(SettingsID::Core_GbCameraVideoCaptureBackend1, CoreSettingsGetStringValue(SettingsID::CoreOverlay_GbCameraVideoCaptureBackend1));
 }
 

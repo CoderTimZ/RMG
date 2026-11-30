@@ -24,6 +24,7 @@
 #include <fstream>
 #include <sstream>
 #include <format>
+#include <map>
 
 //
 // Local Structs
@@ -102,62 +103,152 @@ static std::filesystem::path get_cheat_file_name(const CoreRomHeader& romHeader,
     return cheatFileName;
 }
 
+struct l_DatabaseCrc
+{
+    uint32_t CRC1 = 0;
+    uint32_t CRC2 = 0;
+};
+
+static bool find_database_crc_by_name(const std::string& internalName, uint32_t countryCode, l_DatabaseCrc& crc)
+{
+    // the CRCs of the first ROM database entry with this internal name and region,
+    // read once from the database (as the core's search by them finds the first one)
+    static std::map<std::pair<std::string, uint32_t>, l_DatabaseCrc> crcs;
+    static bool loaded = false;
+
+    if (!loaded)
+    {
+        loaded = true;
+
+        std::filesystem::path databasePath = CoreGetSharedDataDirectory();
+        databasePath += CORE_DIR_SEPERATOR_STR;
+        databasePath += "mupen64plus.ini";
+
+        std::vector<std::string> lines;
+        if (read_file_lines(databasePath, lines))
+        {
+            std::string name;
+            uint32_t country = 0;
+            l_DatabaseCrc entryCrc;
+            bool hasName = false, hasCountry = false, hasCrc = false;
+
+            auto add_entry = [&]()
+            {
+                if (hasName && hasCountry && hasCrc)
+                {
+                    crcs.try_emplace({name, country}, entryCrc);
+                }
+                hasName = hasCountry = hasCrc = false;
+            };
+
+            for (const std::string& line : lines)
+            {
+                if (line.starts_with("["))
+                {
+                    add_entry();
+                }
+                else if (line.starts_with("InternalName="))
+                {
+                    name    = line.substr(13);
+                    hasName = !name.empty();
+                }
+                else if (line.starts_with("CountryCode="))
+                {
+                    country    = static_cast<uint32_t>(std::strtoul(line.c_str() + 12, nullptr, 16));
+                    hasCountry = true;
+                }
+                else if (line.starts_with("CRC="))
+                {
+                    char* end = nullptr;
+                    entryCrc.CRC1 = static_cast<uint32_t>(std::strtoul(line.c_str() + 4, &end, 16));
+                    entryCrc.CRC2 = static_cast<uint32_t>(std::strtoul(end, nullptr, 16));
+                    hasCrc = true;
+                }
+            }
+            add_entry();
+        }
+    }
+
+    const auto iter = crcs.find({internalName, countryCode});
+    if (iter == crcs.end())
+    {
+        return false;
+    }
+
+    crc = iter->second;
+    return true;
+}
+
 static std::filesystem::path get_shared_cheat_file_path(const CoreRomHeader& romHeader, const CoreRomSettings& romSettings)
 {
+    std::filesystem::path cheatFileDirectory;
     std::filesystem::path cheatFilePath;
+    l_DatabaseCrc databaseCrc;
 
-    cheatFilePath = CoreGetSharedDataDirectory();
-    cheatFilePath += CORE_DIR_SEPERATOR_STR;
-    cheatFilePath += "Cheats";
-    cheatFilePath += CORE_DIR_SEPERATOR_STR;
+    cheatFileDirectory = CoreGetSharedDataDirectory();
+    cheatFileDirectory += CORE_DIR_SEPERATOR_STR;
+    cheatFileDirectory += "Cheats";
+    cheatFileDirectory += CORE_DIR_SEPERATOR_STR;
+
+    cheatFilePath = cheatFileDirectory;
     cheatFilePath += get_cheat_file_name(romHeader, romSettings);
 
-   return cheatFilePath;
+    // a ROM hack or randomizer seed gets the cheats of the game it's made from: those
+    // of the ROM database entry with its internal name and region (by that entry's CRCs)
+    if (!std::filesystem::is_regular_file(cheatFilePath) &&
+        !romSettings.InternalName.empty() &&
+        find_database_crc_by_name(romSettings.InternalName, romHeader.CountryCode, databaseCrc))
+    {
+        cheatFilePath = cheatFileDirectory;
+        cheatFilePath += std::format("{:08X}-{:08X}-{:02X}.cht", databaseCrc.CRC1, databaseCrc.CRC2, romHeader.CountryCode);
+    }
+
+    return cheatFilePath;
+}
+
+static std::string get_cheat_settings_section(const CoreRomSettings& romSettings)
+{
+    // whether a cheat is on, and its option: per ROM, or for every
+    // ROM with the internal name when the game shares its versions
+    return (CoreGetRomSharesVersions(romSettings) ? romSettings.InternalName : romSettings.MD5) + " Cheats";
 }
 
 static std::filesystem::path get_user_cheat_file_path(const CoreRomHeader& romHeader, const CoreRomSettings& romSettings)
 {
-    std::filesystem::path oldCheatFilePath;
     std::filesystem::path cheatFilePath;
-    std::filesystem::path namedCheatFilePath;
     std::error_code errorCode;
+    std::string fileName;
 
-    oldCheatFilePath = CoreGetUserDataDirectory();
-    oldCheatFilePath += CORE_DIR_SEPERATOR_STR;
-    oldCheatFilePath += "Cheats-User";
-    oldCheatFilePath += CORE_DIR_SEPERATOR_STR;
-    oldCheatFilePath += get_cheat_file_name(romHeader, romSettings);
+    // the user's cheats are shared by every ROM with the internal name and region,
+    // whether or not the game shares its versions (by the MD5 for a ROM without a name)
+    if (!romSettings.InternalName.empty())
+    {
+        fileName = std::format("{}-{:02X}.cht", romSettings.InternalName, romHeader.CountryCode);
+        std::replace_if(fileName.begin(), fileName.end(), [](char c) {
+            return std::string(":<>\"/\\|?*").find(c) != std::string::npos;
+        }, '_');
+    }
+    else if (romSettings.MD5.size() == 32)
+    {
+        fileName = std::format("{}.cht", romSettings.MD5);
+    }
+    else
+    { // without either, there's no file
+        return std::filesystem::path();
+    }
 
     cheatFilePath = CoreGetUserConfigDirectory();
     cheatFilePath += CORE_DIR_SEPERATOR_STR;
     cheatFilePath += "Cheats-User";
     cheatFilePath += CORE_DIR_SEPERATOR_STR;
-    cheatFilePath += get_cheat_file_name(romHeader, romSettings);
-
-    namedCheatFilePath = CoreGetUserConfigDirectory();
-    namedCheatFilePath += CORE_DIR_SEPERATOR_STR;
-    namedCheatFilePath += "Cheats-User";
-    namedCheatFilePath += CORE_DIR_SEPERATOR_STR;
-    namedCheatFilePath += std::format("{}.cht", romHeader.Name);
+    // the internal name is UTF-8
+    cheatFilePath += std::filesystem::path(std::u8string(fileName.begin(), fileName.end()));
 
     // try to make the user cheats directory
     // if it doesn't exist yet
     if (!std::filesystem::is_directory(cheatFilePath.parent_path(), errorCode))
     {
         std::filesystem::create_directory(cheatFilePath.parent_path(), errorCode);
-    }
-
-    // keep compatability with <v0.4.1
-    if (std::filesystem::is_regular_file(oldCheatFilePath))
-    {
-        return oldCheatFilePath;
-    }
-
-    // use ROM name if it exists instead of CRC
-    if (!std::filesystem::is_regular_file(cheatFilePath)
-      && std::filesystem::is_regular_file(namedCheatFilePath))
-    {
-        return namedCheatFilePath;
     }
 
     return cheatFilePath;
@@ -540,6 +631,22 @@ bool combine_cheat_code_and_option(const CoreCheatCode& code, const CoreCheatOpt
     return true;
 }
 
+static bool load_user_cheat_file(const std::filesystem::path& path)
+{
+    // the ROM's user cheats as they are on disk (none when there's no file)
+    std::vector<std::string> lines;
+    CoreCheatFile cheatFile;
+
+    if (std::filesystem::is_regular_file(path) &&
+        (!read_file_lines(path, lines) || !parse_cheat_file(lines, cheatFile)))
+    {
+        return false;
+    }
+
+    l_UserCheatFile = cheatFile;
+    return true;
+}
+
 static std::vector<CoreCheat>::iterator find_user_cheat_using_name(std::string name)
 {
     auto predicate = [name](const CoreCheat& other)
@@ -592,6 +699,11 @@ CORE_EXPORT bool CoreGetCurrentCheats(std::filesystem::path file, std::vector<Co
 
     sharedCheatFilePath = get_shared_cheat_file_path(romHeader, romSettings);
     userCheatFilePath   = get_user_cheat_file_path(romHeader, romSettings);
+
+    // forget the cheat files of the ROM before this one: the user
+    // cheats' name check and their writes go by them
+    l_SharedCheatFile = {};
+    l_UserCheatFile   = {};
 
     // do nothing if neither the shared or user cheat file exists
     hasSharedCheatFile = std::filesystem::is_regular_file(sharedCheatFilePath);
@@ -692,6 +804,10 @@ CORE_EXPORT bool CoreAddCheat(std::filesystem::path file, CoreCheat cheat)
     }
 
     cheatFilePath = get_user_cheat_file_path(romHeader, romSettings);
+    if (!load_user_cheat_file(cheatFilePath))
+    {
+        return false;
+    }
 
     // try to find another cheat with the same name,
     // if it exists, fail because we don't allow that
@@ -728,6 +844,10 @@ CORE_EXPORT bool CoreUpdateCheat(std::filesystem::path file, CoreCheat oldCheat,
     }
 
     cheatFilePath = get_user_cheat_file_path(romHeader, romSettings);
+    if (!load_user_cheat_file(cheatFilePath))
+    {
+        return false;
+    }
 
     // copy over cheat settings when name has changed
     if (oldCheat.Name != newCheat.Name)
@@ -775,17 +895,22 @@ CORE_EXPORT bool CoreRemoveCheat(std::filesystem::path file, CoreCheat cheat)
     CoreRomSettings romSettings;
     std::filesystem::path cheatFilePath;
 
-    if (!CoreCanRemoveCheat(cheat))
-    {
-        return false;
-    }
-
     if (!get_romheader_and_romsettings(file, romHeader, romSettings))
     {
         return false;
     }
 
     cheatFilePath = get_user_cheat_file_path(romHeader, romSettings);
+    if (!load_user_cheat_file(cheatFilePath))
+    {
+        return false;
+    }
+
+    // (checked against this ROM's user cheats, just loaded)
+    if (!CoreCanRemoveCheat(cheat))
+    {
+        return false;
+    }
 
     // try to find the cheat
     auto iter = std::find(l_UserCheatFile.Cheats.begin(), l_UserCheatFile.Cheats.end(), cheat);
@@ -809,7 +934,7 @@ CORE_EXPORT bool CoreEnableCheat(std::filesystem::path file, CoreCheat cheat, bo
         return false;
     }
 
-    settingSection = romSettings.MD5 + " Cheats";
+    settingSection = get_cheat_settings_section(romSettings);
     settingKey = "Cheat \"" + cheat.Name + "\" Enabled";
 
     // if the cheat is disabled and the settings key doesn't exist, do nothing
@@ -833,7 +958,7 @@ CORE_EXPORT bool CoreIsCheatEnabled(std::filesystem::path file, CoreCheat cheat)
         return false;
     }
 
-    settingSection = romSettings.MD5 + " Cheats";
+    settingSection = get_cheat_settings_section(romSettings);
     settingKey = "Cheat \"" + cheat.Name + "\" Enabled";
 
     return CoreSettingsGetBoolValue(settingSection, settingKey, false);
@@ -851,7 +976,7 @@ CORE_EXPORT bool CoreHasCheatOptionSet(std::filesystem::path file, CoreCheat che
         return false;
     }
 
-    settingSection = romSettings.MD5 + " Cheats";
+    settingSection = get_cheat_settings_section(romSettings);
     settingKey = "Cheat \"" + cheat.Name + "\" Option";
 
     return CoreSettingsGetIntValue(settingSection, settingKey, -1) != -1;
@@ -869,7 +994,7 @@ CORE_EXPORT bool CoreSetCheatOption(std::filesystem::path file, CoreCheat cheat,
         return false;
     }
 
-    settingSection = romSettings.MD5 + " Cheats";
+    settingSection = get_cheat_settings_section(romSettings);
     settingKey = "Cheat \"" + cheat.Name + "\" Option";
 
     return CoreSettingsSetValue(settingSection, settingKey, static_cast<int>(option.Value));
@@ -893,7 +1018,7 @@ CORE_EXPORT bool CoreGetCheatOption(std::filesystem::path file, CoreCheat cheat,
         return false;
     }
 
-    settingSection = romSettings.MD5 + " Cheats";
+    settingSection = get_cheat_settings_section(romSettings);
     settingKey = "Cheat \"" + cheat.Name + "\" Option";
 
     value = CoreSettingsGetIntValue(settingSection, settingKey, -1);
@@ -933,7 +1058,7 @@ CORE_EXPORT bool CoreResetCheatOption(std::filesystem::path file, CoreCheat chea
         return false;
     }
 
-    settingSection = romSettings.MD5 + " Cheats";
+    settingSection = get_cheat_settings_section(romSettings);
     settingKey = "Cheat \"" + cheat.Name + "\" Option";
 
     CoreSettingsSetValue(settingSection, settingKey, -1);

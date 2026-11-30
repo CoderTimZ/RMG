@@ -1882,31 +1882,6 @@
           </attribute>
           <layout class="QVBoxLayout" name="verticalLayout_24">
            <item>
-            <layout class="QHBoxLayout" name="horizontalLayout_46">
-             <item>
-              <widget class="QLabel" name="label_25">
-               <property name="text">
-                <string>Save filename format</string>
-               </property>
-              </widget>
-             </item>
-             <item>
-              <widget class="QComboBox" name="coreSaveFilenameFormatComboBox">
-               <item>
-                <property name="text">
-                 <string>Internal ROM Name</string>
-                </property>
-               </item>
-               <item>
-                <property name="text">
-                 <string>Automatic</string>
-                </property>
-               </item>
-              </widget>
-             </item>
-            </layout>
-           </item>
-           <item>
             <layout class="QHBoxLayout" name="horizontalLayout_43">
              <item>
               <widget class="QLabel" name="label_23">
@@ -2206,6 +2181,49 @@
            <string>Game</string>
           </attribute>
           <layout class="QVBoxLayout" name="verticalLayout_20">
+           <property name="spacing">
+            <!-- with the 24-pixel row above the inner tabs, this moves them down by 32 pixels,
+                 a whole number of physical pixels at 125%, 150%, 175% and 200% scaling, so the
+                 inner tab page's top border stays one pixel thick -->
+            <number>8</number>
+           </property>
+           <item>
+            <layout class="QHBoxLayout" name="horizontalLayout_shareVersions">
+             <item>
+              <widget class="QLabel" name="gameShareVersionsLabel">
+               <property name="text">
+                <string>Saves and Settings By</string>
+               </property>
+              </widget>
+             </item>
+             <item>
+              <widget class="QComboBox" name="gameShareVersionsComboBox">
+             <property name="minimumSize">
+              <size>
+               <width>0</width>
+               <height>24</height>
+              </size>
+             </property>
+             <property name="maximumSize">
+              <size>
+               <width>16777215</width>
+               <height>24</height>
+              </size>
+             </property>
+               <item>
+                <property name="text">
+                 <string>ROM MD5 Hash</string>
+                </property>
+               </item>
+               <item>
+                <property name="text">
+                 <string>ROM Internal Name</string>
+                </property>
+               </item>
+              </widget>
+             </item>
+            </layout>
+           </item>
            <item>
             <widget class="QTabWidget" name="innerGameTabWidget">
              <property name="currentIndex">

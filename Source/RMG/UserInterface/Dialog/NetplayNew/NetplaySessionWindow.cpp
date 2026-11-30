@@ -285,17 +285,23 @@ NetplayNew::LocalInfo NetplaySessionWindow::localInfo(QString nickname, QString 
     // a game can override the plugins
     if (!romFile.isEmpty() && this->roms.contains(romFile))
     {
-        const std::string section = CoreGetRomSettingsSection(this->roms.value(romFile));
-        auto override_with = [&](SettingsID id, std::string& plugin) {
-            std::string value = CoreSettingsGetStringValue(id, section);
+        const CoreRomSettings romSettings = this->roms.value(romFile);
+        const std::string section = CoreGetRomSettingsSection(romSettings);
+        // the execution plugin has a section of its own (per region, or per ROM)
+        CoreRomHeader romHeader;
+        const std::string executionSection =
+            CoreGetCachedRomHeaderAndSettings(romFile.toStdU32String(), nullptr, &romHeader, nullptr, nullptr) ?
+                CoreGetRomExecutionPluginSection(romHeader, romSettings) : romSettings.MD5;
+        auto override_with = [&](SettingsID id, const std::string& fromSection, std::string& plugin) {
+            std::string value = CoreSettingsGetStringValue(id, fromSection);
             if (!value.empty())
             {
                 plugin = value;
             }
         };
-        override_with(SettingsID::Game_RSP_Plugin, info.rspPlugin);
-        override_with(SettingsID::Game_GFX_Plugin, info.gfxPlugin);
-        override_with(SettingsID::Game_EXECUTION_Plugin, info.executionPlugin);
+        override_with(SettingsID::Game_RSP_Plugin, section, info.rspPlugin);
+        override_with(SettingsID::Game_GFX_Plugin, section, info.gfxPlugin);
+        override_with(SettingsID::Game_EXECUTION_Plugin, executionSection, info.executionPlugin);
     }
 
     if (info.executionPlugin == "(None)")

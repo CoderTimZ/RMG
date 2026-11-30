@@ -178,6 +178,10 @@ static char *get_save_filename(void)
 
     if (format == 0) {
         snprintf(filename, 256, "%s", ROM_PARAMS.headername);
+    } else if (format == 2) {
+        /* the header name and region: shared by the ROMs with that name
+         * (hacks, randomizer seeds) of one region */
+        snprintf(filename, 256, "%s-%02X", ROM_PARAMS.headername, ROM_HEADER.Country_code);
     } else /* if (format == 1) */ {
         if (strstr(ROM_SETTINGS.goodname, "(unknown rom)") == NULL) {
             snprintf(filename, 256, "%.32s-%.8s", ROM_SETTINGS.goodname, ROM_SETTINGS.MD5);
@@ -194,6 +198,47 @@ static char *get_save_filename(void)
     return filename;
 }
 
+/* whether the ROM's good name is one from the ROM database: an unknown ROM's
+ * is its internal name and "(unknown rom)", the same for every ROM hack or
+ * randomizer seed with that name, so a save under it would be shared */
+static int goodname_is_known(void)
+{
+    return strstr(ROM_SETTINGS.goodname, "(unknown rom)") == NULL &&
+           strstr(ROM_SETTINGS.goodname, "(unknown disk)") == NULL;
+}
+
+/* with the header name and region format, a save that doesn't exist yet starts
+ * as a copy of one named by the header name alone (the format without the
+ * region), which is kept; returns path */
+static char *adopt_regionless_save(char *path, const char *extension)
+{
+    size_t size = 0;
+    void *data = NULL;
+    char name[256];
+    char *regionless;
+
+    if (path == NULL || ConfigGetParamInt(g_CoreConfig, "SaveFilenameFormat") != 2 ||
+        (get_file_size(path, &size) == file_ok && size > 0))
+    {
+        return path;
+    }
+
+    /* the name the header name format gives */
+    snprintf(name, sizeof(name), "%s", ROM_PARAMS.headername);
+    string_replace_chars(name, ":<>\"/\\|?*", '_');
+    regionless = formatstr("%s%s.%s", get_savesrampath(), name, extension);
+    if (regionless != NULL && load_file(regionless, &data, &size) == file_ok && size > 0)
+    {
+        if (write_to_file(path, data, size) == file_ok)
+        {
+            DebugMessage(M64MSG_INFO, "Copied %s to %s", regionless, path);
+        }
+    }
+    free(data);
+    free(regionless);
+    return path;
+}
+
 static char *get_mempaks_path(void)
 {
     char *path;
@@ -201,14 +246,14 @@ static char *get_mempaks_path(void)
 
     /* check if old file path exists, if it does then use that */
     path = formatstr("%s%s.mpk", get_savesrampath(), ROM_SETTINGS.goodname);
-    if (get_file_size(path, &size) == file_ok && size > 0)
+    if (goodname_is_known() && get_file_size(path, &size) == file_ok && size > 0)
     {
         return path;
     }
     free(path);
 
     /* else use new path */
-    return formatstr("%s%s.mpk", get_savesrampath(), get_save_filename());
+    return adopt_regionless_save(formatstr("%s%s.mpk", get_savesrampath(), get_save_filename()), "mpk");
 }
 
 static char *get_eeprom_path(void)
@@ -218,14 +263,14 @@ static char *get_eeprom_path(void)
 
     /* check if old file path exists, if it does then use that */
     path = formatstr("%s%s.eep", get_savesrampath(), ROM_SETTINGS.goodname);
-    if (get_file_size(path, &size) == file_ok && size > 0)
+    if (goodname_is_known() && get_file_size(path, &size) == file_ok && size > 0)
     {
         return path;
     }
     free(path);
 
     /* else use new path */
-    return formatstr("%s%s.eep", get_savesrampath(), get_save_filename());
+    return adopt_regionless_save(formatstr("%s%s.eep", get_savesrampath(), get_save_filename()), "eep");
 }
 
 static char *get_sram_path(void)
@@ -235,14 +280,14 @@ static char *get_sram_path(void)
 
     /* check if old file path exists, if it does then use that */
     path = formatstr("%s%s.sra", get_savesrampath(), ROM_SETTINGS.goodname);
-    if (get_file_size(path, &size) == file_ok && size > 0)
+    if (goodname_is_known() && get_file_size(path, &size) == file_ok && size > 0)
     {
         return path;
     }
     free(path);
 
     /* else use new path */
-    return formatstr("%s%s.sra", get_savesrampath(), get_save_filename());
+    return adopt_regionless_save(formatstr("%s%s.sra", get_savesrampath(), get_save_filename()), "sra");
 }
 
 static char *get_flashram_path(void)
@@ -252,14 +297,14 @@ static char *get_flashram_path(void)
 
     /* check if old file path exists, if it does then use that */
     path = formatstr("%s%s.fla", get_savesrampath(), ROM_SETTINGS.goodname);
-    if (get_file_size(path, &size) == file_ok && size > 0)
+    if (goodname_is_known() && get_file_size(path, &size) == file_ok && size > 0)
     {
         return path;
     }
     free(path);
 
     /* else use new path */
-    return formatstr("%s%s.fla", get_savesrampath(), get_save_filename());
+    return adopt_regionless_save(formatstr("%s%s.fla", get_savesrampath(), get_save_filename()), "fla");
 }
 
 static char *get_gb_ram_path(const char* gbrom, unsigned int control_id)
@@ -462,7 +507,7 @@ int main_set_core_defaults(void)
     ConfigSetDefaultInt(g_CoreConfig, "SiDmaDuration", -1, "Duration of SI DMA (-1: use per game settings)");
     ConfigSetDefaultString(g_CoreConfig, "GbCameraVideoCaptureBackend1", DEFAULT_VIDEO_CAPTURE_BACKEND, "Gameboy Camera Video Capture backend");
     ConfigSetDefaultInt(g_CoreConfig, "SaveDiskFormat", 1, "Disk Save Format (0: Full Disk Copy (*.ndr/*.d6r), 1: RAM Area Only (*.ram))");
-    ConfigSetDefaultInt(g_CoreConfig, "SaveFilenameFormat", 1, "Save (SRAM/State) Filename Format (0: ROM Header Name, 1: Automatic (including partial MD5 hash))");
+    ConfigSetDefaultInt(g_CoreConfig, "SaveFilenameFormat", 1, "Save (SRAM/State) Filename Format (0: ROM Header Name, 1: Automatic (including partial MD5 hash), 2: ROM Header Name and Region)");
 
     /* handle upgrades */
     if (bUpgrade)

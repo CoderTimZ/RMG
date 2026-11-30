@@ -25,6 +25,7 @@
 
 #include <RMG-Core/RomSettings.hpp>
 #include <RMG-Core/RomHeader.hpp>
+#include <RMG-Core/Settings.hpp>
 #include <RMG-Core/Plugins.hpp>
 #include <RMG-Core/Rom.hpp>
 
@@ -61,6 +62,7 @@ class SettingsDialog : public QDialog, private Ui::SettingsDialog
     CoreRomSettings defaultGameSettings;
     std::string     gameSection;
     std::string     gameCropSection;
+    std::string     gameExecutionSection;
 
     int             keybindButtonTimerId  = -1;
     int             keybindButtonTimeLeft = 5;
@@ -78,6 +80,10 @@ class SettingsDialog : public QDialog, private Ui::SettingsDialog
     void saveSettings(int);
 
     void loadCoreSettings(void);
+    CoreRomSettings gameRomSettingsIn(std::string section);
+    std::string gameInheritedSection(void);
+    std::string gamePluginSection(SettingsID id);
+    void changeGameShareVersions(bool checked);
     void loadGameSettings(void);
     void loadGameCoreSettings(void);
     void loadGamePluginSettings(void);

@@ -251,12 +251,8 @@ static void load_settings(void)
     // try to retrieve current ROM settings
     if (CoreGetCurrentRomSettings(romSettings))
     {
-        int format = CoreSettingsGetIntValue(SettingsID::Core_SaveFileNameFormat);
-        if (format == 0) {
-            gameId = romSettings.InternalName;
-        } else {
-            gameId = romSettings.MD5;
-        }
+        // controls are kept per game, the same for every ROM with its internal name
+        gameId = romSettings.InternalName.empty() ? romSettings.MD5 : romSettings.InternalName;
     }
 
     // retrieve all user profiles

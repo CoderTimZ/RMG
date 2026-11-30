@@ -21,6 +21,7 @@
 
 #include <algorithm>
 #include <sstream>
+#include <map>
 #include <variant>
 
 //
@@ -50,6 +51,7 @@ struct l_Setting
 static m64p_handle              l_sectionHandle = nullptr;
 static std::vector<std::string> l_sectionList;
 static std::vector<std::string> l_keyList;
+static std::map<std::string, std::string> l_sectionFallbacks;
 
 //
 // Local Functions
@@ -437,6 +439,9 @@ static l_Setting get_setting(SettingsID settingId)
         break;
     case SettingsID::Game_EXECUTION_Plugin:
         setting = {"", "EXECUTION_Plugin", std::string("")};
+        break;
+    case SettingsID::Game_ShareVersions:
+        setting = {"", "ShareVersions", false};
         break;
 
     case SettingsID::KeyBinding_RemoveDuplicates:
@@ -1553,7 +1558,7 @@ static bool config_option_set(const std::string& section, const std::string& key
     return ret == M64ERR_SUCCESS;
 }
 
-static bool config_option_get(const std::string& section, const std::string& key, m64p_type type, void *value, int size)
+static bool config_option_get(const std::string& requestedSection, const std::string& key, m64p_type type, void *value, int size)
 {
     std::string error;
     m64p_error ret;
@@ -1561,6 +1566,18 @@ static bool config_option_get(const std::string& section, const std::string& key
     if (!m64p::Config.IsHooked())
     {
         return false;
+    }
+
+    // a key the section doesn't have comes from its fallback, when it has one
+    // (checking that the sections exist first: opening one creates it)
+    // (but not the execution plugin, which a ROM of its own only gets when chosen for it)
+    std::string section = requestedSection;
+    const auto fallback = l_sectionFallbacks.find(requestedSection);
+    if (fallback != l_sectionFallbacks.end() && key != "EXECUTION_Plugin" &&
+        !(config_section_exists(requestedSection) && config_key_exists(requestedSection, key)) &&
+        config_section_exists(fallback->second) && config_key_exists(fallback->second, key))
+    {
+        section = fallback->second;
     }
 
     if (!config_section_exists(section))
@@ -1953,6 +1970,19 @@ CORE_EXPORT bool CoreSettingsDeleteSection(std::string section)
 CORE_EXPORT bool CoreSettingsKeyExists(std::string section, std::string key)
 {
     return config_key_exists(section, key);
+}
+
+CORE_EXPORT bool CoreSettingsSetSectionFallback(std::string section, std::string fallback)
+{
+    if (fallback.empty() || fallback == section)
+    {
+        l_sectionFallbacks.erase(section);
+    }
+    else
+    {
+        l_sectionFallbacks[section] = fallback;
+    }
+    return true;
 }
 
 CORE_EXPORT bool CoreSettingsSetValue(SettingsID settingId, int value)
