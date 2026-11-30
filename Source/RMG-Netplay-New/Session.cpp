@@ -329,66 +329,84 @@ void Session::Leave(void)
     // closing joins the network thread, so the mutex can't be held here
     this->transport.Close();
 
-    // the router stops forwarding the port
-    if (this->portMappingThread.joinable())
+    // the router stops forwarding the port, in the background: a thread that's
+    // still mapping removes it when it's done, otherwise a new one does
+    std::shared_ptr<PortMappingLink> link = std::move(this->portMapping);
+    if (link)
     {
-        this->portMappingThread.join();
-    }
-    if (this->portMapper)
-    {
-        this->portMapper->Unmap();
-        this->portMapper.reset();
+        std::lock_guard<std::mutex> lock(link->mutex);
+        link->session = nullptr;
+        if (!link->running)
+        {
+            std::thread([link]() { link->mapper.Unmap(); }).detach();
+        }
     }
 }
 
 void Session::MapPort(void)
 {
     std::lock_guard<std::mutex> lock(this->mutex);
-    if (!this->info.isHost || this->ended || this->portMapper)
+    if (!this->info.isHost || this->ended || this->portMapping)
     {
         return;
     }
-    this->portMapper = std::make_unique<PortMapper>();
+    this->portMapping = std::make_shared<PortMappingLink>();
+    this->portMapping->session = this;
     this->info.portMapping = SessionInfo::PortMapping::Pending;
     this->StartPortMappingLocked();
 }
 
 void Session::StartPortMappingLocked(void)
 {
-    // the previous run is over (portMappingRunning is false), so this doesn't wait
-    if (this->portMappingThread.joinable())
+    std::shared_ptr<PortMappingLink> link = this->portMapping;
+    bool idle = false;
+    if (!link || !link->running.compare_exchange_strong(idle, true))
     {
-        this->portMappingThread.join();
+        return;
     }
-
-    this->portMappingRunning = true;
-    this->lastPortMapping    = now_ms();
+    this->lastPortMapping = now_ms();
     uint16_t port = this->info.port;
 
-    this->portMappingThread = std::thread([this, port]() {
-        PortMapper::Result result = this->portMapper->Map(port);
+    std::thread([link, port]() {
+        PortMapper::Result result = link->mapper.Map(port);
 
-        std::vector<Event> events;
+        // Leave clears the link's session under its mutex, so while it's held
+        // the session either is still here or has let the mapping go
+        std::unique_lock<std::mutex> linkLock(link->mutex);
+        Session* session = link->session;
+        if (session == nullptr)
         {
-            std::lock_guard<std::mutex> lock(this->mutex);
-            bool wasMapped = this->info.portMapping == SessionInfo::PortMapping::Mapped;
-            this->info.portMapping        = result.mapped ? SessionInfo::PortMapping::Mapped : SessionInfo::PortMapping::Failed;
-            this->info.portMappingMethod  = result.method;
-            this->info.publicAddress      = result.publicAddress;
-            this->info.portMappingMessage = result.message;
-            if (result.mapped && !wasMapped)
-            {
-                events.push_back({EventType::Message, "The router forwards UDP port " + std::to_string(port) + " (" + result.method + ")", {}});
-            }
-            else if (!result.mapped)
-            {
-                events.push_back({EventType::Message, "Couldn't get the router to forward the port: " + result.message, {}});
-            }
-            events.push_back({EventType::StateChanged, "", {}});
-            this->portMappingRunning = false;
+            link->running = false;
+            linkLock.unlock();
+            link->mapper.Unmap();
+            return;
         }
-        this->Emit(events);
-    });
+        session->PortMapped(port, result);
+        link->running = false;
+    }).detach();
+}
+
+void Session::PortMapped(uint16_t port, const PortMapper::Result& result)
+{
+    std::vector<Event> events;
+    {
+        std::lock_guard<std::mutex> lock(this->mutex);
+        bool wasMapped = this->info.portMapping == SessionInfo::PortMapping::Mapped;
+        this->info.portMapping        = result.mapped ? SessionInfo::PortMapping::Mapped : SessionInfo::PortMapping::Failed;
+        this->info.portMappingMethod  = result.method;
+        this->info.publicAddress      = result.publicAddress;
+        this->info.portMappingMessage = result.message;
+        if (result.mapped && !wasMapped)
+        {
+            events.push_back({EventType::Message, "The router forwards UDP port " + std::to_string(port) + " (" + result.method + ")", {}});
+        }
+        else if (!result.mapped)
+        {
+            events.push_back({EventType::Message, "Couldn't get the router to forward the port: " + result.message, {}});
+        }
+        events.push_back({EventType::StateChanged, "", {}});
+    }
+    this->Emit(events);
 }
 
 SessionInfo Session::GetInfo(void)
@@ -1933,7 +1951,7 @@ void Session::OnTick(void)
         }
 
         // keep the router forwarding the port
-        if (this->portMapper && !this->portMappingRunning && this->info.portMapping == SessionInfo::PortMapping::Mapped &&
+        if (this->portMapping && !this->portMapping->running && this->info.portMapping == SessionInfo::PortMapping::Mapped &&
             now - this->lastPortMapping >= PortMappingRenewMs)
         {
             this->StartPortMappingLocked();

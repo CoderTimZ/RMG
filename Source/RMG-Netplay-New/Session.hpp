@@ -421,10 +421,24 @@ class Session
     size_t busyNext = 0;
     uint64_t lastBusySent = 0;
 
-    // host: port mapping on the router
-    std::unique_ptr<PortMapper> portMapper;
-    std::thread portMappingThread;
-    std::atomic<bool> portMappingRunning{false};
+    // host: port mapping on the router. Talking to the router can take
+    // seconds, so it happens on threads of its own that the session never
+    // waits for: they share the link, which outlives the session if it has
+    // to. Leaving clears `session`, and the mapping is removed in the
+    // background, by the thread that's still mapping or by a new one.
+    struct PortMappingLink
+    {
+        // held while the thread hands its result to the session (which locks
+        // the session's mutex), so the session never takes it while holding
+        // its own mutex
+        std::mutex mutex;
+        Session* session = nullptr;
+        // a thread is mapping (only one uses the mapper at a time); it's
+        // cleared under the mutex
+        std::atomic<bool> running{false};
+        PortMapper mapper;
+    };
+    std::shared_ptr<PortMappingLink> portMapping;
     uint64_t lastPortMapping = 0;
 
     // game
@@ -530,6 +544,8 @@ class Session
     void OnReceived(PeerId peer, Channel channel, const uint8_t* data, size_t size);
     void OnTick(void);
     void StartPortMappingLocked(void);
+    // a mapping thread's result (called without the session's mutex)
+    void PortMapped(uint16_t port, const PortMapper::Result& result);
 
     void HandleHostMessage(PeerId peer, uint8_t type, PacketReader& reader, std::vector<Event>& events);
     void HandleGuestMessage(uint8_t type, PacketReader& reader, std::vector<Event>& events);
