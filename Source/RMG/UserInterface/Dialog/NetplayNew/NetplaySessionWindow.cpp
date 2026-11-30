@@ -26,7 +26,12 @@
 #include <QDateTime>
 #include <QHBoxLayout>
 #include <QHeaderView>
+#include <QHostAddress>
+#include <QIcon>
 #include <QMessageBox>
+#include <QNetworkAccessManager>
+#include <QNetworkReply>
+#include <QNetworkRequest>
 #include <QPointer>
 #include <QSignalBlocker>
 #include <QStandardItemModel>
@@ -168,6 +173,8 @@ NetplaySessionWindow::NetplaySessionWindow(QWidget* parent, const QMap<QString, 
     : QDialog(parent), roms(roms)
 {
     this->setWindowTitle("Netplay Session");
+    // (it has no parent to take the main window's icon from)
+    this->setWindowIcon(QIcon(":Resource/RMG.png"));
     this->setWindowFlag(Qt::WindowMinimizeButtonHint, true);
     this->resize(760, 460);
 
@@ -269,6 +276,14 @@ NetplaySessionWindow::NetplaySessionWindow(QWidget* parent, const QMap<QString, 
 
 NetplaySessionWindow::~NetplaySessionWindow(void)
 {
+    // a lookup that's still running ends without calling back: the window is
+    // half gone by the time QWidget deletes its children
+    if (this->ipv4Reply != nullptr)
+    {
+        disconnect(this->ipv4Reply, nullptr, this, nullptr);
+        this->ipv4Reply->abort();
+    }
+
     // leaving joins the network thread, so no event arrives after this
     this->session->Leave();
 }
@@ -343,23 +358,20 @@ bool NetplaySessionWindow::Host(QString nickname, QString romFile, QString gameN
         return false;
     }
 
-    QStringList lanAddresses;
-    QStringList ipv6Addresses;
+    // only the first of each kind, to keep the window short
     for (const NetplayNew::LocalAddress& address : NetplayNew::Transport::GetLocalAddresses())
     {
-        QString text = QString::fromStdString(address.WithPort(port));
-        (address.global ? ipv6Addresses : lanAddresses).append(text);
+        QString& first = address.global ? this->ipv6Address : this->lanAddress;
+        if (first.isEmpty())
+        {
+            first = QString::fromStdString(address.WithPort(port));
+        }
     }
-
-    QString text = "On your network, players join with " +
-                   (lanAddresses.isEmpty() ? QString("your IP address and port %1").arg(port) : lanAddresses.join(" or ")) + ".";
-    if (!ipv6Addresses.isEmpty())
-    {
-        text += "\nOver the internet, players with IPv6 join with " + ipv6Addresses.join(" or ") +
-                QString(" (your router's firewall may need to allow UDP port %1).").arg(port);
-    }
-    this->addressText = text;
-    this->addressLabel->setText(text);
+    this->addressLabel->setToolTip(
+        QString("Players elsewhere join with the Internet address, or with the IPv6 one if they have IPv6 too\n"
+                "(your router's firewall may need to allow UDP port %1 for IPv6).\n"
+                "Players on your network join with the local one.").arg(port));
+    this->lookUpPublicIPv4();
 
     if (mapPort)
     {
@@ -547,35 +559,48 @@ void NetplaySessionWindow::refresh(void)
     bool isHost = info.isHost && !this->ended;
 
     // the host's addresses, with what the router said
-    if (info.isHost && !this->addressText.isEmpty())
+    if (info.isHost && !this->ended)
     {
-        QString ipv4;
         QString port = QString::number(info.port);
+        QString routerAddress = QString::fromStdString(info.publicAddress);
+
+        QString internet = !this->publicIPv4.isEmpty() ? this->publicIPv4 + ":" + port
+                         : !routerAddress.isEmpty()    ? routerAddress + ":" + port
+                         : this->lookingUpIPv4         ? QString("looking up...")
+                                                       : "your public IPv4 address, port " + port;
         switch (info.portMapping)
         {
         case NetplayNew::SessionInfo::PortMapping::Off:
-            ipv4 = "Players elsewhere join with your public IPv4 address and port " + port +
-                   ", which needs the UDP port forwarded to this computer.";
+            internet += " (forward UDP port " + port + " to this computer)";
             break;
         case NetplayNew::SessionInfo::PortMapping::Pending:
-            ipv4 = "Asking your router to forward UDP port " + port + "...";
+            internet += " (asking your router to forward the port...)";
             break;
         case NetplayNew::SessionInfo::PortMapping::Mapped:
-            ipv4 = "Your router forwards UDP port " + port + " (" + QString::fromStdString(info.portMappingMethod) +
-                   "): players elsewhere join with " +
-                   (info.publicAddress.empty() ? QString("your public IPv4 address") : QString::fromStdString(info.publicAddress)) +
-                   ":" + port + ".";
+            internet += " (forwarded by " + QString::fromStdString(info.portMappingMethod) + ")";
             if (!info.portMappingMessage.empty())
             {
-                ipv4 += " Note: " + QString::fromStdString(info.portMappingMessage) + ".";
+                internet += ", note: " + QString::fromStdString(info.portMappingMessage);
+            }
+            // the router is behind another NAT (often the provider's), which the forward doesn't get through
+            if (!this->publicIPv4.isEmpty() && !routerAddress.isEmpty() && routerAddress != this->publicIPv4)
+            {
+                internet += ", but your router's own address is " + routerAddress + ", so it may not be reachable";
             }
             break;
         case NetplayNew::SessionInfo::PortMapping::Failed:
-            ipv4 = "Couldn't get your router to forward the port (" + QString::fromStdString(info.portMappingMessage) +
-                   "). For players elsewhere, forward UDP port " + port + " to this computer in the router's settings.";
+            // (the reason is in the log)
+            internet += " (forward UDP port " + port + " in your router's settings)";
             break;
         }
-        this->addressLabel->setText(this->addressText + "\n" + ipv4);
+
+        QString text = "Internet: " + internet;
+        if (!this->ipv6Address.isEmpty())
+        {
+            text += "\nIPv6: " + this->ipv6Address;
+        }
+        text += "\nLocal network: " + (this->lanAddress.isEmpty() ? "your IP address, port " + port : this->lanAddress);
+        this->addressLabel->setText(text);
     }
 
     this->gameLabel->setText(info.gameName.empty() ? QString("Game: waiting for the host...")
@@ -690,9 +715,7 @@ void NetplaySessionWindow::refresh(void)
         if (authority != info.inputBy.end())
         {
             const NetplayNew::PlayerInfo* writer = info.Find(authority->second);
-            inputBy = authority->second == player.id ? QString("themself")
-                    : writer != nullptr ? QString::fromStdString(writer->name)
-                                        : QString("?");
+            inputBy = writer != nullptr ? QString::fromStdString(writer->name) : QString("?");
         }
         QTableWidgetItem* inputByItem = this->playerTable->item(row, ColumnInputBy);
         if (inputByItem == nullptr)
@@ -862,6 +885,31 @@ void NetplaySessionWindow::refresh(void)
         }
     }
 #endif // NETPLAY_NEW_TESTS
+}
+
+void NetplaySessionWindow::lookUpPublicIPv4(void)
+{
+    // the router's own answer can't be trusted for this (it may be behind the
+    // provider's NAT, or not answer at all), so ask a server what it sees
+    QNetworkAccessManager* manager = new QNetworkAccessManager(this);
+    QNetworkRequest request(QUrl("https://ipv4.icanhazip.com"));
+    request.setTransferTimeout(5000);
+    this->lookingUpIPv4 = true;
+
+    QNetworkReply* reply = manager->get(request);
+    this->ipv4Reply = reply;
+    connect(reply, &QNetworkReply::finished, this, [this, manager, reply]() {
+        this->ipv4Reply = nullptr;
+        QHostAddress address(QString::fromLatin1(reply->readAll()).trimmed());
+        if (reply->error() == QNetworkReply::NoError && address.protocol() == QAbstractSocket::IPv4Protocol)
+        {
+            this->publicIPv4 = address.toString();
+        }
+        this->lookingUpIPv4 = false;
+        reply->deleteLater();
+        manager->deleteLater();
+        this->refresh();
+    });
 }
 
 void NetplaySessionWindow::log(QString message)

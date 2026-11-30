@@ -35,6 +35,8 @@ if (NETPLAY)
 endif(NETPLAY)
 
 if (NETPLAY_NEW)
+    # (the session window looks up the host's public IPv4 address)
+    find_package(Qt6 COMPONENTS Network REQUIRED)
     add_definitions(-DNETPLAY_NEW)
 endif(NETPLAY_NEW)
 if (NETPLAY_NEW_TESTS)
@@ -174,6 +176,6 @@ if (NETPLAY)
 endif(NETPLAY)
 
 if (NETPLAY_NEW)
-    target_link_libraries(RMG RMG-Netplay-New)
+    target_link_libraries(RMG RMG-Netplay-New Qt6::Network)
 endif(NETPLAY_NEW)
 

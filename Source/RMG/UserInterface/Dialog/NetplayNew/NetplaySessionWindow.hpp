@@ -18,6 +18,7 @@
 #include <QLabel>
 #include <QListWidget>
 #include <QMap>
+#include <QNetworkReply>
 #include <QPushButton>
 #include <QString>
 #include <QTableWidget>
@@ -77,8 +78,15 @@ class NetplaySessionWindow : public QDialog
     QMap<QString, CoreRomSettings> roms;
     QString romFile;
     QString nickname;
-    // the host's addresses to share (the router's part is added as it's known)
-    QString addressText;
+    // the host's addresses to share, with the port: the first local IPv4
+    // address, the first global IPv6 one, and the public IPv4 address from
+    // icanhazip.com once it answers (empty until then, or if it fails)
+    QString lanAddress;
+    QString ipv6Address;
+    QString publicIPv4;
+    bool lookingUpIPv4 = false;
+    // the lookup's request while it runs
+    QNetworkReply* ipv4Reply = nullptr;
     bool ended = false;
 #ifdef NETPLAY_NEW_TESTS
     int autoStartPlayers = 0;
@@ -103,6 +111,7 @@ class NetplaySessionWindow : public QDialog
     NetplayNew::LocalInfo localInfo(QString nickname, QString romFile);
     void handleEvent(const NetplayNew::Event& event);
     void refresh(void);
+    void lookUpPublicIPv4(void);
     void log(QString message);
     QString findRom(QString md5);
     void leave(void);
