@@ -210,53 +210,11 @@ static unsigned int l_confirmed = 0;
 static char* l_dump_path = NULL;
 static unsigned int l_dump_frame = 0;
 
-/* Desync diagnostics: the host's FPU settings on the emulation thread, the
- * x87 control word and MXCSR (0 where they can't be read). The dynamic
- * recompiler does the game's float math with them and sets them only when the
- * game writes FCR31, so something else on this thread changing them (a GPU
- * driver or an overlay hooked into presenting a frame) would make this
- * machine's floats round differently from the others'. Logged at the first
- * frame and whenever they change; host state, so not part of the hash. */
-static unsigned int l_fpu_cw = 0;
-static unsigned int l_fpu_mxcsr = 0;
-static int l_fpu_known = 0;
-
-static void read_fpu_state(unsigned int* cw, unsigned int* mxcsr)
-{
-#if defined(__GNUC__) && (defined(__x86_64__) || defined(__i386__))
-    unsigned short x87 = 0;
-    unsigned int sse = 0;
-    __asm__ volatile("fnstcw %0" : "=m"(x87));
-    __asm__ volatile("stmxcsr %0" : "=m"(sse));
-    /* (without the exception flags in the low 6 bits, which arithmetic sets
-     * and which change nothing) */
-    *cw = x87;
-    *mxcsr = sse & ~0x3fu;
-#else
-    *cw = 0;
-    *mxcsr = 0;
-#endif
-}
-
-static void check_fpu_state(unsigned int frame)
-{
-    unsigned int cw, mxcsr;
-    read_fpu_state(&cw, &mxcsr);
-    if (!l_fpu_known)
-        DebugMessage(M64MSG_INFO, "Netplay: FPU state: x87 CW %04x, MXCSR %04x", cw, mxcsr);
-    else if (cw != l_fpu_cw || mxcsr != l_fpu_mxcsr)
-        DebugMessage(M64MSG_WARNING, "Netplay: the FPU state changed in frame %u: x87 CW %04x -> %04x, MXCSR %04x -> %04x",
-                     frame, l_fpu_cw, cw, l_fpu_mxcsr, mxcsr);
-    l_fpu_cw = cw;
-    l_fpu_mxcsr = mxcsr;
-    l_fpu_known = 1;
-}
-
 static void free_snapshots(void);
 static void rollback_boundary(void);
 static void flush_saves(unsigned int confirmed);
 
-/* For testing rollback on one machine: with RMG_NETPLAY_NEW_ROLLBACK_TEST=N,
+/* For testing rollback on one machine (test builds): with RMG_NETPLAY_NEW_ROLLBACK_TEST=N,
  * the core saves every frame and goes back 4 frames every N frames by
  * itself. A re-run frame has the same input as the first time, so it must
  * end in exactly the same state; any part that doesn't is logged. Needs a
@@ -441,7 +399,6 @@ int netplay_new_can_write_saves(void)
 void netplay_new_start(void)
 {
     l_ended = 0;
-    l_fpu_known = 0;
     l_frame = 0;
     l_hash_count = 0;
     l_rdp_busy = 0;
@@ -475,12 +432,15 @@ void netplay_new_start(void)
     l_exec_state_size = 0;
     l_rdp_state_known = 0;
     {
-        const char* test = getenv("RMG_NETPLAY_NEW_ROLLBACK_TEST");
-        l_selftest = test != NULL ? atoi(test) : 0;
+        l_selftest = 0;
+#ifdef NETPLAY_NEW_TESTS
         {
+            const char* test = getenv("RMG_NETPLAY_NEW_ROLLBACK_TEST");
             const char* from = getenv("RMG_NETPLAY_NEW_ROLLBACK_TEST_FROM");
+            l_selftest = test != NULL ? atoi(test) : 0;
             l_selftest_from = from != NULL ? (unsigned int)atoi(from) : 64;
         }
+#endif
         memset(l_selftest_runs, 0, sizeof(l_selftest_runs));
         l_selftest_checked = 0;
         l_selftest_failed = 0;
@@ -1182,9 +1142,9 @@ static void log_parts(int level, const char* what, unsigned int frame, const str
     unsigned int page;
     int k;
 
-    DebugMessage(level, "%s %u: hash %016llx (memory of frames %u-%u, taken in frame %u at %c) sp %08x, FPU now x87 CW %04x MXCSR %04x",
+    DebugMessage(level, "%s %u: hash %016llx (memory of frames %u-%u, taken in frame %u at %c) sp %08x",
                  what, frame, (unsigned long long)frame_hash_of(p, frame), p->first, p->first + p->count - 1, p->taken_in,
-                 p->where, (unsigned int)p->sp, l_fpu_cw, l_fpu_mxcsr);
+                 p->where, (unsigned int)p->sp);
 
     length = (size_t)snprintf(line, sizeof(line), "%s %u: core", what, frame);
     for (k = 0; k < CORE_PARTS && length < sizeof(line); ++k)
@@ -1207,21 +1167,6 @@ static void log_parts(int level, const char* what, unsigned int frame, const str
     }
 }
 
-/* For tracking down desyncs by hand: with the environment variable
- * RMG_NETPLAY_NEW_HASH_LOG=1, every hash is logged in parts. Frames are
- * numbered the same on every machine, so comparing two players' logs shows
- * the first frame and the memory that differ. */
-static int hash_log_enabled(void)
-{
-    static int enabled = -1;
-    if (enabled < 0)
-    {
-        const char* value = getenv("RMG_NETPLAY_NEW_HASH_LOG");
-        enabled = value != NULL && value[0] == '1';
-    }
-    return enabled;
-}
-
 static void send_hashes(char where)
 {
     struct hash_parts* parts;
@@ -1242,27 +1187,6 @@ static void send_hashes(char where)
 
     for (i = 0; i < l_hash_count; ++i)
         l_callbacks.frame_hash(l_callbacks.context, l_hash_first + i, frame_hash_of(parts, l_hash_first + i), l_frame);
-    if (hash_log_enabled())
-        log_parts(M64MSG_VERBOSE, "Hash of frame", l_hash_first, parts);
-#ifdef NETPLAY_NEW_TESTS
-    /* For measuring how differences behave: with RMG_NETPLAY_NEW_HASH_FILE=path
-     * every hash's parts are appended to the file as they are in memory */
-    {
-        static FILE* file = NULL;
-        static int opened = 0;
-        if (!opened)
-        {
-            const char* path = getenv("RMG_NETPLAY_NEW_HASH_FILE");
-            opened = 1;
-            file = path != NULL && path[0] != '\0' ? fopen(path, "wb") : NULL;
-        }
-        if (file != NULL)
-        {
-            fwrite(parts, sizeof(*parts), 1, file);
-            fflush(file);
-        }
-    }
-#endif
     l_hash_count = 0;
 }
 
@@ -1387,7 +1311,6 @@ int netplay_new_frame_end(void)
     }
 
     sample_through(l_frame);
-    check_fpu_state(l_frame);
 
     /* the pak switches on ports the game didn't read this frame */
     for (int port = 0; port < 4; ++port)
@@ -1453,61 +1376,6 @@ int netplay_new_frame_end(void)
                 main_core_state_set(M64CORE_SPEED_FACTOR, pacing_speed);
             if (pacing_limiter >= 0)
                 main_core_state_set(M64CORE_SPEED_LIMITER, pacing_limiter);
-        }
-    }
-
-    /* For checking the desync check against the game itself: with
-     * RMG_NETPLAY_NEW_TEST_WATCH=file,address:words,... the words of RDRAM
-     * at those addresses (hexadecimal, a game's gameplay values) are
-     * written to the file at the end of every frame, one line each */
-    {
-        static FILE* file = NULL;
-        static unsigned int watch[16][2];
-        static int count = -1;
-        static unsigned int from = 0, to = ~0u;
-        if (count < 0)
-        {
-            const char* value = getenv("RMG_NETPLAY_NEW_TEST_WATCH");
-            const char* comma = value != NULL ? strchr(value, ',') : NULL;
-            count = 0;
-            if (comma != NULL)
-            {
-                char path[512];
-                const char* at = strchr(comma, '@');
-                snprintf(path, sizeof(path), "%.*s", (int)(comma - value), value);
-                file = fopen(path, "wb");
-                while (comma != NULL && count < 16 && sscanf(comma + 1, "%x:%u", &watch[count][0], &watch[count][1]) == 2)
-                {
-                    ++count;
-                    comma = strchr(comma + 1, ',');
-                }
-                if (at != NULL)
-                    sscanf(at + 1, "%u-%u", &from, &to);
-            }
-        }
-        if (file != NULL && count == 1 && watch[0][1] > 4096)
-        {
-            /* (a large range, for searching memory for a gameplay value: the
-             * words in binary, the frame first, every frame from@from-to, or
-             * else every 6th frame) */
-            if (from != 0 ? (l_frame >= from && l_frame < to) : l_frame % 6 == 0)
-            {
-                uint32_t f = l_frame;
-                fwrite(&f, sizeof(f), 1, file);
-                fwrite(&g_dev.rdram.dram[(watch[0][0] & 0x7ffffc) >> 2], 4, watch[0][1], file);
-                fflush(file);
-            }
-        }
-        else if (file != NULL)
-        {
-            int k;
-            unsigned int w;
-            fprintf(file, "%u", l_frame);
-            for (k = 0; k < count; ++k)
-                for (w = 0; w < watch[k][1] && (watch[k][0] & 0x7ffffc) + 4 * w < g_dev.rdram.dram_size; ++w)
-                    fprintf(file, " %08x", (unsigned int)g_dev.rdram.dram[((watch[k][0] & 0x7ffffc) >> 2) + w]);
-            fputc('\n', file);
-            fflush(file);
         }
     }
 #endif
@@ -2189,8 +2057,8 @@ void netplay_new_interrupt_end(void)
         plugin_wait_rdp_idle();
         if (savestates_save_m64p_file(l_dump_path))
         {
-            DebugMessage(M64MSG_INFO, "Netplay: saving the machine's state at the end of frame %u (in frame %u) to %s (FPU: x87 CW %04x, MXCSR %04x)",
-                         l_dump_frame, l_frame, l_dump_path, l_fpu_cw, l_fpu_mxcsr);
+            DebugMessage(M64MSG_INFO, "Netplay: saving the machine's state at the end of frame %u (in frame %u) to %s",
+                         l_dump_frame, l_frame, l_dump_path);
         }
         free(l_dump_path);
         l_dump_path = NULL;
