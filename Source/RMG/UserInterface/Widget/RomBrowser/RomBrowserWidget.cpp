@@ -101,7 +101,9 @@ RomBrowserWidget::RomBrowserWidget(QWidget *parent) : QWidget(parent)
     this->listViewProxyModel->setSourceModel(this->listViewModel);
     this->listViewWidget->setModel(this->listViewProxyModel);
     this->listViewWidget->setFrameStyle(QFrame::NoFrame);
-    this->listViewWidget->setItemDelegate(new NoFocusDelegate(this));
+    NoFocusDelegate* listViewDelegate = new NoFocusDelegate(this);
+    listViewDelegate->SetMonospaceColumns({2, 7}); // MD5, I.D.
+    this->listViewWidget->setItemDelegate(listViewDelegate);
     this->listViewWidget->setWordWrap(false);
     this->listViewWidget->setShowGrid(false);
     this->listViewWidget->setSortingEnabled(true);

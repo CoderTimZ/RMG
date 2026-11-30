@@ -8,8 +8,24 @@
  *  along with this program. If not, see <https://www.gnu.org/licenses/>.
  */
 #include "NoFocusDelegate.hpp"
+#include "MonospaceFont.hpp"
 
 using namespace UserInterface;
+
+void NoFocusDelegate::SetMonospaceColumns(QSet<int> columns)
+{
+    this->monospaceColumns = columns;
+}
+
+void NoFocusDelegate::initStyleOption(QStyleOptionViewItem *option, const QModelIndex &index) const
+{
+    QStyledItemDelegate::initStyleOption(option, index);
+    if (this->monospaceColumns.contains(index.column()))
+    {
+        option->font = MonospaceFont(option->font);
+        option->fontMetrics = QFontMetrics(option->font);
+    }
+}
 
 NoFocusDelegate::NoFocusDelegate(QWidget* parent) : QStyledItemDelegate(parent)
 {

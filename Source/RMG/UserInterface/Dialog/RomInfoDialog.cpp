@@ -8,6 +8,7 @@
  *  along with this program. If not, see <https://www.gnu.org/licenses/>.
  */
 #include "RomInfoDialog.hpp"
+#include "UserInterface/MonospaceFont.hpp"
 
 #include <QFileInfo>
 #include <QDir>
@@ -34,6 +35,12 @@ RomInfoDialog::RomInfoDialog(QWidget *parent, QString file, CoreRomType romType,
     this->gameRegionLineEdit->setText(QString::fromStdString(romHeader.Region));
     this->systemRegionLineEdit->setText(romHeader.SystemType == CoreSystemType::NTSC ? "NTSC" : "PAL");
     this->gameTypeLineEdit->setText(romType == CoreRomType::Disk ? "Disk" : "Cartridge");
+
+    // hashes and IDs in a monospaced font
+    for (QLineEdit* lineEdit : {this->md5LineEdit, this->crc1LineEdit, this->crc2LineEdit, this->gameIDLineEdit})
+    {
+        lineEdit->setFont(MonospaceFont(lineEdit->font()));
+    }
 }
 
 RomInfoDialog::~RomInfoDialog(void)

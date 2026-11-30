@@ -11,6 +11,7 @@
 #define NOFOCUSDELEGATE_HPP
 
 #include <QStyledItemDelegate>
+#include <QSet>
 
 namespace UserInterface
 {
@@ -20,8 +21,15 @@ class NoFocusDelegate : public QStyledItemDelegate
     NoFocusDelegate(QWidget *);
     ~NoFocusDelegate(void);
 
+    // columns shown in a monospaced font (hashes, IDs), at the view's font size
+    void SetMonospaceColumns(QSet<int> columns);
+
   protected:
     void paint(QPainter *painter, const QStyleOptionViewItem &option, const QModelIndex &index) const;
+    void initStyleOption(QStyleOptionViewItem *option, const QModelIndex &index) const override;
+
+  private:
+    QSet<int> monospaceColumns;
 };
 } // namespace UserInterface
 

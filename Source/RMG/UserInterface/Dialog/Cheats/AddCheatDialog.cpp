@@ -9,6 +9,7 @@
  */
 #include "AddCheatDialog.hpp"
 #include "Utilities/QtMessageBox.hpp"
+#include "UserInterface/MonospaceFont.hpp"
 
 #include <QPushButton>
 #include <QTextBlock>
@@ -24,6 +25,10 @@ using namespace Utilities;
 AddCheatDialog::AddCheatDialog(QWidget *parent, QString file) : QDialog(parent)
 {
     this->setupUi(this);
+
+    // cheat codes (and the options' values) are hex codes of fixed length
+    this->codeTextEdit->setFont(MonospaceFont(this->codeTextEdit->font()));
+    this->optionsTextEdit->setFont(MonospaceFont(this->optionsTextEdit->font()));
 
     this->file = file;
 
