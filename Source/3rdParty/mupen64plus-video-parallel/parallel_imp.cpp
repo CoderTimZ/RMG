@@ -992,6 +992,12 @@ void vk_resize()
 
 void vk_destroy()
 {
+	// The command thread holds its open command buffer until more RDP
+	// commands come, and none will once the game has stopped, so submit
+	// it: ending the frame waits for every command buffer to be submitted,
+	// and stopping the game hung RMG on close.
+	if (processor)
+		processor->flush();
 	if (wsi)
 		wsi->end_frame();
 
