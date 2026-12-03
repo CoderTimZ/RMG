@@ -75,9 +75,6 @@ struct Machine
     unsigned desyncAt = 0;
     // pretend this machine's game drifts apart for good from this frame on (0: it doesn't)
     unsigned desyncFrom = 0;
-    // pretend this machine's memory alone differs from this frame on, like
-    // pixels from another graphics card (0: it doesn't)
-    unsigned memoryFrom = 0;
     // pretend this machine's core state differs for this one frame only, like
     // a game drawing by a pixel that differs (0: it doesn't)
     unsigned blipAt = 0;
@@ -229,12 +226,6 @@ static bool CoreDiffers(const Machine& m, unsigned frame)
 {
     return (m.desyncAt != 0 && frame >= m.desyncAt && frame < m.desyncAt + ApartFrames) ||
            (m.desyncFrom != 0 && frame >= m.desyncFrom) || (m.blipAt != 0 && frame == m.blipAt);
-}
-
-// whether anything differs (memory differs whenever the core state does)
-static bool Differs(const Machine& m, unsigned frame)
-{
-    return CoreDiffers(m, frame) || (m.memoryFrom != 0 && frame >= m.memoryFrom);
 }
 
 static void emulate(Machine& m, bool isHost, InputFunction inputOf)
@@ -528,17 +519,13 @@ static void emulate(Machine& m, bool isHost, InputFunction inputOf)
             state = (state ^ m.seen[frame][port]) * 0x100000001b3ull;
         }
         // (only the hash reported for that frame differs, not the state carried
-        // into the next; its upper half is the core state, the lower memory)
-        uint64_t hash = state;
+        // into the next)
+        uint32_t hash = uint32_t(state ^ (state >> 32));
         if (CoreDiffers(m, frame))
-        {
-            hash ^= uint64_t(1) << 32;
-        }
-        if (Differs(m, frame))
         {
             hash ^= 1;
         }
-        cb->frame_hash(cb->context, frame, hash, frame);
+        cb->frame_hash(cb->context, frame, hash);
 
         int r = cb->frame_end(cb->context, frame, m.busyUs, 1000000 / 60, rerun ? M64P_NETPLAY_NEW_RERUN : 0);
         if (r < 0)
@@ -617,8 +604,6 @@ struct Scenario
     unsigned spectatorDesyncsAt = 0;
     // the spectator's game drifts apart for good from this frame on
     unsigned spectatorDesyncsFrom = 0;
-    // only the spectator's memory differs from this frame on (no desync)
-    unsigned spectatorMemoryFrom = 0;
     // the spectator's core state differs for this one frame only (no desync)
     unsigned spectatorBlipAt = 0;
     // RMG_NETPLAY_NEW_DELAY_MS for this scenario (0: none)
@@ -753,7 +738,6 @@ static bool run(const Scenario& scenario)
     player.busyUs = scenario.playerBusyUs;
     spectator.desyncAt   = scenario.spectatorDesyncsAt;
     spectator.desyncFrom = scenario.spectatorDesyncsFrom;
-    spectator.memoryFrom = scenario.spectatorMemoryFrom;
     spectator.blipAt     = scenario.spectatorBlipAt;
 
     player.session->SetHasGame(true, info);
@@ -1040,7 +1024,7 @@ static bool run(const Scenario& scenario)
         std::vector<int> drifts;
         for (unsigned f = 1; f < spectator.stateAt.size(); f++)
         {
-            if (Differs(spectator, f) && !Differs(spectator, f - 1))
+            if (CoreDiffers(spectator, f) && !CoreDiffers(spectator, f - 1))
             {
                 logged.push_back(int(f));
             }
@@ -1431,10 +1415,9 @@ int main()
     // makes some guesses wrong. The host pauses in the middle.
     {
         Scenario s;
-        s.name = "Rollback at lag 0, with a pause, the spectator apart at frame 300 for a moment, then its memory alone different from 600 (and its core state at 900 alone)";
-        s.spectatorDesyncsAt  = 300;
-        s.spectatorMemoryFrom = 600;
-        s.spectatorBlipAt     = 900;
+        s.name = "Rollback at lag 0, with a pause, the spectator apart at frame 300 for a moment, and its core state different at 900 alone";
+        s.spectatorDesyncsAt = 300;
+        s.spectatorBlipAt    = 900;
         s.port = 47129;
         s.mode = Mode::Rollback;
         s.hostLag = 0;

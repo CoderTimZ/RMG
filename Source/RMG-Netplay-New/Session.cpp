@@ -61,7 +61,7 @@ enum MessageType : uint8_t
     MsgDelegate,
     // guest -> host: u8 paused; host -> all: u8 paused, string who
     MsgPause,
-    // input channel, guest -> host: u32 first frame, u8 count, count * u64 state hash
+    // input channel, guest -> host: u32 first frame, u8 count, count * u32 state hash
     MsgHashes,
     // host -> all: u8 player, u32 frame, u8 apart; the player's game drifted
     // apart from the host's at that frame (apart 1), or is the same again (0),
@@ -134,8 +134,10 @@ constexpr uint64_t PortMappingRenewMs = 50 * 60 * 1000;
 // frames further ahead than this are refused (a broken or hostile peer)
 constexpr uint32_t MaxFramesAhead = 60 * 60;
 
-// a guest sends its state hashes this many frames at a time, each one twice
-constexpr uint32_t HashBatch = 10;
+// a guest sends its state hashes this many frames at a time, each one
+// HashCopies times (in that many messages, in case some are lost)
+constexpr uint32_t HashBatch  = 10;
+constexpr uint32_t HashCopies = 3;
 
 // hashes older than this many frames are forgotten
 constexpr uint32_t HashWindow = 60 * 60;
@@ -1778,18 +1780,19 @@ void Session::HandleHashes(PeerId peer, PacketReader& reader)
         uint8_t count  = reader.U8();
         for (uint8_t i = 0; i < count; i++)
         {
-            this->CompareHashLocked(sender->second, first + i, static_cast<uint64_t>(reader.I64()), events);
+            this->CompareHashLocked(sender->second, first + i, reader.U32(), events);
         }
     }
     this->Emit(events);
 }
 
-void Session::CompareHashLocked(uint8_t player, uint32_t frame, uint64_t hash, std::vector<Event>& events)
+void Session::CompareHashLocked(uint8_t player, uint32_t frame, uint32_t hash, std::vector<Event>& events)
 {
-    // The host compares everyone's game with its own, frame after frame. A
-    // frame's hash has two halves (see frame_hash in m64p_types.h): the core
-    // state (the CPU's registers, CP0 with where the frame's interrupt found
-    // the CPU, the event queue, the input path) and memory.
+    // The host compares everyone's game with its own, frame after frame, by
+    // the hash of the core state at the end of the frame (see frame_hash in
+    // m64p_types.h: the CPU's registers, CP0 with where the frame's interrupt
+    // found the CPU, the event queue, the input path, the execution plugin's
+    // state). Memory isn't hashed.
     //
     // A real split in the game spreads to the core state and stays: other
     // values make the game take other branches, which moves where the CPU is
@@ -1799,8 +1802,8 @@ void Session::CompareHashLocked(uint8_t player, uint32_t frame, uint64_t hash, s
     // or reaches the core state only for a moment (while the game copies them,
     // or draws by them). So only a core state that differs in CoreApartFrames
     // compared frames, with gaps of fewer than CoreGapFrames, counts as
-    // drifting apart; everything else is only logged (with the hash parts on
-    // every machine, to compare by hand).
+    // drifting apart; a shorter difference is only logged (with the hash
+    // parts on every machine, to compare by hand).
     auto& c = this->comparisons[player];
     if (c.compared && frame <= c.last)
     {
@@ -1824,21 +1827,17 @@ void Session::CompareHashLocked(uint8_t player, uint32_t frame, uint64_t hash, s
 
     c.compared = true;
     c.last     = frame;
-    const bool coreDiffers   = (mine->second >> 32) != (hash >> 32);
-    const bool memoryDiffers = static_cast<uint32_t>(mine->second) != static_cast<uint32_t>(hash);
-    const bool apart         = this->info.desyncs.count(player) != 0;
-    const std::string who    = this->PlayerNameLocked(player);
+    const bool differs    = mine->second != hash;
+    const bool apart      = this->info.desyncs.count(player) != 0;
+    const std::string who = this->PlayerNameLocked(player);
 
     // the log: where any difference starts and ends
-    const bool differs = coreDiffers || memoryDiffers;
     if (differs != c.differs)
     {
         c.differs = differs;
         if (differs)
         {
-            events.push_back({EventType::Log, who + "'s game differs from yours from frame " + std::to_string(frame) +
-                                                  (coreDiffers ? " (core state and " : " (") +
-                                                  (memoryDiffers ? "memory)" : "core state only)"), {}});
+            events.push_back({EventType::Log, who + "'s game differs from yours from frame " + std::to_string(frame), {}});
             this->LogPartsLocked(player, frame, false);
         }
         else
@@ -1850,7 +1849,7 @@ void Session::CompareHashLocked(uint8_t player, uint32_t frame, uint64_t hash, s
     // (a run of differing core states goes on over a few frames where they
     // happen to be the same: a game that updates every 2nd or 3rd frame can
     // differ only in those)
-    if (coreDiffers)
+    if (differs)
     {
         if (c.coreRun++ == 0)
         {
@@ -1876,8 +1875,7 @@ void Session::CompareHashLocked(uint8_t player, uint32_t frame, uint64_t hash, s
     }
     else if (apart && c.coreSame >= CoreTogetherFrames)
     {
-        // back together: the core state has been the same for a while (memory
-        // can still differ by pixels from the GPU)
+        // back together: the core state has been the same for a while
         this->info.desyncs.erase(player);
         events.push_back({EventType::Resync, who + "'s game is the same as yours again at frame " +
                                                  std::to_string(frame + 1 - CoreTogetherFrames), {}});
@@ -1898,7 +1896,7 @@ void Session::LogPartsLocked(uint8_t player, uint32_t frame, bool desync)
 {
     // (host) Every machine logs its hash's parts of the frame, to compare. A
     // difference that isn't a desync is logged a few times a game at most,
-    // since pixels from the GPU can come and go all game long.
+    // since a game that branches on pixels from the GPU can blip all game long.
     auto& c = this->comparisons[player];
     if ((c.partsLogged && c.partsFrame == frame) || (!desync && this->partsLogged >= MaxPartsLogged))
     {
@@ -2875,9 +2873,9 @@ int Session::CoreFrameEnd(void* context, unsigned int frame, unsigned int busyUs
     return static_cast<Session*>(context)->FrameEnd(frame, busyUs, frameUs, flags);
 }
 
-void Session::CoreFrameHash(void* context, unsigned int frame, uint64_t hash, unsigned int takenIn)
+void Session::CoreFrameHash(void* context, unsigned int frame, uint32_t hash)
 {
-    static_cast<Session*>(context)->FrameHash(frame, hash, takenIn);
+    static_cast<Session*>(context)->FrameHash(frame, hash);
 }
 
 int Session::CoreRollback(void* context, unsigned int nextFrame, unsigned int* confirmed, int* snapshot)
@@ -2905,7 +2903,7 @@ void Session::CoreSnapshot(void* context, unsigned int frame, int kept)
     static_cast<Session*>(context)->Snapshot(frame, kept);
 }
 
-void Session::FrameHash(unsigned int frame, uint64_t hash, unsigned int takenIn)
+void Session::FrameHash(unsigned int frame, uint32_t hash)
 {
     std::vector<Event> events;
     {
@@ -2915,9 +2913,9 @@ void Session::FrameHash(unsigned int frame, uint64_t hash, unsigned int takenIn)
             return;
         }
 
-        // A hash is only shared once the input it depends on (up to the
-        // frame it was taken in) is final: a guessed game may be undone
-        this->provisionalHashes[frame] = {hash, takenIn};
+        // A hash is only shared once the input it depends on (up to its
+        // frame) is final: a guessed game may be undone
+        this->provisionalHashes[frame] = hash;
         this->FinalizeHashesLocked(events);
     }
     this->Emit(events);
@@ -2929,16 +2927,16 @@ void Session::FinalizeHashesLocked(std::vector<Event>& events)
     while (!this->provisionalHashes.empty())
     {
         auto it = this->provisionalHashes.begin();
-        if (it->second.takenIn >= confirmed || (this->mismatch >= 0 && it->second.takenIn >= this->mismatch))
+        if (it->first >= confirmed || (this->mismatch >= 0 && it->first >= this->mismatch))
         {
             break;
         }
-        this->RecordHashLocked(it->first, it->second.hash, events);
+        this->RecordHashLocked(it->first, it->second, events);
         this->provisionalHashes.erase(it);
     }
 }
 
-void Session::RecordHashLocked(uint32_t frame, uint64_t hash, std::vector<Event>& events)
+void Session::RecordHashLocked(uint32_t frame, uint32_t hash, std::vector<Event>& events)
 {
     {
         this->myHashes[frame] = hash;
@@ -2955,7 +2953,7 @@ void Session::RecordHashLocked(uint32_t frame, uint64_t hash, std::vector<Event>
                 auto it = hashes.find(frame);
                 if (it != hashes.end())
                 {
-                    uint64_t theirs = it->second;
+                    uint32_t theirs = it->second;
                     hashes.erase(it);
                     this->CompareHashLocked(player, frame, theirs, events);
                 }
@@ -2967,8 +2965,8 @@ void Session::RecordHashLocked(uint32_t frame, uint64_t hash, std::vector<Event>
         }
         else if (frame + 1 >= this->hashesSentThrough + HashBatch && this->hostPeer != InvalidPeer)
         {
-            // the last two batches: each hash goes out twice, in case a message is lost
-            uint32_t first = frame + 1 >= 2 * HashBatch ? frame + 1 - 2 * HashBatch : 0;
+            // the last few batches: each hash goes out HashCopies times
+            uint32_t first = frame + 1 >= HashCopies * HashBatch ? frame + 1 - HashCopies * HashBatch : 0;
             PacketWriter message;
             size_t countOffset;
             message.U8(MsgHashes).U32(first);
@@ -2982,7 +2980,7 @@ void Session::RecordHashLocked(uint32_t frame, uint64_t hash, std::vector<Event>
                 {
                     break;
                 }
-                message.I64(static_cast<int64_t>(it->second));
+                message.U32(it->second);
                 count++;
             }
             message.Patch(countOffset, count);
@@ -3583,10 +3581,7 @@ int Session::Rollback(unsigned int nextFrame, unsigned int* confirmed, int* snap
                 {
                     stream.used.erase(stream.used.lower_bound(to), stream.used.end());
                 }
-                for (auto hash = this->provisionalHashes.begin(); hash != this->provisionalHashes.end();)
-                {
-                    hash = hash->second.takenIn >= to ? this->provisionalHashes.erase(hash) : std::next(hash);
-                }
+                this->provisionalHashes.erase(this->provisionalHashes.lower_bound(to), this->provisionalHashes.end());
 
                 RollbackStats& stats = this->info.rollback;
                 stats.rollbacks++;

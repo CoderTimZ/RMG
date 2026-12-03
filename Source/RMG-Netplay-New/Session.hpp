@@ -32,7 +32,7 @@
 namespace NetplayNew
 {
 // bump whenever messages change; machines with different versions can't play together
-constexpr uint32_t ProtocolVersion = 12;
+constexpr uint32_t ProtocolVersion = 13;
 constexpr uint16_t DefaultPort     = 6420;
 // players and spectators, including the host
 constexpr int MaxPlayers = 8;
@@ -463,13 +463,8 @@ class Session
     std::set<uint32_t> snapshots;
     // the first frame this machine ran with input that turned out wrong (-1: none)
     int64_t mismatch = -1;
-    // hashes of frames that aren't final yet (frame -> hash, frame it was taken in)
-    struct ProvisionalHash
-    {
-        uint64_t hash;
-        uint32_t takenIn;
-    };
-    std::map<uint32_t, ProvisionalHash> provisionalHashes;
+    // hashes of frames that aren't final yet (frame -> hash)
+    std::map<uint32_t, uint32_t> provisionalHashes;
     // Rollback time sync: the other players' latest frames and when they
     // were heard of, and how far this machine runs ahead of them (averaged)
     struct RemoteFrame
@@ -500,13 +495,13 @@ class Session
 
     // desync detection: this machine's hashes, and on the host everyone's
     // hashes that it can't compare yet (player -> frame -> hash)
-    std::map<uint32_t, uint64_t> myHashes;
-    std::map<uint8_t, std::map<uint32_t, uint64_t>> otherHashes;
+    std::map<uint32_t, uint32_t> myHashes;
+    std::map<uint8_t, std::map<uint32_t, uint32_t>> otherHashes;
     uint32_t hashesSentThrough = 0;
     // on the host, for each player: the last frame compared (a hash sent
     // again for an earlier frame is ignored, so the order of drifting apart
-    // and coming back together stays right), whether that frame differed at
-    // all, and how many compared frames its core state has differed in (from
+    // and coming back together stays right), whether that frame differed,
+    // and how many compared frames its core state has differed in (from
     // which frame) and then been the same for (see CompareHashLocked)
     struct Comparison
     {
@@ -552,9 +547,9 @@ class Session
     void HandleFrames(PeerId peer, PacketReader& reader);
     void HandleInputUpdate(PeerId peer, PacketReader& reader);
     void HandleHashes(PeerId peer, PacketReader& reader);
-    void CompareHashLocked(uint8_t player, uint32_t frame, uint64_t hash, std::vector<Event>& events);
+    void CompareHashLocked(uint8_t player, uint32_t frame, uint32_t hash, std::vector<Event>& events);
     void LogPartsLocked(uint8_t player, uint32_t frame, bool desync);
-    void RecordHashLocked(uint32_t frame, uint64_t hash, std::vector<Event>& events);
+    void RecordHashLocked(uint32_t frame, uint32_t hash, std::vector<Event>& events);
     void FinalizeHashesLocked(std::vector<Event>& events);
 
     // helpers; the ones ending in Locked expect the mutex to be held
@@ -636,7 +631,7 @@ class Session
     static void CoreSample(void* context, unsigned int frame, const m64p_netplay_new_input local[4]);
     static int CoreGetInput(void* context, unsigned int frame, int port, m64p_netplay_new_input* input);
     static int CoreFrameEnd(void* context, unsigned int frame, unsigned int busyUs, unsigned int frameUs, int flags);
-    static void CoreFrameHash(void* context, unsigned int frame, uint64_t hash, unsigned int takenIn);
+    static void CoreFrameHash(void* context, unsigned int frame, uint32_t hash);
     static int CoreRollback(void* context, unsigned int nextFrame, unsigned int* confirmed, int* snapshot);
     static void CoreSnapshot(void* context, unsigned int frame, int kept);
     static int CoreSendPluginMessage(void* context, const void* data, unsigned int size);
@@ -652,7 +647,7 @@ class Session
     void Sample(unsigned int frame, const m64p_netplay_new_input local[4]);
     int GetInput(unsigned int frame, int port, m64p_netplay_new_input* input);
     int FrameEnd(unsigned int frame, unsigned int busyUs, unsigned int frameUs, int flags);
-    void FrameHash(unsigned int frame, uint64_t hash, unsigned int takenIn);
+    void FrameHash(unsigned int frame, uint32_t hash);
     int Rollback(unsigned int nextFrame, unsigned int* confirmed, int* snapshot);
     void Snapshot(unsigned int frame, int kept);
     int SendPluginMessage(const void* data, unsigned int size);
