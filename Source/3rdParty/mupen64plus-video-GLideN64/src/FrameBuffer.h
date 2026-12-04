@@ -142,6 +142,7 @@ public:
 	void depthBufferCopyRdram();
 
 	void fillBufferInfo(void * _pinfo, u32 _size);
+	void resyncWithRdram();
 
 	static FrameBufferList & get();
 

@@ -146,6 +146,10 @@ EXPORT void CALL LoadRdpState(const void *data)
 	gDP.changed = ~0U;
 	gSP.changed = ~0U;
 
+	// the frame buffers the abandoned frames drew have the restored RDRAM again (see resyncWithRdram)
+	if (config.frameBufferEmulation.enable != 0)
+		frameBufferList().resyncWithRdram();
+
 	// The current color and depth buffers are still the ones the abandoned frames bound: bind the ones gDP has now,
 	// or what's drawn before the game binds its own goes to the wrong buffers (with the depth rendered into RDRAM)
 	if (config.frameBufferEmulation.enable != 0 && gDP.colorImage.address != 0 && gDP.colorImage.width != 0) {

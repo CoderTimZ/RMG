@@ -988,6 +988,25 @@ void FrameBufferList::depthBufferCopyRdram()
 		pCurrentDepthBuffer->copyRdram();
 }
 
+// For RMG's new netplay: a rollback just put back RDRAM as it was some frames ago. A buffer the abandoned frames drew
+// (and copied to RDRAM) no longer matches its RDRAM, which isValid takes for the CPU having overwritten it: the next
+// time the game reads that buffer as a texture, the buffer is thrown away and the texture comes from RDRAM instead,
+// and the frames drawn from it look different from the first run (Mario Golf's character shadows, which read an
+// earlier frame buffer, turn into a dark patch for a frame). The restored RDRAM is what these buffers held then, so
+// load it into them and take it as their content.
+void FrameBufferList::resyncWithRdram()
+{
+	FrameBuffer * pCurrent = m_pCurrent;
+	for (auto iter = m_list.begin(); iter != m_list.end(); ++iter) {
+		if (iter->isAuxiliary() || iter->isValid(true))
+			continue;
+		RDRAMtoColorBuffer::get().copyFromRDRAM(&(*iter));
+		iter->copyRdram();
+	}
+	m_pCurrent = pCurrent;
+	setCurrentDrawBuffer();
+}
+
 void FrameBufferList::fillBufferInfo(void * _pinfo, u32 _size)
 {
 	FBInfo::FrameBufferInfo* pInfo = reinterpret_cast<FBInfo::FrameBufferInfo*>(_pinfo);
