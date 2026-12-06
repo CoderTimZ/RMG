@@ -267,9 +267,15 @@ typedef struct {
  * format) to every machine's plugin with send_message(). The session puts
  * it into an input frame, and at the end of a later frame of the session's
  * choosing (the same everywhere) every machine's core hands it to its
- * plugin (get_message), so every game applies it at the same point. */
+ * plugin (get_message), so every game applies it at the same point.
+ *
+ * Savestates: the host can load one during a game (request_load_state). The
+ * session sends it to everyone, and at the end of a frame of its choosing
+ * (the same everywhere) every machine's core loads it (load_state), at the
+ * same point of the game. Anyone can save one; that changes nothing in the
+ * game. */
 
-#define M64P_NETPLAY_NEW_API_VERSION 0x010A00
+#define M64P_NETPLAY_NEW_API_VERSION 0x010B00
 
 /* the largest message send_message() takes */
 #define M64P_NETPLAY_NEW_MAX_MESSAGE 32768
@@ -439,6 +445,28 @@ typedef struct {
    * this frame (the same frame on every machine), else 0. May block like
    * get_input. */
   int (*pacing)(void* context, unsigned int frame, int* speed_factor, int* limiter);
+
+  /* Savestates (all three may be NULL; then no state loads during a game).
+   *
+   * This machine's user loaded a savestate: an m64p savestate, uncompressed
+   * (see savestates.c). Returns 0 if it can't be loaded now (only the host
+   * can). The session keeps a copy. It doesn't load here at once: load_state()
+   * says when. */
+  int (*request_load_state)(void* context, const void* data, unsigned int size);
+
+  /* Asked at the end of every frame (re-run ones too), after state_dump_path:
+   * the savestate to load at the end of this frame (the same frame on every
+   * machine), and its size, or NULL. It's returned only once the frame is
+   * final, so it may block like get_input; it stays valid until
+   * state_loaded(). The core loads it at the first point after the frame's
+   * end where it can (the same point on every machine, like state_dump_path),
+   * unless it goes back to an earlier frame before that (then it asks again
+   * when that frame ends), and forgets the states it saved for rollback. */
+  const void* (*load_state)(void* context, unsigned int frame, unsigned int* size);
+
+  /* The core loaded the state load_state() returned for the end of frame
+   * (ok = 1), or couldn't (ok = 0: the game ends here) */
+  void (*state_loaded)(void* context, unsigned int frame, int ok);
 } m64p_netplay_new_callbacks;
 
 /* ----------------------------------------- */

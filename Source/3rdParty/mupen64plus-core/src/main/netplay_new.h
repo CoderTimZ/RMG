@@ -106,6 +106,11 @@ int netplay_new_rerunning(void);
  * machine at a later frame. Returns 0 if they can't (a guest). */
 int netplay_new_request_pacing(int speed_factor, int limiter);
 
+/* This machine's user loaded a savestate: the current slot's (filepath NULL)
+ * or a file's. The session loads it on every machine at a later frame.
+ * Returns 0, after telling the user why, if it can't (a guest). */
+int netplay_new_request_load_state(const char* filepath);
+
 /* The save files (EEPROM, SRAM, FlashRAM, memory paks), which rollback
  * keeps with each saved state. Writing them to disk waits until the game
  * that wrote them is final (see netplay_new_defer_save). */

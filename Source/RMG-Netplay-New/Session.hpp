@@ -33,7 +33,7 @@
 namespace NetplayNew
 {
 // bump whenever messages change; machines with different versions can't play together
-constexpr uint32_t ProtocolVersion = 14;
+constexpr uint32_t ProtocolVersion = 15;
 constexpr uint16_t DefaultPort     = 6420;
 // players and spectators, including the host
 constexpr int MaxPlayers = 8;
@@ -98,8 +98,8 @@ struct PlayerInfo
     // whether this player has the session's game (in their ROM browser, or
     // received from the host)
     bool hasGame = false;
-    // while the host sends this player the game: how much of it they have,
-    // in percent; -1 otherwise
+    // while the host sends this player the game, or during a game a state
+    // it loaded: how much of it they have, in percent; -1 otherwise
     int receiving = -1;
     std::string version;
     std::string rspPlugin;
@@ -558,6 +558,48 @@ class Session
     int pacingSpeed    = 100;
     bool pacingLimiter = true;
 
+    // Savestates the host loads during a game (see RequestLoadState). Each
+    // gets a number, and goes to every guest in parts like the game. Once
+    // they all have it, a message says at the end of which frame every
+    // machine loads it (see LoadState). A new one replaces one still on its
+    // way. On the host: the one on its way, the parts made of it so far, and
+    // how far it got to each guest who doesn't have it all yet.
+    struct StateUpload
+    {
+        uint32_t id = 0;
+        std::vector<GamePart> parts;
+        std::map<uint8_t, Upload> to;
+        uint64_t started = 0;
+        bool noticed = false;
+    };
+    StateUpload stateUpload;
+    uint32_t stateSeq = 0;
+    // on a guest: the one arriving
+    struct StateDownload
+    {
+        bool active = false;
+        uint32_t id = 0;
+        uint32_t size = 0;
+        uint32_t parts = 0;
+        uint32_t received = 0;
+        int percent = -1;
+        std::string md5;
+        std::vector<uint8_t> data;
+        std::unique_ptr<Md5> hash;
+        uint64_t started = 0;
+        bool noticed = false;
+    };
+    StateDownload stateDownload;
+    // the states this machine has (number -> bytes), until its core loaded
+    // them; the messages that load one (message -> state); the frames at
+    // whose end one loads (frame -> state), from the final frames of the
+    // stream that carries messages, until the core loaded it; and the one
+    // the core is loading (load_state's bytes last until state_loaded)
+    std::map<uint32_t, std::shared_ptr<const std::vector<uint8_t>>> states;
+    std::map<uint32_t, uint32_t> stateMessages;
+    std::map<uint32_t, uint32_t> stateLoads;
+    std::shared_ptr<const std::vector<uint8_t>> loadingState;
+
     // desync detection: this machine's hashes, and on the host everyone's
     // hashes that it can't compare yet (player -> frame -> hash)
     std::map<uint32_t, uint32_t> myHashes;
@@ -618,6 +660,18 @@ class Session
     void SendGamePartsLocked(void);
     void HandleGamePart(PacketReader& reader, std::vector<Event>& events);
     void DropDownloadLocked(const std::string& why, std::vector<Event>& events);
+    // savestates: (host) sending the next parts of the one on its way, and
+    // once every guest has it, the message that loads it; (guest) its start
+    // and a part that arrived
+    void SendStatePartsLocked(void);
+    void CheckStateUploadLocked(std::vector<Event>& events);
+    void HandleStateInfo(PacketReader& reader, std::vector<Event>& events);
+    void HandleStatePart(PacketReader& reader, std::vector<Event>& events);
+    // a state this machine couldn't receive or load: the game ends for
+    // everyone (only here on a spectator, who tells the host it's done with it)
+    void StateFailedLocked(const std::string& why, std::vector<Event>& events);
+    // ends the game here, and for everyone if this machine plays or hosts
+    void StopGameLocked(const std::string& reason, std::vector<Event>& events);
     void CompareHashLocked(uint8_t player, uint32_t frame, uint32_t hash, std::vector<Event>& events);
     void LogPartsLocked(uint8_t player, uint32_t frame, bool desync);
     void RecordHashLocked(uint32_t frame, uint32_t hash, std::vector<Event>& events);
@@ -652,7 +706,15 @@ class Session
     // host plays no port); (host) numbering a new one and sending its bytes
     // to everyone; and passing one on to its stream's authority
     Stream* MessageStreamLocked(void);
-    void AddMessageLocked(Stream& stream, std::vector<uint8_t> data, bool pacing = false);
+    // what a message is: an execution plugin's, the host's pacing, or the
+    // number of a state everyone loads (u32)
+    enum class MessageKind : uint8_t
+    {
+        Plugin    = 0,
+        Pacing    = 1,
+        LoadState = 2,
+    };
+    void AddMessageLocked(Stream& stream, std::vector<uint8_t> data, MessageKind kind = MessageKind::Plugin);
     // (host) sends pacingSpeed and pacingLimiter to everyone, as a message
     void SendPacingLocked(void);
     // the messages (of any kind) that apply at the end of a frame, waited
@@ -712,6 +774,9 @@ class Session
     static const char* CoreStateDumpPath(void* context, unsigned int frame);
     static int CoreRequestPacing(void* context, int speedFactor, int limiter);
     static int CorePacing(void* context, unsigned int frame, int* speedFactor, int* limiter);
+    static int CoreRequestLoadState(void* context, const void* data, unsigned int size);
+    static const void* CoreLoadState(void* context, unsigned int frame, unsigned int* size);
+    static void CoreStateLoaded(void* context, unsigned int frame, int ok);
 
     int Sync(m64p_netplay_new_sync kind, void* data, unsigned int size);
     int ConfigurePorts(const m64p_netplay_new_port local[4], m64p_netplay_new_port ports[4]);
@@ -728,6 +793,9 @@ class Session
     const char* StateDumpPath(unsigned int frame);
     int RequestPacing(int speedFactor, int limiter);
     int Pacing(unsigned int frame, int* speedFactor, int* limiter);
+    int RequestLoadState(const void* data, unsigned int size);
+    const void* LoadState(unsigned int frame, unsigned int* size);
+    void StateLoaded(unsigned int frame, int ok);
 };
 } // namespace NetplayNew
 

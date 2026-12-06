@@ -35,6 +35,7 @@
 #include "main/main.h"
 #include "main/savestates.h"
 #include "osal/preproc.h"
+#include "osd/osd.h"
 #include "plugin/plugin.h"
 
 #include <stdlib.h>
@@ -194,6 +195,13 @@ static unsigned int l_confirmed = 0;
 static char* l_dump_path = NULL;
 static unsigned int l_dump_frame = 0;
 
+/* A savestate the host loaded, which every machine loads at the same point
+ * after the end of the same frame (see load_state in m64p_types.h): its
+ * bytes (the session's, NULL: none) and that frame */
+static const void* l_load_data = NULL;
+static unsigned int l_load_size = 0;
+static unsigned int l_load_frame = 0;
+
 static void free_snapshots(void);
 static void rollback_boundary(void);
 static void flush_saves(unsigned int confirmed);
@@ -345,6 +353,31 @@ int netplay_new_request_pacing(int speed_factor, int limiter)
     return l_callbacks.request_pacing(l_callbacks.context, speed_factor, limiter);
 }
 
+int netplay_new_request_load_state(const char* filepath)
+{
+    unsigned char* data;
+    size_t size = 0;
+    int ok;
+
+    if (!l_active || l_ended)
+        return 0;
+    if (!l_callbacks.is_host || l_callbacks.request_load_state == NULL)
+    {
+        main_message(M64MSG_STATUS, OSD_BOTTOM_LEFT, "Only the host can load a state during netplay");
+        return 0;
+    }
+
+    /* (it says why it can't) */
+    data = savestates_read_m64p(filepath, &size);
+    if (data == NULL)
+        return 0;
+    ok = l_callbacks.request_load_state(l_callbacks.context, data, (unsigned int)size);
+    free(data);
+    if (!ok)
+        main_message(M64MSG_STATUS, OSD_BOTTOM_LEFT, "Couldn't load the state for everyone");
+    return ok;
+}
+
 /* the speed factor and the speed limiter that change at the end of this
  * frame (a re-run frame changed them already when it ran live) */
 static void apply_pacing(void)
@@ -439,6 +472,7 @@ void netplay_new_start(void)
     l_confirmed = 0;
     free(l_dump_path);
     l_dump_path = NULL;
+    l_load_data = NULL;
     reset_history();
     memset(l_storages, 0, sizeof(l_storages));
     memset(l_save_generation, 0, sizeof(l_save_generation));
@@ -1289,6 +1323,23 @@ int netplay_new_frame_end(void)
             l_dump_frame = l_frame;
         }
     }
+
+    /* a savestate the host loaded, for the end of this frame (it's loaded a
+     * moment later, at a safe point). One that couldn't be loaded yet (the
+     * game never got to such a point in a whole frame) gives way to it. */
+    if (result >= 0 && l_callbacks.load_state != NULL && l_callbacks.state_loaded != NULL)
+    {
+        unsigned int size = 0;
+        const void* data = l_callbacks.load_state(l_callbacks.context, l_frame, &size);
+        if (data != NULL)
+        {
+            if (l_load_data != NULL)
+                l_callbacks.state_loaded(l_callbacks.context, l_load_frame, 1);
+            l_load_data = data;
+            l_load_size = size;
+            l_load_frame = l_frame;
+        }
+    }
     ++l_frame;
     l_read_this_frame = 0;
 
@@ -1792,7 +1843,8 @@ static void rollback_boundary(void)
     if (l_selftest > 0 && l_rollback_possible && target < 0)
     {
         snapshot = 1;
-        if (l_frame >= l_selftest_from && l_frame % (unsigned int)l_selftest == 0 && l_frame > l_selftest_last)
+        if (l_frame >= l_selftest_from && l_frame % (unsigned int)l_selftest == 0 && l_frame > l_selftest_last &&
+            l_load_data == NULL)
         {
             struct snapshot* back = NULL;
             for (i = 0; i < MAX_SNAPSHOTS; ++i)
@@ -1828,6 +1880,9 @@ static void rollback_boundary(void)
         }
         if (l_rerun_until < l_frame)
             l_rerun_until = l_frame;
+        /* (a state to load after a frame that runs again: asked for again
+         * at its end; the session doesn't go back past a loaded one) */
+        l_load_data = NULL;
         /* (the self-test: the frames from there on ran with a wrong guess, so
          * the run that's about to come is the one later re-runs must match) */
         for (i = 0; i < SELFTEST_FRAMES; ++i)
@@ -1861,6 +1916,40 @@ static void rollback_boundary(void)
     execution_netplay_frame(l_frame, confirmed,
                             (netplay_new_rerunning() ? NETPLAY_FRAME_RERUN : 0) |
                             (netplay_new_speaker() ? NETPLAY_FRAME_SPEAKER : 0));
+}
+
+/* Loads the host's savestate (see netplay_new_interrupt_end). What the state
+ * leaves out (the save files, the plugins' own state, the paks, the cheats'
+ * counter, this file's frame state) is the same on every machine already:
+ * every frame up to here is final. */
+static void load_state_now(void)
+{
+    const void* data = l_load_data;
+    int ok;
+    int i;
+
+    l_load_data = NULL;
+
+    /* a GPU plugin may still be writing RDRAM for commands the RDP was given */
+    plugin_wait_rdp_idle();
+    ok = savestates_load_m64p_memory(data, l_load_size);
+    if (ok)
+        execution_state_loaded();
+
+    /* the snapshots are of the game before it (nothing goes back to them:
+     * the frames up to here are final) */
+    for (i = 0; i < MAX_SNAPSHOTS; ++i)
+        drop_snapshot(&l_snapshots[i], 1);
+    for (i = 0; i < SELFTEST_FRAMES; ++i)
+        l_selftest_runs[i].valid = 0;
+
+    l_callbacks.state_loaded(l_callbacks.context, l_load_frame, ok);
+    if (!ok)
+    {
+        end_session("couldn't load the host's state");
+        return;
+    }
+    DebugMessage(M64MSG_INFO, "Netplay: loaded the host's state at the end of frame %u", l_load_frame);
 }
 
 void netplay_new_stop(void)
@@ -1918,6 +2007,20 @@ void netplay_new_interrupt_end(void)
         }
         free(l_dump_path);
         l_dump_path = NULL;
+    }
+
+    /* The host's savestate, at the same point (where a rollback snapshot
+     * would be safe), which comes at the same point of the game on every
+     * machine. Then the frame's snapshot is of the state loaded. */
+    if (l_load_data != NULL)
+    {
+        if (g_dev.r4300.cp0.interrupt_unsafe_state ||
+            !(g_dev.sp.regs[SP_STATUS_REG] & SP_STATUS_HALT) ||
+            l_rdp_busy)
+            return;
+        load_state_now();
+        if (l_ended)
+            return;
     }
 
     if (l_snapshot_wanted)

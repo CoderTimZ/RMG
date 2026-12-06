@@ -787,8 +787,15 @@ void main_state_inc_slot(void)
 
 void main_state_load(const char *filename)
 {
-    if (netplay_is_init() || netplay_new_active())
+    if (netplay_is_init())
         return;
+
+    /* the new netplay's host loads it for everyone */
+    if (netplay_new_active())
+    {
+        netplay_new_request_load_state(filename);
+        return;
+    }
 
     if (filename == NULL) // Save to slot
         savestates_set_job(savestates_job_load, savestates_type_m64p, NULL);
@@ -798,7 +805,7 @@ void main_state_load(const char *filename)
 
 void main_state_save(int format, const char *filename)
 {
-    if (netplay_is_init() || netplay_new_active())
+    if (netplay_is_init())
         return;
 
     if (filename == NULL) // Save to slot

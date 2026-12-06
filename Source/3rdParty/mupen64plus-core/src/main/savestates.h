@@ -64,6 +64,16 @@ void savestates_rollback_load(unsigned char* buffer);
  * couldn't. */
 int savestates_save_m64p_file(const char* filepath);
 
+/* For the new netplay's host loading a state during a game: reads the m64p
+ * savestate that loading the current slot (filepath NULL) or the file would
+ * load into memory, uncompressed, and checks it like loading it would.
+ * Returns NULL if there's none or it can't be loaded, after telling the user
+ * why; otherwise a buffer to free(). savestates_load_m64p_memory loads such
+ * a state into the machine as loading the file would (without telling the
+ * execution plugin), and returns 0 if it can't. */
+unsigned char* savestates_read_m64p(const char* filepath, size_t* size);
+int savestates_load_m64p_memory(const void* data, size_t size);
+
 void savestates_select_slot(unsigned int s);
 unsigned int savestates_get_slot(void);
 void savestates_set_autoinc_slot(int b);

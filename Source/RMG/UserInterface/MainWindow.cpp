@@ -954,17 +954,17 @@ void MainWindow::updateActions(bool inEmulation, bool isPaused)
     this->action_System_LimitFPS->setChecked(CoreIsSpeedLimiterEnabled());
     this->menuSpeedFactor->setEnabled(inEmulation && !(CoreHasInitNetplay() || CoreIsNetplayNewGuest()));
     keyBinding = QString::fromStdString(CoreSettingsGetStringValue(SettingsID::KeyBinding_SaveState));
-    // the core ignores savestates during netplay
-    this->action_System_SaveState->setEnabled(inEmulation && !CoreHasNetplayNew());
+    this->action_System_SaveState->setEnabled(inEmulation);
     this->action_System_SaveState->setShortcut(QKeySequence(keyBinding));
     keyBinding = QString::fromStdString(CoreSettingsGetStringValue(SettingsID::KeyBinding_SaveAs));
-    this->action_System_SaveAs->setEnabled(inEmulation && !CoreHasNetplayNew());
+    this->action_System_SaveAs->setEnabled(inEmulation);
     this->action_System_SaveAs->setShortcut(QKeySequence(keyBinding));
     keyBinding = QString::fromStdString(CoreSettingsGetStringValue(SettingsID::KeyBinding_LoadState));
-    this->action_System_LoadState->setEnabled(inEmulation && !(CoreHasInitNetplay() || CoreHasNetplayNew()));
+    // in the new netplay, the host loads a state for everyone
+    this->action_System_LoadState->setEnabled(inEmulation && !(CoreHasInitNetplay() || CoreIsNetplayNewGuest()));
     this->action_System_LoadState->setShortcut(QKeySequence(keyBinding));
     keyBinding = QString::fromStdString(CoreSettingsGetStringValue(SettingsID::KeyBinding_Load));
-    this->action_System_Load->setEnabled(inEmulation && !(CoreHasInitNetplay() || CoreHasNetplayNew()));
+    this->action_System_Load->setEnabled(inEmulation && !(CoreHasInitNetplay() || CoreIsNetplayNewGuest()));
     this->action_System_Load->setShortcut(QKeySequence(keyBinding));
     this->menuCurrent_Save_State->setEnabled(inEmulation);
     keyBinding = QString::fromStdString(CoreSettingsGetStringValue(SettingsID::KeyBinding_Cheats));
@@ -1969,6 +1969,11 @@ void MainWindow::on_Action_System_LoadState(void)
         this->ui_ManuallyLoadedState = false;
         this->showErrorMessage("CoreLoadSaveState() Failed", QString::fromStdString(CoreGetError()));
     }
+    else if (CoreHasNetplayNew())
+    {
+        // the session says when everyone loaded it (the core doesn't report it)
+        this->ui_ManuallyLoadedState = false;
+    }
     else
     {
         OnScreenDisplaySetMessage("State loaded from slot: " + std::to_string(CoreGetSaveStateSlot()));
@@ -1996,6 +2001,11 @@ void MainWindow::on_Action_System_Load(void)
         {
             this->ui_ManuallyLoadedState = false;
             this->showErrorMessage("CoreLoadSaveState() Failed", QString::fromStdString(CoreGetError()));
+        }
+        else if (CoreHasNetplayNew())
+        {
+            // the session says when everyone loaded it (the core doesn't report it)
+            this->ui_ManuallyLoadedState = false;
         }
         else
         {

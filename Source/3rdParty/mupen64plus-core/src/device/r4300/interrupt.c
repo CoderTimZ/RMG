@@ -683,7 +683,10 @@ void gen_interrupt(struct r4300_core* r4300)
         if (savestates_get_job() == savestates_job_save)
         {
             savestates_save();
-            return;
+            /* (the new netplay's work below comes at the same point on every
+             * machine, also when one of them saves a state) */
+            if (!netplay_new_active())
+                return;
         }
     }
 

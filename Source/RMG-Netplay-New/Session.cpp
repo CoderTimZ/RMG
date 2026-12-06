@@ -86,10 +86,11 @@ enum MessageType : uint8_t
     // guest -> host: bytes data; the guest's execution plugin sent a message,
     // which the host numbers
     MsgNewMessage,
-    // host -> all: u32 number, u8 pacing, bytes data; a message's bytes, sent
+    // host -> all: u32 number, u8 kind, bytes data; a message's bytes, sent
     // once to everyone (frames carry only its number), before the number goes
-    // anywhere. pacing is 1 for the host's speed factor and speed limiter
-    // (see SendPacingLocked), 0 for an execution plugin's message.
+    // anywhere. kind is a MessageKind: an execution plugin's message, the
+    // host's speed factor and speed limiter (see SendPacingLocked), or the
+    // u32 number of a state everyone loads (see CheckStateUploadLocked).
     MsgMessageBody,
     // host -> guest, game channel: u32 sending, string MD5, u32 size, u32 part
     // size; the host starts sending the game, which the guest doesn't have
@@ -100,6 +101,16 @@ enum MessageType : uint8_t
     MsgGamePart,
     // guest -> host: u32 sending, u32 parts that arrived
     MsgGameAck,
+    // host -> guest, game channel: u32 state, u32 size, string MD5; the host
+    // loaded a savestate, which it sends in parts of GamePartBytes (a new
+    // one replaces an earlier one that hasn't all arrived)
+    MsgStateInfo,
+    // host -> guest, game channel: u32 state, u32 part, u8 compressed, bytes
+    // data; the state's parts, in order
+    MsgStatePart,
+    // guest -> host: u32 state, u32 parts that arrived (all of them at once
+    // from a guest whose game isn't running)
+    MsgStateAck,
 };
 
 // The top bit of a frame's event on the stream's first port: the host asks
@@ -139,6 +150,12 @@ constexpr size_t MaxFramesBytes = 1200;
 // is already on the way (and ENet sends input packets past them).
 constexpr uint32_t GamePartBytes   = 32 * 1024;
 constexpr size_t   GameQueuedBytes = 2 * GamePartBytes;
+
+// the biggest savestate the host sends (an m64p savestate is 16 MB)
+constexpr uint32_t MaxStateBytes = 32 * 1024 * 1024;
+
+// a savestate on its way for longer than this says so on screen
+constexpr uint64_t StateNoticeMs = 1000;
 
 // resend unacknowledged frames this often while a game runs
 constexpr uint64_t ResendIntervalMs = 15;
@@ -192,6 +209,43 @@ constexpr uint8_t DesyncLogOnly = 2;
 uint32_t game_parts(size_t size)
 {
     return static_cast<uint32_t>((size + GamePartBytes - 1) / GamePartBytes);
+}
+
+// a part of the game or of a savestate as it's sent: compressed, unless
+// that doesn't make it smaller
+bool pack_part(const uint8_t* data, size_t size, std::vector<uint8_t>& bytes)
+{
+    uLongf length = compressBound(static_cast<uLong>(size));
+    bytes.resize(length);
+    bool compressed = compress2(bytes.data(), &length, data, static_cast<uLong>(size), Z_DEFAULT_COMPRESSION) == Z_OK &&
+                      length < size;
+    if (compressed)
+    {
+        bytes.resize(length);
+    }
+    else
+    {
+        bytes.assign(data, data + size);
+    }
+    bytes.shrink_to_fit();
+    return compressed;
+}
+
+// and back, into the `size` bytes at `part`; false if it arrived damaged
+bool unpack_part(const std::vector<uint8_t>& bytes, bool compressed, uint8_t* part, size_t size)
+{
+    if (!compressed)
+    {
+        if (bytes.size() != size)
+        {
+            return false;
+        }
+        std::memcpy(part, bytes.data(), size);
+        return true;
+    }
+    uLongf length = static_cast<uLongf>(size);
+    return bytes.size() <= compressBound(GamePartBytes) &&
+           uncompress(part, &length, bytes.data(), static_cast<uLong>(bytes.size())) == Z_OK && length == size;
 }
 
 bool same_md5(const std::string& a, const std::string& b)
@@ -277,6 +331,9 @@ Session::Session(EventHandler handler) : handler(std::move(handler))
     this->callbacks.state_dump_path = &Session::CoreStateDumpPath;
     this->callbacks.request_pacing  = &Session::CoreRequestPacing;
     this->callbacks.pacing          = &Session::CorePacing;
+    this->callbacks.request_load_state = &Session::CoreRequestLoadState;
+    this->callbacks.load_state         = &Session::CoreLoadState;
+    this->callbacks.state_loaded       = &Session::CoreStateLoaded;
     std::memset(this->portTable, 0, sizeof(this->portTable));
 }
 
@@ -379,6 +436,10 @@ void Session::Leave(void)
         this->uploads.clear();
         this->download = Download();
         std::vector<uint8_t>().swap(this->receivedGame);
+        // (and the states, except one the core may be loading right now)
+        this->stateUpload   = StateUpload();
+        this->stateDownload = StateDownload();
+        this->states.clear();
     }
 
     // the router stops forwarding the port, in the background: a thread that's
@@ -473,14 +534,14 @@ SessionInfo Session::GetInfo(void)
             info.inputBy[player] = stream.authority;
         }
     }
-    // (a guest knows how much of the game it has before the host does)
-    if (!info.isHost && this->download.active)
+    // (a guest knows how much of the game, or of a state, it has before the host does)
+    if (!info.isHost && (this->download.active || this->stateDownload.active))
     {
         for (PlayerInfo& player : info.players)
         {
             if (player.id == info.myId)
             {
-                player.receiving = std::max(this->download.percent, 0);
+                player.receiving = std::max(this->download.active ? this->download.percent : this->stateDownload.percent, 0);
             }
         }
     }
@@ -982,34 +1043,38 @@ void Session::GameStopped(void)
         {
             return;
         }
-
-        const PlayerInfo* me = this->info.Find(this->info.myId);
-        bool hasPorts = me != nullptr && me->ports != 0 && this->streams.count(this->info.myId) != 0;
-
-        // a spectator closing their game only affects them
-        if (hasPorts || this->info.isHost)
-        {
-            PacketWriter message;
-            message.U8(MsgGameEnded).String(this->PlayerNameLocked(this->info.myId) + " stopped the game");
-            if (this->info.isHost)
-            {
-                this->BroadcastLocked(message.Data());
-            }
-            else if (this->hostPeer != InvalidPeer)
-            {
-                this->transport.Send(this->hostPeer, Channel::Control, message.Data());
-            }
-        }
-
-        this->EndGameLocked(events);
-        if (this->info.isHost)
-        {
-            this->BroadcastLocked(this->BuildStateLocked());
-        }
+        this->StopGameLocked(this->PlayerNameLocked(this->info.myId) + " stopped the game", events);
     }
     this->condition.notify_all();
     events.push_back({EventType::StateChanged, "", {}});
     this->Emit(events);
+}
+
+void Session::StopGameLocked(const std::string& reason, std::vector<Event>& events)
+{
+    const PlayerInfo* me = this->info.Find(this->info.myId);
+    bool hasPorts = me != nullptr && me->ports != 0 && this->streams.count(this->info.myId) != 0;
+
+    // a spectator closing their game only affects them
+    if (hasPorts || this->info.isHost)
+    {
+        PacketWriter message;
+        message.U8(MsgGameEnded).String(reason);
+        if (this->info.isHost)
+        {
+            this->BroadcastLocked(message.Data());
+        }
+        else if (this->hostPeer != InvalidPeer)
+        {
+            this->transport.Send(this->hostPeer, Channel::Control, message.Data());
+        }
+    }
+
+    this->EndGameLocked(events);
+    if (this->info.isHost)
+    {
+        this->BroadcastLocked(this->BuildStateLocked());
+    }
 }
 
 void Session::SetStateDumpDirectory(const std::string& directory)
@@ -1105,6 +1170,9 @@ void Session::OnDisconnected(PeerId peer)
             this->info.players.erase(std::remove_if(this->info.players.begin(), this->info.players.end(),
                                                     [player](const PlayerInfo& p) { return p.id == player; }),
                                      this->info.players.end());
+            // a state on its way doesn't wait for them anymore
+            this->stateUpload.to.erase(player);
+            this->CheckStateUploadLocked(events);
             this->BroadcastLocked(this->BuildStateLocked());
             if (this->gameRunning)
             {
@@ -1305,6 +1373,28 @@ void Session::HandleHostMessage(PeerId peer, uint8_t type, PacketReader& reader,
             events.push_back({EventType::Message, "Sent the game to " + player->name, {}});
         }
         this->SendGamePartsLocked();
+        break;
+    }
+
+    case MsgStateAck:
+    {
+        uint32_t id    = reader.U32();
+        uint32_t count = reader.U32();
+        auto it = this->stateUpload.to.find(playerId);
+        uint32_t parts = static_cast<uint32_t>(this->stateUpload.parts.size());
+        if (id != this->stateUpload.id || it == this->stateUpload.to.end() || count <= it->second.acked || count > parts)
+        {
+            break;
+        }
+        it->second.acked  = count;
+        player->receiving = static_cast<int>(static_cast<uint64_t>(count) * 100 / parts);
+        if (count == parts)
+        {
+            this->stateUpload.to.erase(it);
+            player->receiving = -1;
+        }
+        this->SendStatePartsLocked();
+        this->CheckStateUploadLocked(events);
         break;
     }
 
@@ -1622,15 +1712,19 @@ void Session::HandleGuestMessage(uint8_t type, PacketReader& reader, std::vector
     case MsgMessageBody:
     {
         uint32_t seq              = reader.U32();
-        bool pacing               = reader.U8() != 0;
+        auto kind                 = static_cast<MessageKind>(reader.U8());
         std::vector<uint8_t> data = reader.Bytes();
         if (this->gameRunning && seq != 0 && data.size() <= M64P_NETPLAY_NEW_MAX_MESSAGE)
         {
-            this->messageBodies[seq] = std::move(data);
-            if (pacing)
+            if (kind == MessageKind::Pacing)
             {
                 this->pacingMessages.insert(seq);
             }
+            else if (kind == MessageKind::LoadState && data.size() == 4)
+            {
+                this->stateMessages[seq] = PacketReader(data.data(), data.size()).U32();
+            }
+            this->messageBodies[seq] = std::move(data);
             // frames that arrived before it are complete now
             for (auto& [player, stream] : this->streams)
             {
@@ -1673,6 +1767,14 @@ void Session::HandleGuestMessage(uint8_t type, PacketReader& reader, std::vector
 
     case MsgGamePart:
         this->HandleGamePart(reader, events);
+        break;
+
+    case MsgStateInfo:
+        this->HandleStateInfo(reader, events);
+        break;
+
+    case MsgStatePart:
+        this->HandleStatePart(reader, events);
         break;
 
     case MsgDesync:
@@ -2090,13 +2192,14 @@ void Session::LogPartsLocked(uint8_t player, uint32_t frame, bool desync)
 
 void Session::OnTick(void)
 {
-    std::lock_guard<std::mutex> lock(this->mutex);
+    std::unique_lock<std::mutex> lock(this->mutex);
     if (this->ended)
     {
         return;
     }
 
     uint64_t now = now_ms();
+    std::vector<Event> noticed;
 
     if (this->info.isHost)
     {
@@ -2123,6 +2226,12 @@ void Session::OnTick(void)
         }
 
         this->SendGamePartsLocked();
+        this->SendStatePartsLocked();
+        if (this->stateUpload.id != 0 && !this->stateUpload.noticed && now - this->stateUpload.started >= StateNoticeMs)
+        {
+            this->stateUpload.noticed = true;
+            noticed.push_back({EventType::Message, "Sending the state to everyone...", {}});
+        }
 
         // keep the router forwarding the port
         if (this->portMapping && !this->portMapping->running && this->info.portMapping == SessionInfo::PortMapping::Mapped &&
@@ -2163,6 +2272,17 @@ void Session::OnTick(void)
             this->lastBusySent = now;
         }
     }
+
+    // a state that takes a moment to arrive says so
+    if (!this->info.isHost && this->stateDownload.active && !this->stateDownload.noticed &&
+        now - this->stateDownload.started >= StateNoticeMs)
+    {
+        this->stateDownload.noticed = true;
+        noticed.push_back({EventType::Message, "Receiving the host's state...", {}});
+    }
+
+    lock.unlock();
+    this->Emit(noticed);
 }
 
 //
@@ -2209,24 +2329,10 @@ void Session::SendGamePartsLocked(void)
             GamePart& part = this->gameParts[upload.sent];
             if (!part.ready)
             {
-                size_t offset = static_cast<size_t>(upload.sent) * GamePartBytes;
-                size_t size   = std::min<size_t>(GamePartBytes, this->gameData.size() - offset);
-                const uint8_t* bytes = this->gameData.data() + offset;
-
-                uLongf length = compressBound(static_cast<uLong>(size));
-                part.bytes.resize(length);
-                part.compressed = compress2(part.bytes.data(), &length, bytes, static_cast<uLong>(size), Z_DEFAULT_COMPRESSION) == Z_OK &&
-                                  length < size;
-                if (part.compressed)
-                {
-                    part.bytes.resize(length);
-                }
-                else
-                {
-                    part.bytes.assign(bytes, bytes + size);
-                }
-                part.bytes.shrink_to_fit();
-                part.ready = true;
+                size_t offset   = static_cast<size_t>(upload.sent) * GamePartBytes;
+                size_t size     = std::min<size_t>(GamePartBytes, this->gameData.size() - offset);
+                part.compressed = pack_part(this->gameData.data() + offset, size, part.bytes);
+                part.ready      = true;
             }
 
             PacketWriter message;
@@ -2260,24 +2366,10 @@ void Session::HandleGamePart(PacketReader& reader, std::vector<Event>& events)
     size_t expected = std::min<size_t>(GamePartBytes, download.size - offset);
     download.data.resize(offset + expected);
     uint8_t* part = download.data.data() + offset;
-    if (compressed)
+    if (!unpack_part(bytes, compressed, part, expected))
     {
-        uLongf length = static_cast<uLongf>(expected);
-        if (bytes.size() > compressBound(GamePartBytes) ||
-            uncompress(part, &length, bytes.data(), static_cast<uLong>(bytes.size())) != Z_OK || length != expected)
-        {
-            this->DropDownloadLocked("it arrived damaged", events);
-            return;
-        }
-    }
-    else
-    {
-        if (bytes.size() != expected)
-        {
-            this->DropDownloadLocked("it arrived damaged", events);
-            return;
-        }
-        std::memcpy(part, bytes.data(), expected);
+        this->DropDownloadLocked("it arrived damaged", events);
+        return;
     }
     download.hash->Update(part, expected);
     download.received++;
@@ -2316,6 +2408,353 @@ void Session::DropDownloadLocked(const std::string& why, std::vector<Event>& eve
     this->download = Download();
     events.push_back({EventType::Message, "Couldn't use the game the host sent: " + why, {}});
     events.push_back({EventType::StateChanged, "", {}});
+}
+
+//
+// Savestates the host loads during a game
+//
+
+int Session::CoreRequestLoadState(void* context, const void* data, unsigned int size)
+{
+    return static_cast<Session*>(context)->RequestLoadState(data, size);
+}
+
+const void* Session::CoreLoadState(void* context, unsigned int frame, unsigned int* size)
+{
+    return static_cast<Session*>(context)->LoadState(frame, size);
+}
+
+void Session::CoreStateLoaded(void* context, unsigned int frame, int ok)
+{
+    static_cast<Session*>(context)->StateLoaded(frame, ok);
+}
+
+int Session::RequestLoadState(const void* data, unsigned int size)
+{
+    // (an MD5 of 16 MB takes a moment; it's worked out before taking the lock)
+    if (data == nullptr || size == 0 || size > MaxStateBytes)
+    {
+        return 0;
+    }
+    const uint8_t* bytes = static_cast<const uint8_t*>(data);
+    auto state = std::make_shared<const std::vector<uint8_t>>(bytes, bytes + size);
+    Md5 md5;
+    md5.Update(state->data(), state->size());
+    std::string hash = md5.Final();
+
+    std::vector<Event> events;
+    {
+        std::lock_guard<std::mutex> lock(this->mutex);
+        if (!this->info.isHost || this->ended || !this->gameRunning || this->MessageStreamLocked() == nullptr)
+        {
+            return 0;
+        }
+
+        // one still on its way gives way to this one (a guest drops what it
+        // has of it when this one's start arrives)
+        if (this->stateUpload.id != 0)
+        {
+            this->states.erase(this->stateUpload.id);
+            for (auto& [player, upload] : this->stateUpload.to)
+            {
+                if (PlayerInfo* p = this->FindPlayerLocked(player))
+                {
+                    p->receiving = -1;
+                }
+            }
+        }
+
+        StateUpload& upload = this->stateUpload;
+        upload         = StateUpload();
+        upload.id      = ++this->stateSeq;
+        upload.parts.assign(game_parts(size), GamePart());
+        upload.started = now_ms();
+        this->states[upload.id] = state;
+
+        PacketWriter message;
+        message.U8(MsgStateInfo).U32(upload.id).U32(size).String(hash);
+        for (auto& [player, peer] : this->playerPeers)
+        {
+            upload.to[player] = Upload();
+            if (PlayerInfo* p = this->FindPlayerLocked(player))
+            {
+                p->receiving = 0;
+            }
+            this->transport.Send(peer, Channel::Game, message.Data());
+        }
+
+        // (the frame that says when it loads is written once the game runs again)
+        if (this->info.paused)
+        {
+            events.push_back({EventType::Message, "The state loads when the game resumes", {}});
+        }
+        this->SendStatePartsLocked();
+        this->CheckStateUploadLocked(events);
+        this->BroadcastLocked(this->BuildStateLocked());
+        events.push_back({EventType::StateChanged, "", {}});
+    }
+    this->Emit(events);
+    return 1;
+}
+
+void Session::SendStatePartsLocked(void)
+{
+    // like the game's parts (see SendGamePartsLocked)
+    auto state = this->states.find(this->stateUpload.id);
+    if (this->stateUpload.id == 0 || state == this->states.end())
+    {
+        return;
+    }
+    const std::vector<uint8_t>& data = *state->second;
+    const uint32_t parts = static_cast<uint32_t>(this->stateUpload.parts.size());
+    for (auto& [player, upload] : this->stateUpload.to)
+    {
+        auto peer = this->playerPeers.find(player);
+        if (peer == this->playerPeers.end())
+        {
+            continue;
+        }
+        while (upload.sent < parts && this->transport.GetUnsentReliableBytes(peer->second) < GameQueuedBytes)
+        {
+            GamePart& part = this->stateUpload.parts[upload.sent];
+            if (!part.ready)
+            {
+                size_t offset   = static_cast<size_t>(upload.sent) * GamePartBytes;
+                size_t size     = std::min<size_t>(GamePartBytes, data.size() - offset);
+                part.compressed = pack_part(data.data() + offset, size, part.bytes);
+                part.ready      = true;
+            }
+
+            PacketWriter message;
+            message.U8(MsgStatePart).U32(this->stateUpload.id).U32(upload.sent).U8(part.compressed ? 1 : 0).Bytes(part.bytes);
+            this->transport.Send(peer->second, Channel::Game, message.Data());
+            upload.sent++;
+        }
+    }
+}
+
+void Session::CheckStateUploadLocked(std::vector<Event>& events)
+{
+    // (host) once every guest has it, every machine loads it at the end of
+    // the same frame: the one MessageDelayFrames after the frame carrying
+    // the message, which comes after the frames written so far, so it's
+    // later than anything anyone has guessed or run
+    if (this->stateUpload.id == 0 || !this->stateUpload.to.empty())
+    {
+        return;
+    }
+    Stream* stream = this->MessageStreamLocked();
+    if (this->gameRunning && stream != nullptr)
+    {
+        uint32_t id = this->stateUpload.id;
+        this->AddMessageLocked(*stream,
+                               {static_cast<uint8_t>(id), static_cast<uint8_t>(id >> 8), static_cast<uint8_t>(id >> 16),
+                                static_cast<uint8_t>(id >> 24)},
+                               MessageKind::LoadState);
+    }
+    if (this->stateUpload.noticed)
+    {
+        events.push_back({EventType::Message, "Everyone has the state", {}});
+    }
+    this->stateUpload = StateUpload();
+}
+
+void Session::HandleStateInfo(PacketReader& reader, std::vector<Event>& events)
+{
+    uint32_t id      = reader.U32();
+    uint32_t size    = reader.U32();
+    std::string md5  = reader.String();
+
+    // (this one replaces any earlier one still arriving)
+    this->stateDownload = StateDownload();
+
+    // a game that isn't running here (a spectator closed it) doesn't need it
+    if (!this->gameRunning)
+    {
+        PacketWriter ack;
+        ack.U8(MsgStateAck).U32(id).U32(game_parts(size));
+        this->transport.Send(this->hostPeer, Channel::Control, ack.Data());
+        return;
+    }
+    if (size == 0 || size > MaxStateBytes)
+    {
+        this->StateFailedLocked("couldn't receive the host's state", events);
+        PacketWriter ack;
+        ack.U8(MsgStateAck).U32(id).U32(game_parts(size));
+        this->transport.Send(this->hostPeer, Channel::Control, ack.Data());
+        return;
+    }
+
+    StateDownload& download = this->stateDownload;
+    download.active  = true;
+    download.id      = id;
+    download.size    = size;
+    download.parts   = game_parts(size);
+    download.md5     = md5;
+    download.hash    = std::make_unique<Md5>();
+    download.started = now_ms();
+    download.data.resize(size);
+}
+
+void Session::HandleStatePart(PacketReader& reader, std::vector<Event>& events)
+{
+    uint32_t id     = reader.U32();
+    uint32_t index  = reader.U32();
+    bool compressed = reader.U8() != 0;
+    std::vector<uint8_t> bytes = reader.Bytes();
+
+    StateDownload& download = this->stateDownload;
+    if (!download.active || id != download.id)
+    {
+        return;
+    }
+
+    // (the channel is reliable and ordered, so nothing is missing or out of order)
+    size_t offset   = static_cast<size_t>(index) * GamePartBytes;
+    size_t expected = index < download.parts ? std::min<size_t>(GamePartBytes, download.size - offset) : 0;
+    bool ok         = index == download.received && index < download.parts &&
+              unpack_part(bytes, compressed, download.data.data() + offset, expected);
+    if (ok)
+    {
+        download.hash->Update(download.data.data() + offset, expected);
+        download.received++;
+        ok = download.received < download.parts || same_md5(download.hash->Final(), download.md5);
+    }
+
+    // the host goes on once it hears everyone is done with it
+    PacketWriter ack;
+    ack.U8(MsgStateAck).U32(id).U32(ok ? download.received : download.parts);
+    this->transport.Send(this->hostPeer, Channel::Control, ack.Data());
+
+    if (!ok)
+    {
+        this->stateDownload = StateDownload();
+        this->StateFailedLocked("couldn't receive the host's state", events);
+        return;
+    }
+
+    int percent = static_cast<int>(static_cast<uint64_t>(download.received) * 100 / download.parts);
+    if (percent != download.percent)
+    {
+        download.percent = percent;
+        events.push_back({EventType::StateChanged, "", {}});
+    }
+    if (download.received == download.parts)
+    {
+        // only in memory, until the core loaded it
+        this->states[id] = std::make_shared<const std::vector<uint8_t>>(std::move(download.data));
+        this->stateDownload = StateDownload();
+        events.push_back({EventType::StateChanged, "", {}});
+    }
+}
+
+void Session::StateFailedLocked(const std::string& why, std::vector<Event>& events)
+{
+    if (!this->info.playing)
+    {
+        return;
+    }
+    std::string reason = this->PlayerNameLocked(this->info.myId) + " " + why;
+    this->StopGameLocked(reason, events);
+    events.push_back({EventType::GameEnded, reason, {}});
+    events.push_back({EventType::StateChanged, "", {}});
+}
+
+const void* Session::LoadState(unsigned int frame, unsigned int* size)
+{
+    std::vector<Event> events;
+    const void* result = nullptr;
+    {
+        std::unique_lock<std::mutex> lock(this->mutex);
+        *size = 0;
+
+        // a state loads at the end of the frame a message says, like the
+        // host's pacing (the last one, if a frame carries several)
+        std::vector<uint32_t> messages;
+        if (!this->MessagesAtLocked(lock, frame, messages))
+        {
+            return nullptr;
+        }
+        uint32_t id = 0;
+        for (uint32_t seq : messages)
+        {
+            auto it = this->stateMessages.find(seq);
+            if (it != this->stateMessages.end())
+            {
+                id = it->second;
+            }
+        }
+        if (id == 0)
+        {
+            return nullptr;
+        }
+
+        // Only once every frame up to it is final, so no rollback goes back
+        // past it. (In Rollback mode nobody guesses past it meanwhile, see
+        // CanGuessLocked, so this waits for the others to get here.)
+        const uint32_t game = this->gameNumber;
+        auto sameGame = [&]() { return !this->ended && this->gameRunning && this->gameNumber == game; };
+        while (sameGame() && this->ConfirmedLocked() <= frame)
+        {
+            this->condition.wait_for(lock, std::chrono::milliseconds(50));
+        }
+        if (!sameGame())
+        {
+            return nullptr;
+        }
+        // a frame up to it ran on a wrong guess: it runs again, and asks again
+        if (this->mismatch >= 0 && this->mismatch <= static_cast<int64_t>(frame))
+        {
+            return nullptr;
+        }
+
+        auto state = this->states.find(id);
+        if (state == this->states.end())
+        {
+            // (can't happen: the host waits until everyone has it)
+            this->StateFailedLocked("doesn't have the host's state", events);
+        }
+        else
+        {
+            this->loadingState = state->second;
+            *size  = static_cast<unsigned int>(this->loadingState->size());
+            result = this->loadingState->data();
+        }
+    }
+    this->condition.notify_all();
+    this->Emit(events);
+    return result;
+}
+
+void Session::StateLoaded(unsigned int frame, int ok)
+{
+    std::vector<Event> events;
+    {
+        std::lock_guard<std::mutex> lock(this->mutex);
+
+        // it, and any before it, are done here (they load in order)
+        uint32_t id = 0;
+        auto load = this->stateLoads.find(frame);
+        if (load != this->stateLoads.end())
+        {
+            id = load->second;
+        }
+        this->stateLoads.erase(this->stateLoads.begin(), this->stateLoads.upper_bound(frame));
+        this->states.erase(this->states.begin(), this->states.upper_bound(id));
+        this->loadingState.reset();
+
+        if (!ok)
+        {
+            this->StateFailedLocked("couldn't load the host's state", events);
+        }
+        else if (this->gameRunning)
+        {
+            events.push_back({EventType::Message, this->info.isHost ? "Loaded the state for everyone" : "The host loaded a state", {}});
+        }
+    }
+    // (guessing goes on past it)
+    this->condition.notify_all();
+    this->Emit(events);
 }
 
 //
@@ -2444,6 +2883,12 @@ void Session::StartGameLocked(Mode mode, const uint8_t owners[4], const std::map
     this->messageBuffer.clear();
     this->pacingSpeed   = 100;
     this->pacingLimiter = true;
+    this->stateUpload   = StateUpload();
+    this->stateDownload = StateDownload();
+    this->states.clear();
+    this->stateMessages.clear();
+    this->stateLoads.clear();
+    this->loadingState.reset();
 
     for (int i = 0; i < 4; i++)
     {
@@ -2480,6 +2925,21 @@ void Session::EndGameLocked(std::vector<Event>& events)
     this->gameRunning  = false;
     this->info.playing = false;
     this->info.paused  = false;
+
+    // the states, which only last as long as the game (but the core may be
+    // loading one right now: its bytes stay until the next game)
+    if (this->stateUpload.id != 0)
+    {
+        for (PlayerInfo& player : this->info.players)
+        {
+            player.receiving = -1;
+        }
+    }
+    this->stateUpload   = StateUpload();
+    this->stateDownload = StateDownload();
+    this->states.clear();
+    this->stateMessages.clear();
+    this->stateLoads.clear();
 }
 
 std::vector<uint8_t> Session::BuildFramesLocked(uint8_t recipient)
@@ -2726,6 +3186,24 @@ void Session::AdvanceLocked(Stream& stream)
     {
         this->ForgetFinalMessagesLocked(stream, before, stream.count);
     }
+
+    // the states that load at the end of a frame, once the frame carrying
+    // the message is final here (before anyone could guess past it, see
+    // CanGuessLocked)
+    if (stream.count != before && !this->stateMessages.empty() && &stream == this->MessageStreamLocked())
+    {
+        for (auto it = stream.messages.lower_bound(before); it != stream.messages.end() && it->first < stream.count; ++it)
+        {
+            for (uint32_t seq : this->MessagesOfLocked(stream, it->first))
+            {
+                auto state = this->stateMessages.find(seq);
+                if (state != this->stateMessages.end())
+                {
+                    this->stateLoads[it->first + MessageDelayFrames] = state->second;
+                }
+            }
+        }
+    }
 }
 
 bool Session::HasBodiesLocked(const Stream& stream, uint32_t frame)
@@ -2879,7 +3357,7 @@ Session::Stream* Session::MessageStreamLocked(void)
     return this->streams.empty() ? nullptr : &this->streams.begin()->second;
 }
 
-void Session::AddMessageLocked(Stream& stream, std::vector<uint8_t> data, bool pacing)
+void Session::AddMessageLocked(Stream& stream, std::vector<uint8_t> data, MessageKind kind)
 {
     // (host) Every message gets a number, and its bytes go to everyone now,
     // once, on the reliable channel; frames carry only the number. They go
@@ -2888,13 +3366,17 @@ void Session::AddMessageLocked(Stream& stream, std::vector<uint8_t> data, bool p
     // message in mind until it's in a final frame (see RequeueMessagesLocked).
     uint32_t seq = ++this->messageSeq;
     PacketWriter packet;
-    packet.U8(MsgMessageBody).U32(seq).U8(pacing ? 1 : 0).Bytes(data);
+    packet.U8(MsgMessageBody).U32(seq).U8(static_cast<uint8_t>(kind)).Bytes(data);
     this->BroadcastLocked(packet.Data());
-    this->messageBodies[seq]    = std::move(data);
-    if (pacing)
+    if (kind == MessageKind::Pacing)
     {
         this->pacingMessages.insert(seq);
     }
+    else if (kind == MessageKind::LoadState)
+    {
+        this->stateMessages[seq] = this->stateUpload.id;
+    }
+    this->messageBodies[seq]    = std::move(data);
     this->inflightMessages[seq] = stream.player;
     this->RouteMessageLocked(stream, seq);
 }
@@ -3730,6 +4212,13 @@ bool Session::CanGuessLocked(uint32_t frame)
         return false;
     }
 
+    // nor past the end of a frame where a state loads, until it's loaded:
+    // nothing goes back past a loaded state (see LoadState)
+    if (!this->stateLoads.empty() && frame > this->stateLoads.begin()->first)
+    {
+        return false;
+    }
+
     // The core must be able to go back to a frame at or before the first
     // one that isn't final, and not too far: a rollback re-runs every frame
     // from there. (A frame whose input had all arrived gets no snapshot, so
@@ -4028,10 +4517,13 @@ const void* Session::GetPluginMessage(unsigned int frame, unsigned int index, un
     std::unique_lock<std::mutex> lock(this->mutex);
     *size = 0;
 
-    // (the host's pacing isn't the plugin's: the core gets it from Pacing)
+    // (the host's pacing and states aren't the plugin's: the core gets them
+    // from Pacing and LoadState)
     std::vector<uint32_t> messages;
     this->MessagesAtLocked(lock, frame, messages);
-    std::erase_if(messages, [this](uint32_t seq) { return this->pacingMessages.count(seq) != 0; });
+    std::erase_if(messages, [this](uint32_t seq) {
+        return this->pacingMessages.count(seq) != 0 || this->stateMessages.count(seq) != 0;
+    });
     if (index >= messages.size())
     {
         return nullptr;
@@ -4126,7 +4618,7 @@ void Session::SendPacingLocked(void)
     this->AddMessageLocked(*stream,
                            {static_cast<uint8_t>(speed & 0xFF), static_cast<uint8_t>(speed >> 8),
                             static_cast<uint8_t>(this->pacingLimiter ? 1 : 0)},
-                           true);
+                           MessageKind::Pacing);
 }
 
 int Session::Pacing(unsigned int frame, int* speedFactor, int* limiter)

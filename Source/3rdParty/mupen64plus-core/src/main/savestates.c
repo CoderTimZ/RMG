@@ -2116,6 +2116,120 @@ int savestates_save_m64p_file(const char* filepath)
     return savestates_save_m64p(&g_dev, filepath, 0);
 }
 
+/* the new netplay's savestates in memory: a whole m64p savestate, uncompressed */
+#define M64P_STATE_SIZE (M64P_HEADER_SIZE + M64P_MAIN_SIZE + M64P_QUEUE_SIZE + 4 + M64P_EXTRA_SIZE)
+
+/* the checks savestates_load_m64p makes of a state's header: NULL if it can
+ * be loaded, otherwise why not */
+static const char* savestates_m64p_problem(const unsigned char* header, unsigned int* version)
+{
+    if (strncmp((const char*)header, savestate_magic, 8) != 0)
+        return "isn't a Mupen64Plus savestate";
+    *version = ((unsigned int)header[8] << 24) | ((unsigned int)header[9] << 16) |
+               ((unsigned int)header[10] << 8) | header[11];
+    if ((*version >> 16) != (savestate_latest_version >> 16))
+        return "is from an incompatible version of Mupen64Plus";
+    if (memcmp(header + 12, ROM_SETTINGS.MD5, 32) != 0)
+        return "is from another ROM";
+    return NULL;
+}
+
+unsigned char* savestates_read_m64p(const char* filepath, size_t* size)
+{
+    char* path;
+    gzFile f;
+    unsigned char* data;
+    const char* problem = NULL;
+    unsigned int version = 0;
+
+    if (filepath != NULL)
+    {
+        path = strdup(filepath);
+    }
+    else
+    {
+        /* the slot's file, as savestates_generate_path names it */
+        size_t file_size = 0;
+        path = formatstr("%s%s.st%d", get_savestatepath(), ROM_SETTINGS.goodname, slot);
+        if (path != NULL && (get_file_size(path, &file_size) != file_ok || file_size == 0))
+        {
+            free(path);
+            path = formatstr("%s%s.st%d", get_savestatepath(), get_savestatefilename(), slot);
+        }
+    }
+    data = (unsigned char*)malloc(M64P_STATE_SIZE);
+    if (path == NULL || data == NULL)
+    {
+        free(path);
+        free(data);
+        return NULL;
+    }
+
+    SDL_LockMutex(savestates_lock);
+    f = osal_gzopen(path, "rb");
+    if (f == NULL)
+    {
+        SDL_UnlockMutex(savestates_lock);
+        if (filepath == NULL)
+            main_message(M64MSG_STATUS, OSD_BOTTOM_LEFT, "No Mupen64Plus state file found for slot %i", slot);
+        else
+            main_message(M64MSG_STATUS, OSD_BOTTOM_LEFT, "Could not open state file: %s", namefrompath(path));
+        free(data);
+        free(path);
+        return NULL;
+    }
+    if (gzread(f, data, M64P_HEADER_SIZE) != M64P_HEADER_SIZE)
+        problem = "isn't a Mupen64Plus savestate";
+    if (problem == NULL)
+        problem = savestates_m64p_problem(data, &version);
+    if (problem == NULL && gzread(f, data + M64P_HEADER_SIZE, M64P_STATE_SIZE - M64P_HEADER_SIZE) != M64P_STATE_SIZE - M64P_HEADER_SIZE)
+        problem = "is damaged";
+    gzclose(f);
+    SDL_UnlockMutex(savestates_lock);
+
+    if (problem != NULL)
+    {
+        main_message(M64MSG_STATUS, OSD_BOTTOM_LEFT, "State file %s %s", namefrompath(path), problem);
+        free(data);
+        free(path);
+        return NULL;
+    }
+    free(path);
+    *size = M64P_STATE_SIZE;
+    return data;
+}
+
+int savestates_load_m64p_memory(const void* data, size_t size)
+{
+    unsigned char* copy;
+    unsigned char* queue;
+    unsigned int version = 0;
+    const char* problem;
+
+    if (data == NULL || size != M64P_STATE_SIZE)
+    {
+        DebugMessage(M64MSG_ERROR, "A savestate in memory has the wrong size (%u bytes)", (unsigned int)size);
+        return 0;
+    }
+    problem = savestates_m64p_problem((const unsigned char*)data, &version);
+    if (problem != NULL)
+    {
+        DebugMessage(M64MSG_ERROR, "A savestate in memory %s", problem);
+        return 0;
+    }
+
+    /* (parsing converts it to the machine's byte order in place) */
+    copy = (unsigned char*)malloc(size - M64P_HEADER_SIZE);
+    if (copy == NULL)
+        return 0;
+    memcpy(copy, (const unsigned char*)data + M64P_HEADER_SIZE, size - M64P_HEADER_SIZE);
+    queue = copy + M64P_MAIN_SIZE;
+    savestates_parse_m64p(&g_dev, version, copy, (char*)queue, queue + M64P_QUEUE_SIZE,
+                          queue + M64P_QUEUE_SIZE + 4, NULL);
+    free(copy);
+    return 1;
+}
+
 static int savestates_save_pj64(const struct device* dev,
                                 char *filepath, void *handle,
                                 int (*write_func)(void *, const void *, size_t))

@@ -853,6 +853,11 @@ void NetplaySessionWindow::refresh(void)
             status = QString("Receiving the game: %1%").arg(player.receiving);
             statusTip = "The host is sending the game to this player for this session.";
         }
+        else if (player.receiving >= 0)
+        {
+            status = QString("Receiving a state: %1%").arg(player.receiving);
+            statusTip = "The host loaded a state, which everyone loads once they all have it.";
+        }
         else if (!player.hasGame)
         {
             status = "✗ Doesn't have the game";

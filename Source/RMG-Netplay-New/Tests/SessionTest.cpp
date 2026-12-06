@@ -61,7 +61,7 @@ struct Machine
     int caughtUp = 0;
     unsigned framesRun = 0;
     // leave the session at this frame (0: don't)
-    unsigned leaveAt = 0;
+    std::atomic<unsigned> leaveAt{0};
     // how long each frame takes to emulate, as the core would report it
     unsigned busyUs = 3000;
     // who wrote this player's own stream, frame by frame (sampled from GetInfo)
@@ -116,6 +116,17 @@ struct Machine
     std::atomic<int> gameOffers{0};
     std::atomic<bool> gameReceived{false};
     std::atomic<int> gameRefused{0};
+    // savestates the host loaded, as the stand-in core loaded them: the frame
+    // at whose end, and the state (a hash of its bytes); whether it fails to
+    // load them; the messages that said one was loaded; and why the game ended
+    std::vector<std::pair<unsigned, uint64_t>> loads;
+    bool failLoads = false;
+    unsigned failedLoadAt = 0;
+    std::atomic<int> loadedMessages{0};
+    std::mutex endedMutex;
+    std::vector<std::string> gameEnded;
+    // the next frame it runs live
+    std::atomic<unsigned> liveFrame{0};
 };
 
 // the session's events, as a test machine notes them
@@ -157,11 +168,19 @@ static void on_event(Machine& m, const Event& event)
         {
             m.gameRefused++;
         }
+        if (event.text == "The host loaded a state" || event.text == "Loaded the state for everyone")
+        {
+            m.loadedMessages++;
+        }
         std::printf("  [%s] %s\n", m.label, event.text.c_str());
         break;
     case EventType::GameEnded:
+    {
+        std::lock_guard<std::mutex> lock(m.endedMutex);
+        m.gameEnded.push_back(event.text);
         std::printf("  [%s] %s\n", m.label, event.text.c_str());
         break;
+    }
     default:
         break;
     }
@@ -189,6 +208,36 @@ static std::string rom_md5(const std::vector<uint8_t>& rom)
     return md5.Final();
 }
 
+// A stand-in for a savestate: `size` bytes, made from a seed, mostly zeros
+// (which compress) or all noise (which doesn't)
+static std::vector<uint8_t> fake_state(uint32_t seed, size_t size, bool noise)
+{
+    std::vector<uint8_t> state(size);
+    std::mt19937 rng(seed);
+    for (size_t i = 0; i < size; i++)
+    {
+        state[i] = (noise || (i / 4096) % 8 == 0) ? static_cast<uint8_t>(rng()) : 0;
+    }
+    return state;
+}
+
+static uint64_t fnv64(const uint8_t* data, size_t size)
+{
+    uint64_t hash = 0xcbf29ce484222325ull;
+    for (size_t i = 0; i < size; i++)
+    {
+        hash = (hash ^ data[i]) * 0x100000001b3ull;
+    }
+    return hash;
+}
+
+// the host's user loads a state (on the UI thread, like RMG's)
+static bool load_state(Machine& host, const std::vector<uint8_t>& state)
+{
+    const m64p_netplay_new_callbacks* cb = host.session->GetCallbacks();
+    return cb->request_load_state(cb->context, state.data(), static_cast<unsigned int>(state.size())) != 0;
+}
+
 // waits up to `seconds` for a condition, checking every 10 ms
 static bool wait_for(double seconds, const std::function<bool(void)>& condition)
 {
@@ -197,6 +246,12 @@ static bool wait_for(double seconds, const std::function<bool(void)>& condition)
         std::this_thread::sleep_for(10ms);
     }
     return condition();
+}
+
+// waits until a machine runs a frame live
+static bool wait_frame(Machine& m, unsigned frame)
+{
+    return wait_for(60, [&]() { return m.liveFrame >= frame; });
 }
 
 // what a machine's stand-in plugin broadcasts, on frames it samples (like a
@@ -390,6 +445,10 @@ static void emulate(Machine& m, bool isHost, InputFunction inputOf)
     unsigned confirmed = 0;
     int speedFactor = 100;
     bool limiter    = true;
+    // the host's state that loads after the end of loadFrame (nullptr: none)
+    const uint8_t* loadData = nullptr;
+    unsigned loadSize  = 0;
+    unsigned loadFrame = 0;
 
     // at a frame boundary; returns true if the game went back (frame is the
     // frame to run next)
@@ -399,6 +458,8 @@ static void emulate(Machine& m, bool isHost, InputFunction inputOf)
 
         if (target >= 0)
         {
+            // (a state to load after a frame that runs again is asked for again)
+            loadData = nullptr;
             auto it = std::find_if(snapshots.begin(), snapshots.end(), [&](const Snapshot& snapshot) { return snapshot.frame == unsigned(target); });
             if (it == snapshots.end())
             {
@@ -454,6 +515,29 @@ static void emulate(Machine& m, bool isHost, InputFunction inputOf)
                     ++it;
                 }
             }
+        }
+
+        // like the core: the host's state, before the snapshot of the frame
+        // that starts; the snapshots are of the game before it
+        if (loadData != nullptr)
+        {
+            bool loaded = !m.failLoads;
+            if (loaded)
+            {
+                state = fnv64(loadData, loadSize);
+                m.loads.push_back({loadFrame, state});
+            }
+            else
+            {
+                m.failedLoadAt = loadFrame;
+            }
+            loadData = nullptr;
+            for (const Snapshot& snapshot : snapshots)
+            {
+                cb->snapshot(cb->context, snapshot.frame, 0);
+            }
+            snapshots.clear();
+            cb->state_loaded(cb->context, loadFrame, loaded ? 1 : 0);
         }
 
         // like the core, a frame sometimes can't be saved before the game
@@ -633,8 +717,19 @@ static void emulate(Machine& m, bool isHost, InputFunction inputOf)
             m.dumpState = state;
         }
 
+        // like the core: the host's state, if one loads after this frame
+        // (loaded a moment later, at the boundary)
+        unsigned size = 0;
+        if (const void* data = cb->load_state(cb->context, frame, &size))
+        {
+            loadData  = static_cast<const uint8_t*>(data);
+            loadSize  = size;
+            loadFrame = frame;
+        }
+
         if (!rerun)
         {
+            m.liveFrame = frame + 1;
             m.caughtUp += (r & M64P_NETPLAY_NEW_SKIP_LIMITER) ? 1 : 0;
             m.slowDowns += (r & M64P_NETPLAY_NEW_SLOW_DOWN) ? 1 : 0;
             m.framesRun = frame + 1;
@@ -705,6 +800,9 @@ struct Scenario
     // the guests don't have the game, so the host sends it to them (otherwise
     // they have it, and it sends nothing)
     bool sendGame = false;
+    // the player's stand-in core can't load the host's states, which ends the
+    // game for everyone (then only `check` checks anything)
+    bool playerFailsLoads = false;
     // runs on the test thread once the game is going
     std::function<void(Machine& host, Machine& player, Machine& spectator)> during;
     // extra checks
@@ -797,6 +895,7 @@ static bool run(const Scenario& scenario)
         m->largeMessages = scenario.largeMessages;
     }
     player.busyUs = scenario.playerBusyUs;
+    player.failLoads = scenario.playerFailsLoads;
     spectator.desyncAt   = scenario.spectatorDesyncsAt;
     spectator.desyncFrom = scenario.spectatorDesyncsFrom;
     spectator.blipAt     = scenario.spectatorBlipAt;
@@ -912,6 +1011,18 @@ static bool run(const Scenario& scenario)
 
     set_env("RMG_NETPLAY_NEW_DELAY_MS", nullptr);
     set_env("RMG_NETPLAY_NEW_DROP_PERCENT", g_dropPercent.empty() ? nullptr : g_dropPercent.c_str());
+
+    // a game that ends early: only the scenario knows what to check
+    if (scenario.playerFailsLoads)
+    {
+        bool ok = scenario.check(host, player, spectator);
+        host.session->Leave();
+        player.session.reset();
+        spectator.session.reset();
+        host.session.reset();
+        std::printf(ok ? "  PASS\n" : "  FAIL\n");
+        return ok;
+    }
 
     bool ok = host.ok && spectator.ok && (scenario.playerLeavesAt != 0 || player.ok);
 
@@ -1067,6 +1178,46 @@ static bool run(const Scenario& scenario)
         {
             std::printf("  SYNC MISMATCH on %s\n", m->label);
             ok = false;
+        }
+    }
+
+    // every machine loaded the host's states at the end of the same frames,
+    // and every frame ended in the same state everywhere
+    {
+        auto before = [](const std::vector<std::pair<unsigned, uint64_t>>& loads, unsigned frames) {
+            std::vector<std::pair<unsigned, uint64_t>> result;
+            for (const auto& load : loads)
+            {
+                if (load.first < frames)
+                {
+                    result.push_back(load);
+                }
+            }
+            return result;
+        };
+        if (spectator.loads != host.loads || before(player.loads, playerFrames) != before(host.loads, playerFrames))
+        {
+            std::printf("  FAIL: states loaded at different frames (host %zu, player %zu, spectator %zu)\n", host.loads.size(),
+                        player.loads.size(), spectator.loads.size());
+            ok = false;
+        }
+        for (unsigned f = 0; f < Frames; f++)
+        {
+            if (spectator.stateAt[f] != host.stateAt[f] || (f < playerFrames && player.stateAt[f] != host.stateAt[f]))
+            {
+                std::printf("  FAIL: STATE MISMATCH at the end of frame %u\n", f);
+                ok = false;
+                break;
+            }
+        }
+        if (!host.loads.empty())
+        {
+            std::printf("  states loaded at the end of frames:");
+            for (const auto& load : host.loads)
+            {
+                std::printf(" %u", load.first);
+            }
+            std::printf("\n");
         }
     }
 
@@ -1756,6 +1907,245 @@ int main()
         s.playerLag = 0;
         s.inputOf = changing_input;
         s.dropPercent = 20;
+        scenarios.push_back(s);
+    }
+
+    // Savestates: the host loads states during the game, which every machine
+    // loads at the end of the same frame (the general checks compare them,
+    // and every frame's state). Some are as big as an m64p savestate (16 MB,
+    // mostly zeros, or noise), some small.
+    struct States
+    {
+        std::vector<uint8_t> small1 = fake_state(1, 64 * 1024, false);
+        std::vector<uint8_t> small2 = fake_state(2, 64 * 1024, true);
+        std::vector<uint8_t> full   = fake_state(3, 16 * 1024 * 1024, false);
+        std::vector<uint8_t> noise  = fake_state(4, 16 * 1024 * 1024, true);
+        std::vector<uint8_t> noise1 = fake_state(5, 1024 * 1024, true);
+        std::vector<uint8_t> noise4 = fake_state(6, 4 * 1024 * 1024, true);
+    };
+    auto states = std::make_shared<States>();
+    auto hash = [](const std::vector<uint8_t>& state) { return fnv64(state.data(), state.size()); };
+    // the host loaded these, in this order, and everyone heard of each
+    auto loaded = [](std::vector<uint64_t> expected) {
+        return [expected](Machine& host, Machine& player, Machine& spectator) {
+            std::vector<uint64_t> got;
+            for (const auto& load : host.loads)
+            {
+                got.push_back(load.second);
+            }
+            if (got != expected)
+            {
+                std::printf("  FAIL: the host loaded %zu states, not the %zu expected (or others)\n", got.size(), expected.size());
+                return false;
+            }
+            for (Machine* m : {&host, &player, &spectator})
+            {
+                if (m->loadedMessages != static_cast<int>(expected.size()))
+                {
+                    std::printf("  FAIL: [%s] heard of %d loaded states\n", m->label, m->loadedMessages.load());
+                    return false;
+                }
+            }
+            return true;
+        };
+    };
+
+    // Lockstep: a state; then one replaced by another before it arrived; then
+    // one loaded while the game is paused, which loads once it runs again
+    {
+        Scenario s;
+        s.name = "Lockstep, the host loads states (one replaced before it arrived, one while paused)";
+        s.port = 47144;
+        auto pausedAt = std::make_shared<std::atomic<unsigned>>(0);
+        s.during = [states, pausedAt](Machine& host, Machine&, Machine&) {
+            wait_frame(host, 150);
+            load_state(host, states->small1);
+            wait_frame(host, 350);
+            load_state(host, states->noise);
+            load_state(host, states->small2);
+            wait_frame(host, 550);
+            host.session->SetPaused(true);
+            std::this_thread::sleep_for(300ms);
+            *pausedAt = host.liveFrame.load();
+            load_state(host, states->noise1);
+            std::this_thread::sleep_for(1s);
+            host.session->SetPaused(false);
+        };
+        auto check = loaded({hash(states->small1), hash(states->small2), hash(states->noise1)});
+        s.check = [check, pausedAt](Machine& host, Machine& player, Machine& spectator) {
+            if (!check(host, player, spectator))
+            {
+                return false;
+            }
+            if (host.loads[2].first < *pausedAt)
+            {
+                std::printf("  FAIL: the state loaded while paused at frame %u loaded at frame %u\n", pausedAt->load(), host.loads[2].first);
+                return false;
+            }
+            return true;
+        };
+        scenarios.push_back(s);
+    }
+    // Golf and Authority: the player writes the host's stream, which carries
+    // the message that says when it loads
+    {
+        Scenario s;
+        s.name = "Golf, the host loads a state of 16 MB";
+        s.port = 47145;
+        s.internalName = "MarioGolf64";
+        s.mode = Mode::Golf;
+        s.inputOf = [](uint8_t player, unsigned frame) -> uint32_t {
+            bool myTurn = (player == HostPlayer) == ((frame / 120) % 2 == 0);
+            return (myTurn && frame % 120 >= 20 && frame % 120 < 40) ? 0x80 : 0;
+        };
+        s.during = [states](Machine& host, Machine&, Machine&) {
+            wait_frame(host, 130);
+            load_state(host, states->full);
+        };
+        s.check = loaded({hash(states->full)});
+        scenarios.push_back(s);
+    }
+    {
+        Scenario s;
+        s.name = "Authority (the player), the host loads two states";
+        s.port = 47146;
+        s.mode = Mode::Authority;
+        s.playerIsAuthority = true;
+        s.during = [states](Machine& host, Machine&, Machine&) {
+            wait_frame(host, 200);
+            load_state(host, states->small1);
+            wait_frame(host, 500);
+            load_state(host, states->noise1);
+        };
+        s.check = loaded({hash(states->small1), hash(states->noise1)});
+        scenarios.push_back(s);
+    }
+    // Rollback: nobody guesses past the frame a state loads after, the
+    // snapshots before it are dropped, and a wrong guess before it is
+    // corrected before it loads
+    {
+        Scenario s;
+        s.name = "Rollback with 25 ms of delay each way, the host loads states";
+        s.port = 47147;
+        s.mode = Mode::Rollback;
+        s.hostLag = 0;
+        s.playerLag = 0;
+        s.delayMs = 25;
+        s.inputOf = changing_input;
+        s.during = [states](Machine& host, Machine&, Machine&) {
+            wait_frame(host, 200);
+            load_state(host, states->full);
+            wait_frame(host, 500);
+            load_state(host, states->small1);
+        };
+        auto check = loaded({hash(states->full), hash(states->small1)});
+        s.check = [check, rolledBack](Machine& host, Machine& player, Machine& spectator) {
+            return check(host, player, spectator) && rolledBack(host, player, spectator);
+        };
+        scenarios.push_back(s);
+    }
+    {
+        Scenario s;
+        s.name = "Rollback with 25 ms of delay and 20% of input packets lost, the host loads states";
+        s.port = 47148;
+        s.mode = Mode::Rollback;
+        s.hostLag = 0;
+        s.playerLag = 0;
+        s.delayMs = 25;
+        s.dropPercent = 20;
+        s.inputOf = changing_input;
+        s.during = [states](Machine& host, Machine&, Machine&) {
+            wait_frame(host, 200);
+            load_state(host, states->full);
+            wait_frame(host, 450);
+            load_state(host, states->noise1);
+            load_state(host, states->small2);
+        };
+        auto check = loaded({hash(states->full), hash(states->small2)});
+        s.check = [check, rolledBack](Machine& host, Machine& player, Machine& spectator) {
+            return check(host, player, spectator) && rolledBack(host, player, spectator);
+        };
+        scenarios.push_back(s);
+    }
+    // a player leaves while the state is on its way: the others load it
+    {
+        Scenario s;
+        s.name = "Rollback, a player leaves while a state is on its way";
+        s.port = 47149;
+        s.mode = Mode::Rollback;
+        s.hostLag = 0;
+        s.playerLag = 0;
+        s.inputOf = changing_input;
+        // (they leave once part of it arrived, see below)
+        s.playerLeavesAt = Frames - 1;
+        auto leftAt = std::make_shared<std::atomic<int>>(-1);
+        s.during = [states, leftAt](Machine& host, Machine& player, Machine&) {
+            wait_frame(host, 400);
+            load_state(host, states->noise);
+            // the player leaves once the host saw some of it arrive
+            wait_for(30, [&]() {
+                const PlayerInfo* p = host.session->GetInfo().Find(player.id);
+                *leftAt = p != nullptr ? p->receiving : -1;
+                return *leftAt > 0;
+            });
+            player.leaveAt = player.liveFrame + 5;
+            wait_for(30, [&]() { return host.session->GetInfo().Find(player.id) == nullptr; });
+        };
+        s.check = [states, hash, leftAt](Machine& host, Machine& player, Machine& spectator) {
+            std::printf("  the player left with %d%% of the state\n", leftAt->load());
+            if (*leftAt <= 0 || *leftAt >= 100)
+            {
+                std::printf("  FAIL: the player didn't leave while the state was on its way\n");
+                return false;
+            }
+            if (host.loads.size() != 1 || host.loads[0].second != hash(states->noise) || !player.loads.empty() ||
+                host.loadedMessages != 1 || spectator.loadedMessages != 1)
+            {
+                std::printf("  FAIL: the state didn't load once for the host and the spectator only\n");
+                return false;
+            }
+            return true;
+        };
+        scenarios.push_back(s);
+    }
+    // A machine that can't load the state ends the game for everyone (it
+    // never runs on, apart from the others)
+    {
+        Scenario s;
+        s.name = "The player can't load the host's state: the game ends for everyone";
+        s.port = 47150;
+        s.playerFailsLoads = true;
+        s.during = [states](Machine& host, Machine&, Machine&) {
+            wait_frame(host, 200);
+            load_state(host, states->small1);
+        };
+        s.check = [](Machine& host, Machine& player, Machine& spectator) {
+            // (the others load it there too if they get there before they hear)
+            unsigned at = player.failedLoadAt;
+            std::printf("  the player couldn't load the state after frame %u; the host loaded it %zu times, the spectator %zu\n",
+                        at, host.loads.size(), spectator.loads.size());
+            for (Machine* m : {&host, &spectator})
+            {
+                if (m->loads.size() > 1 || (m->loads.size() == 1 && m->loads[0].first != at))
+                {
+                    std::printf("  FAIL: [%s] loaded the state elsewhere\n", m->label);
+                    return false;
+                }
+            }
+            for (Machine* m : {&host, &player, &spectator})
+            {
+                std::lock_guard<std::mutex> lock(m->endedMutex);
+                bool told = std::find(m->gameEnded.begin(), m->gameEnded.end(), "Player couldn't load the host's state") !=
+                            m->gameEnded.end();
+                if (at == 0 || !told || m->framesRun > at + 30)
+                {
+                    std::printf("  FAIL: [%s] %s, and ran to frame %u (the state loaded after %u)\n", m->label,
+                                told ? "heard why the game ended" : "didn't hear why the game ended", m->framesRun, at);
+                    return false;
+                }
+            }
+            return true;
+        };
         scenarios.push_back(s);
     }
 
