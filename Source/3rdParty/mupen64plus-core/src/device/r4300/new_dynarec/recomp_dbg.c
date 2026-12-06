@@ -870,6 +870,7 @@ void recomp_dbg_cleanup(void)
   for(int n=0;n<4096;n++) ll_clear(jump_in+n);
   for(int n=0;n<4096;n++) ll_clear(jump_out+n);
   for(int n=0;n<4096;n++) ll_clear(jump_dirty+n);
+  for(int n=0;n<4096;n++) ll_clear(jump_stale+n);
   assert(copy_size==0);
 
   /* Capstone cleanup */

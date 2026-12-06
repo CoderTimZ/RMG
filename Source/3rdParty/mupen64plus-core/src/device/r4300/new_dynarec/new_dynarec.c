@@ -299,6 +299,8 @@ static u_int copy_size;
 static struct ll_entry* hash_table[65536][2];
 static struct ll_entry *jump_in[4096];
 static struct ll_entry *jump_dirty[4096];
+// Execution plugin: entries taken out of jump_dirty when marked stale, until their code expires
+static struct ll_entry *jump_stale[4096];
 static struct ll_entry *jump_out[4096];
 static unsigned char restore_candidate[512];
 
@@ -2579,7 +2581,7 @@ static void ll_remove_matching_addrs(struct ll_entry **head,intptr_t addr,int sh
        (((uintptr_t)((*cur)->addr)-(uintptr_t)base_addr-MAX_OUTPUT_BLOCK_SIZE)>>shift)==((addr-(uintptr_t)base_addr)>>shift))
     {
       if((*cur)->addr!=(*cur)->clean_addr){ //jump_dirty
-        assert(head>=jump_dirty&&head<(jump_dirty+4096));
+        assert((head>=jump_dirty&&head<(jump_dirty+4096))||(head>=jump_stale&&head<(jump_stale+4096)));
         u_int length=(*cur)->length;
         u_int* ptr=(u_int*)(*cur)->copy;
         ptr[length>>2]--;
@@ -2610,7 +2612,7 @@ static void ll_clear(struct ll_entry **head)
     *head=0;
     while(cur) {
       if(cur->addr!=cur->clean_addr){ //jump_dirty
-        assert(head>=jump_dirty&&head<(jump_dirty+4096));
+        assert((head>=jump_dirty&&head<(jump_dirty+4096))||(head>=jump_stale&&head<(jump_stale+4096)));
         u_int length=cur->length;
         u_int* ptr=(u_int*)cur->copy;
         ptr[length>>2]--;
@@ -3549,6 +3551,18 @@ int new_dynarec_execution_supported(void)
 #endif
 }
 
+/* A stale entry is never restored, but its dirty stub may still run (and read it) until its code expires, so it
+ * moves to jump_stale (freed with the code, like jump_dirty) instead of staying in the list searched for blocks to
+ * restore, which would otherwise grow with every hook change. */
+static void execution_make_stale(struct ll_entry **cur,u_int page)
+{
+  struct ll_entry *head=*cur;
+  head->stale=1;
+  *cur=head->next;
+  head->next=jump_stale[page];
+  jump_stale[page]=head;
+}
+
 /* Marks the restorable copies (jump_dirty) of the blocks with a word whose address agrees with addr in bits 2..22 (as
  * the hook maps do), so they're compiled again instead of being restored. They're listed by the page of an entry
  * point, which may be up to 4 pages from any word of the block. */
@@ -3558,10 +3572,12 @@ static void execution_mark_stale(u_int addr)
   for(k=-4;k<=4;k++) {
     u_int page=((addr>>12)+k)&2047;
     for(l=0;l<2;l++) {
-      struct ll_entry *head;
-      for(head=jump_dirty[page+l*2048];head!=NULL;head=head->next) {
-        if(((addr-head->start)&UINT32_C(0x7ffffc))<head->length)
-          head->stale=1;
+      struct ll_entry **cur=&jump_dirty[page+l*2048];
+      while(*cur!=NULL) {
+        if(((addr-(*cur)->start)&UINT32_C(0x7ffffc))<(*cur)->length)
+          execution_make_stale(cur,page+l*2048);
+        else
+          cur=&(*cur)->next;
       }
     }
   }
@@ -3597,9 +3613,8 @@ void new_dynarec_execution_memory_hooks_changed(void)
   /* Code compiled without the checks for the kind */
   invalidate_all_pages();
   for(i=0;i<4096;i++) {
-    struct ll_entry *head;
-    for(head=jump_dirty[i];head!=NULL;head=head->next)
-      head->stale=1;
+    while(jump_dirty[i]!=NULL)
+      execution_make_stale(&jump_dirty[i],i);
   }
   execution_request_exit();
 }
@@ -9388,6 +9403,7 @@ void new_dynarec_cleanup(void)
   for(n=0;n<4096;n++) ll_clear(jump_in+n);
   for(n=0;n<4096;n++) ll_clear(jump_out+n);
   for(n=0;n<4096;n++) ll_clear(jump_dirty+n);
+  for(n=0;n<4096;n++) ll_clear(jump_stale+n);
   assert(copy_size==0);
 #if !defined(RECOMP_DBG)
   #if defined(WIN32)
@@ -12520,6 +12536,8 @@ int new_recompile_block(int addr)
         ll_remove_matching_addrs(jump_dirty+(expirep&2047),base,shift);
         ll_remove_matching_addrs(jump_in+2048+(expirep&2047),base,shift);
         ll_remove_matching_addrs(jump_dirty+2048+(expirep&2047),base,shift);
+        ll_remove_matching_addrs(jump_stale+(expirep&2047),base,shift);
+        ll_remove_matching_addrs(jump_stale+2048+(expirep&2047),base,shift);
         break;
       case 1:
         // Clear pointers
