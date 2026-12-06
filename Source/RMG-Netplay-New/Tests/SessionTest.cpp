@@ -111,7 +111,93 @@ struct Machine
     unsigned messageBurstAt = 0;
     // also send the big messages and the many small ones of large_messages_of
     bool largeMessages = false;
+    // the game the host sent: how often it started sending it here, whether
+    // it arrived whole, and how often this machine refused it
+    std::atomic<int> gameOffers{0};
+    std::atomic<bool> gameReceived{false};
+    std::atomic<int> gameRefused{0};
 };
+
+// the session's events, as a test machine notes them
+static void on_event(Machine& m, const Event& event)
+{
+    switch (event.type)
+    {
+    case EventType::GameStarting:
+        m.starting = true;
+        break;
+    case EventType::Ended:
+        m.ended = true;
+        break;
+    case EventType::Paused:
+        m.pausedEvents++;
+        break;
+    case EventType::Desync:
+        m.desyncEvents++;
+        std::printf("  [%s] desync: %s\n", m.label, event.text.c_str());
+        break;
+    case EventType::Resync:
+        m.resyncEvents++;
+        std::printf("  [%s] back in sync: %s\n", m.label, event.text.c_str());
+        break;
+    case EventType::Log:
+        m.logEvents++;
+        std::printf("  [%s] log: %s\n", m.label, event.text.c_str());
+        break;
+    case EventType::GameReceived:
+        m.gameReceived = true;
+        std::printf("  [%s] received the game (%s)\n", m.label, event.text.c_str());
+        break;
+    case EventType::Message:
+        if (event.text.rfind("Receiving the game", 0) == 0)
+        {
+            m.gameOffers++;
+        }
+        if (event.text.rfind("Couldn't use the game", 0) == 0 || event.text.rfind("Refused the game", 0) == 0)
+        {
+            m.gameRefused++;
+        }
+        std::printf("  [%s] %s\n", m.label, event.text.c_str());
+        break;
+    case EventType::GameEnded:
+        std::printf("  [%s] %s\n", m.label, event.text.c_str());
+        break;
+    default:
+        break;
+    }
+}
+
+// A stand-in for a game: a .z64 ROM's first bytes, then a third zeros (which
+// compress) and the rest noise (which doesn't)
+static std::vector<uint8_t> fake_rom(size_t size, uint32_t seed)
+{
+    std::vector<uint8_t> rom(size);
+    std::mt19937 rng(seed);
+    for (size_t i = 0; i < size; i++)
+    {
+        rom[i] = (i / 4096) % 3 == 0 ? 0 : static_cast<uint8_t>(rng());
+    }
+    const uint8_t z64[4] = {0x80, 0x37, 0x12, 0x40};
+    std::memcpy(rom.data(), z64, sizeof(z64));
+    return rom;
+}
+
+static std::string rom_md5(const std::vector<uint8_t>& rom)
+{
+    RomMd5 md5;
+    md5.Update(rom.data(), rom.size());
+    return md5.Final();
+}
+
+// waits up to `seconds` for a condition, checking every 10 ms
+static bool wait_for(double seconds, const std::function<bool(void)>& condition)
+{
+    for (int i = 0; i < int(seconds * 100) && !condition(); i++)
+    {
+        std::this_thread::sleep_for(10ms);
+    }
+    return condition();
+}
 
 // what a machine's stand-in plugin broadcasts, on frames it samples (like a
 // server's messages, which arrive in real time, not again when re-running):
@@ -616,6 +702,9 @@ struct Scenario
     bool largeMessages = false;
     // RMG_NETPLAY_NEW_DROP_PERCENT for this scenario (-1: as the test was started)
     int dropPercent = -1;
+    // the guests don't have the game, so the host sends it to them (otherwise
+    // they have it, and it sends nothing)
+    bool sendGame = false;
     // runs on the test thread once the game is going
     std::function<void(Machine& host, Machine& player, Machine& spectator)> during;
     // extra checks
@@ -650,38 +739,7 @@ static bool run(const Scenario& scenario)
         set_env("RMG_NETPLAY_NEW_DROP_PERCENT", std::to_string(scenario.dropPercent).c_str());
     }
     auto make = [](Machine& m) {
-        m.session = std::make_unique<Session>([&m](const Event& event) {
-            switch (event.type)
-            {
-            case EventType::GameStarting:
-                m.starting = true;
-                break;
-            case EventType::Ended:
-                m.ended = true;
-                break;
-            case EventType::Paused:
-                m.pausedEvents++;
-                break;
-            case EventType::Desync:
-                m.desyncEvents++;
-                std::printf("  [%s] desync: %s\n", m.label, event.text.c_str());
-                break;
-            case EventType::Resync:
-                m.resyncEvents++;
-                std::printf("  [%s] back in sync: %s\n", m.label, event.text.c_str());
-                break;
-            case EventType::Log:
-                m.logEvents++;
-                std::printf("  [%s] log: %s\n", m.label, event.text.c_str());
-                break;
-            case EventType::Message:
-            case EventType::GameEnded:
-                std::printf("  [%s] %s\n", m.label, event.text.c_str());
-                break;
-            default:
-                break;
-            }
-        });
+        m.session = std::make_unique<Session>([&m](const Event& event) { on_event(m, event); });
     };
     make(host);
     make(player);
@@ -694,11 +752,14 @@ static bool run(const Scenario& scenario)
 
     std::string error;
     LocalInfo info{"Host", "v1", "rsp", "gfx", scenario.hostExecutionPlugin, ""};
-    if (!host.session->Host(scenario.port, info, "Test Game", "ABC", scenario.internalName, error))
+    // the host can always send the game: guests who have it get nothing
+    std::vector<uint8_t> game = fake_rom(scenario.sendGame ? 6 * 1024 * 1024 + 1000 : 256 * 1024, scenario.port);
+    if (!host.session->Host(scenario.port, info, "Test Game", scenario.sendGame ? rom_md5(game) : "ABC", scenario.internalName, error))
     {
         std::printf("  host failed: %s\n", error.c_str());
         return false;
     }
+    host.session->SetGameData(game);
     info.name = "Player";
     info.executionPlugin = scenario.hostExecutionPlugin;
     if (!player.session->Join(g_address, scenario.port, info, error))
@@ -740,8 +801,51 @@ static bool run(const Scenario& scenario)
     spectator.desyncFrom = scenario.spectatorDesyncsFrom;
     spectator.blipAt     = scenario.spectatorBlipAt;
 
-    player.session->SetHasGame(true, info);
-    spectator.session->SetHasGame(true, info);
+    if (scenario.sendGame)
+    {
+        // the guests don't have the game: the host sends it to both at once,
+        // and they say they have it once it's here (it's only in memory)
+        player.session->SetHasGame(false, info);
+        spectator.session->SetHasGame(false, info);
+        std::string reason;
+        int sawReceiving = -1;
+        auto start = std::chrono::steady_clock::now();
+        wait_for(60, [&]() {
+            for (const PlayerInfo& p : host.session->GetInfo().players)
+            {
+                sawReceiving = std::max(sawReceiving, p.receiving);
+            }
+            if (!host.session->CanStart(reason) && reason.find("receiving the game") != std::string::npos)
+            {
+                sawReceiving = std::max(sawReceiving, 0);
+            }
+            return player.gameReceived && spectator.gameReceived;
+        });
+        double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+        std::printf("  the game (%zu bytes) arrived in %.2f s; the host saw it %s\n", game.size(), seconds,
+                    sawReceiving >= 0 ? "on the way" : "only once it was there");
+        for (Machine* m : {&player, &spectator})
+        {
+            std::vector<uint8_t> received = m->session->TakeReceivedGame();
+            if (!m->gameReceived || received != game || m->gameOffers != 1 || m->gameRefused != 0)
+            {
+                std::printf("  FAIL: [%s] didn't receive the game whole, once (%zu bytes, %d times, %d refused)\n", m->label,
+                            received.size(), m->gameOffers.load(), m->gameRefused.load());
+                return false;
+            }
+            if (!m->session->TakeReceivedGame().empty())
+            {
+                std::printf("  FAIL: [%s] the session kept the game after giving it away\n", m->label);
+                return false;
+            }
+            m->session->SetHasGame(true, info);
+        }
+    }
+    else
+    {
+        player.session->SetHasGame(true, info);
+        spectator.session->SetHasGame(true, info);
+    }
 
     host.session->SetPorts(HostPlayer, 0x1);
     host.session->SetPorts(player.id, 0x4); // port 3
@@ -964,6 +1068,13 @@ static bool run(const Scenario& scenario)
             std::printf("  SYNC MISMATCH on %s\n", m->label);
             ok = false;
         }
+    }
+
+    // guests who have the game play their own: the host sent them nothing
+    if (!scenario.sendGame && (player.gameOffers != 0 || player.gameReceived || spectator.gameOffers != 0 || spectator.gameReceived))
+    {
+        std::printf("  FAIL: the host sent the game to a guest who has it\n");
+        ok = false;
     }
 
     if (ok && scenario.check)
@@ -1625,7 +1736,145 @@ int main()
         scenarios.push_back(s);
     }
 
+    // Only the host has the game: it sends it to the player and the spectator
+    // at once (in memory), they play it, and the game runs as with their own
+    {
+        Scenario s;
+        s.name = "The guests don't have the game: the host sends it, and they play it";
+        s.port = 47140;
+        s.sendGame = true;
+        scenarios.push_back(s);
+    }
+    // the same in Rollback, with a fifth of the input packets lost
+    {
+        Scenario s;
+        s.name = "The host sends the game, then Rollback with 20% of input packets lost";
+        s.port = 47141;
+        s.sendGame = true;
+        s.mode = Mode::Rollback;
+        s.hostLag = 0;
+        s.playerLag = 0;
+        s.inputOf = changing_input;
+        s.dropPercent = 20;
+        scenarios.push_back(s);
+    }
+
     bool ok = true;
+
+    // The MD5 the host's game is checked with: the standard's, over the N64's
+    // byte order (a .v64 or .n64 ROM hashes like its .z64, as in the core)
+    {
+        std::printf("=== MD5\n");
+        auto md5 = [](const std::string& text) {
+            Md5 hash;
+            hash.Update(reinterpret_cast<const uint8_t*>(text.data()), text.size());
+            return hash.Final();
+        };
+        bool right = md5("") == "D41D8CD98F00B204E9800998ECF8427E" && md5("abc") == "900150983CD24FB0D6963F7D28E17F72" &&
+                     md5("The quick brown fox jumps over the lazy dog") == "9E107D9D372BB6826BD81D3542A419D6" &&
+                     md5(std::string(1000, 'x')) == md5(std::string(1000, 'x'));
+        std::vector<uint8_t> z64 = fake_rom(100000, 1), v64 = z64, n64 = z64;
+        for (size_t i = 0; i < z64.size(); i += 4)
+        {
+            std::swap(v64[i], v64[i + 1]);
+            std::swap(v64[i + 2], v64[i + 3]);
+            std::swap(n64[i], n64[i + 3]);
+            std::swap(n64[i + 1], n64[i + 2]);
+        }
+        // (in parts, as the game arrives)
+        RomMd5 parts;
+        for (size_t i = 0; i < v64.size(); i += 32768)
+        {
+            parts.Update(v64.data() + i, std::min<size_t>(32768, v64.size() - i));
+        }
+        bool swapped = rom_md5(v64) == rom_md5(z64) && rom_md5(n64) == rom_md5(z64) && parts.Final() == rom_md5(z64);
+        std::printf("  %s\n", right && swapped ? "PASS" : "FAIL");
+        ok = right && swapped && ok;
+    }
+
+    // Sending the game to two guests at once, with 20 ms of delay each way so
+    // it takes a while: one leaves halfway, and the other still gets all of
+    // it. A game that isn't the one the host named, or too big, isn't used.
+    {
+        std::printf("=== A guest leaves while the host sends the game\n");
+        set_env("RMG_NETPLAY_NEW_DELAY_MS", "20");
+        Machine host{"host"}, leaver{"leaver"}, stayer{"stayer"};
+        for (Machine* m : {&host, &leaver, &stayer})
+        {
+            m->session = std::make_unique<Session>([m](const Event& event) { on_event(*m, event); });
+        }
+        std::vector<uint8_t> game = fake_rom(4 * 1024 * 1024, 7);
+        LocalInfo info{"Host", "v1", "rsp", "gfx", "", ""};
+        std::string error;
+        bool good = host.session->Host(47142, info, "Test Game", rom_md5(game), "", error);
+        host.session->SetGameData(game);
+        info.name = "Leaver";
+        good = good && leaver.session->Join(g_address, 47142, info, error);
+        info.name = "Stayer";
+        good = good && stayer.session->Join(g_address, 47142, info, error);
+        good = good && wait_for(5, [&]() {
+                   return host.session->GetInfo().players.size() == 3 && leaver.session->GetInfo().myId != NoPlayer &&
+                          stayer.session->GetInfo().myId != NoPlayer && !stayer.session->GetInfo().gameMD5.empty() &&
+                          !leaver.session->GetInfo().gameMD5.empty();
+               });
+        uint8_t leaverId = leaver.session->GetInfo().myId;
+        leaver.session->SetHasGame(false, info);
+        stayer.session->SetHasGame(false, info);
+
+        // the leaver leaves once a part of the game is there
+        int leftAt = -1;
+        good = good && wait_for(30, [&]() {
+                   const SessionInfo mine = leaver.session->GetInfo();
+                   const PlayerInfo* me = mine.Find(leaverId);
+                   leftAt = me != nullptr ? me->receiving : -1;
+                   return leftAt >= 20;
+               });
+        bool midway = good && leftAt < 100 && !leaver.gameReceived;
+        leaver.session->Leave();
+        bool forgot = leaver.session->TakeReceivedGame().empty();
+        bool gone = wait_for(10, [&]() { return host.session->GetInfo().players.size() == 2; });
+
+        // the stayer gets all of it
+        bool arrived = wait_for(60, [&]() { return stayer.gameReceived.load(); });
+        std::vector<uint8_t> received = stayer.session->TakeReceivedGame();
+        bool whole = arrived && received == game && stayer.gameOffers == 1 && stayer.gameRefused == 0;
+        stayer.session->SetHasGame(true, info);
+        std::string reason;
+        bool canStart = wait_for(5, [&]() { return host.session->CanStart(reason); });
+        std::printf("  the leaver left at %d%%%s; the stayer got %zu of %zu bytes%s\n", leftAt, midway ? "" : " (not midway)",
+                    received.size(), game.size(), canStart ? ", and the game can start" : (", but: " + reason).c_str());
+        good = good && midway && forgot && gone && whole && canStart;
+        stayer.session->Leave();
+        host.session->Leave();
+        set_env("RMG_NETPLAY_NEW_DELAY_MS", nullptr);
+
+        // a game whose MD5 isn't the one the host named is refused
+        Machine host2{"host"}, guest{"guest"};
+        for (Machine* m : {&host2, &guest})
+        {
+            m->session = std::make_unique<Session>([m](const Event& event) { on_event(*m, event); });
+        }
+        info.name = "Host";
+        bool refused = host2.session->Host(47143, info, "Test Game", "0123456789ABCDEF0123456789ABCDEF", "", error);
+        host2.session->SetGameData(fake_rom(100000, 3));
+        info.name = "Guest";
+        refused = refused && guest.session->Join(g_address, 47143, info, error) &&
+                  wait_for(5, [&]() { return !guest.session->GetInfo().gameMD5.empty(); });
+        guest.session->SetHasGame(false, info);
+        refused = refused && wait_for(10, [&]() { return guest.gameRefused != 0; }) && !guest.gameReceived &&
+                  guest.session->TakeReceivedGame().empty();
+        // and one too big isn't sent
+        host2.session->SetGameData(std::vector<uint8_t>(MaxGameBytes + 1));
+        bool tooBig = host2.session->GetInfo().gameSize == 0;
+        std::printf("  a damaged game %s; one too big %s\n", refused ? "was refused" : "WASN'T REFUSED",
+                    tooBig ? "isn't sent" : "IS SENT");
+        guest.session->Leave();
+        host2.session->Leave();
+
+        good = good && refused && tooBig;
+        std::printf("  %s\n", good ? "PASS" : "FAIL");
+        ok = good && ok;
+    }
 
     // Rollback isn't available with an execution plugin that can't save its state
     {

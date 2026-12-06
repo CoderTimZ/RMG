@@ -164,7 +164,7 @@ bool Transport::Listen(uint16_t port, int maxPeers, Handlers handlers, std::stri
     address.host = ENET_HOST_ANY;
     address.port = port;
 
-    ENetHost* host = enet_host_create(&address, static_cast<size_t>(maxPeers), 2, 0, 0);
+    ENetHost* host = enet_host_create(&address, static_cast<size_t>(maxPeers), static_cast<size_t>(Channel::Count), 0, 0);
     if (host == nullptr)
     {
         enet_release();
@@ -191,7 +191,7 @@ bool Transport::Connect(const std::string& address, uint16_t port, Handlers hand
         return false;
     }
 
-    ENetHost* host = enet_host_create(nullptr, 1, 2, 0, 0);
+    ENetHost* host = enet_host_create(nullptr, 1, static_cast<size_t>(Channel::Count), 0, 0);
     if (host == nullptr)
     {
         enet_release();
@@ -227,7 +227,7 @@ bool Transport::ConnectNextCandidate(void)
         ENetAddress address = this->candidates.front();
         this->candidates.erase(this->candidates.begin());
 
-        ENetPeer* peer = enet_host_connect(this->host, &address, 2, 0);
+        ENetPeer* peer = enet_host_connect(this->host, &address, static_cast<size_t>(Channel::Count), 0);
         if (peer != nullptr)
         {
             configure_connecting_peer(peer);
@@ -353,6 +353,33 @@ void Transport::Send(PeerId id, Channel channel, const std::vector<uint8_t>& dat
     this->SendNow(id, channel, data);
 }
 
+size_t Transport::GetUnsentReliableBytes(PeerId id)
+{
+    std::lock_guard<std::recursive_mutex> lock(this->mutex);
+
+    size_t bytes = 0;
+    // (with the test delay, messages not handed to ENet yet)
+    for (const DelayedMessage& message : this->delayed)
+    {
+        if (message.peer == id && message.channel != Channel::Input)
+        {
+            bytes += message.data.size();
+        }
+    }
+
+    ENetPeer* peer = this->GetPeer(id);
+    if (peer == nullptr || peer->state != ENET_PEER_STATE_CONNECTED)
+    {
+        return bytes;
+    }
+    for (ENetListIterator it = enet_list_begin(&peer->outgoingSendReliableCommands);
+         it != enet_list_end(&peer->outgoingSendReliableCommands); it = enet_list_next(it))
+    {
+        bytes += reinterpret_cast<ENetOutgoingCommand*>(it)->fragmentLength;
+    }
+    return bytes;
+}
+
 void Transport::SendDelayed(void)
 {
     std::lock_guard<std::recursive_mutex> lock(this->mutex);
@@ -377,8 +404,8 @@ void Transport::SendNow(PeerId id, Channel channel, const std::vector<uint8_t>& 
     // (an input packet bigger than the MTU, which the session avoids, would
     // be split into unreliable parts too, rather than reliable ones that hold
     // up the control channel)
-    enet_uint32 flags = (channel == Channel::Control) ? ENET_PACKET_FLAG_RELIABLE
-                                                      : (ENET_PACKET_FLAG_UNSEQUENCED | ENET_PACKET_FLAG_UNRELIABLE_FRAGMENT);
+    enet_uint32 flags = (channel != Channel::Input) ? ENET_PACKET_FLAG_RELIABLE
+                                                    : (ENET_PACKET_FLAG_UNSEQUENCED | ENET_PACKET_FLAG_UNRELIABLE_FRAGMENT);
     ENetPacket* packet = enet_packet_create(data.data(), data.size(), flags);
     if (packet == nullptr)
     {

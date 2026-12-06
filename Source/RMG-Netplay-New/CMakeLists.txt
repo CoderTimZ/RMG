@@ -65,6 +65,7 @@ add_library(RMG-Netplay-New STATIC
     Transport.cpp
     Session.cpp
     Nat.cpp
+    Md5.cpp
 )
 
 set_target_properties(RMG-Netplay-New PROPERTIES
@@ -78,6 +79,11 @@ target_include_directories(RMG-Netplay-New PUBLIC
 )
 
 target_link_libraries(RMG-Netplay-New PUBLIC enet PRIVATE miniupnpc natpmp)
+
+# zlib (which RMG-Core's minizip needs anyway): the game the host sends to
+# guests who don't have it goes compressed
+find_package(ZLIB REQUIRED)
+target_link_libraries(RMG-Netplay-New PRIVATE ZLIB::ZLIB)
 
 find_package(Threads REQUIRED)
 target_link_libraries(RMG-Netplay-New PUBLIC Threads::Threads)

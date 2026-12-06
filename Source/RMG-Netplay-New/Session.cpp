@@ -11,11 +11,14 @@
 
 #include <RMG-Core/m64p/api/m64p_plugin.h>
 
+#include <zlib.h>
+
 #include <algorithm>
 #include <cctype>
 #include <chrono>
 #include <climits>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <ctime>
 
@@ -88,6 +91,15 @@ enum MessageType : uint8_t
     // anywhere. pacing is 1 for the host's speed factor and speed limiter
     // (see SendPacingLocked), 0 for an execution plugin's message.
     MsgMessageBody,
+    // host -> guest, game channel: u32 sending, string MD5, u32 size, u32 part
+    // size; the host starts sending the game, which the guest doesn't have
+    // (a new sending replaces an earlier one)
+    MsgGameInfo,
+    // host -> guest, game channel: u32 sending, u32 part, u8 compressed, bytes
+    // data; the game's parts, in order
+    MsgGamePart,
+    // guest -> host: u32 sending, u32 parts that arrived
+    MsgGameAck,
 };
 
 // The top bit of a frame's event on the stream's first port: the host asks
@@ -118,6 +130,15 @@ constexpr uint32_t MaxFramesPerMessage = 64;
 // messages, or lose the whole message with any part). A frame of each of the
 // 4 streams with the most messages, and the rest of the message, take less.
 constexpr size_t MaxFramesBytes = 1200;
+
+// The game goes to a guest who doesn't have it in parts of this many bytes
+// (each compressed on its own), as fast as the link takes them: ENet's window
+// and its packet throttle decide how much is on the way, and the session
+// keeps only GameQueuedBytes waiting behind that, so its other messages to
+// the guest, which queue up behind the parts, wait for little more than what
+// is already on the way (and ENet sends input packets past them).
+constexpr uint32_t GamePartBytes   = 32 * 1024;
+constexpr size_t   GameQueuedBytes = 2 * GamePartBytes;
 
 // resend unacknowledged frames this often while a game runs
 constexpr uint64_t ResendIntervalMs = 15;
@@ -167,6 +188,25 @@ constexpr uint32_t CoreTogetherFrames = 120;
 constexpr uint32_t MaxPartsLogged = 8;
 // MsgDesync's third field when the others are only to log their hash parts
 constexpr uint8_t DesyncLogOnly = 2;
+
+uint32_t game_parts(size_t size)
+{
+    return static_cast<uint32_t>((size + GamePartBytes - 1) / GamePartBytes);
+}
+
+bool same_md5(const std::string& a, const std::string& b)
+{
+    return !a.empty() && a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin(), [](char x, char y) {
+               return std::toupper(static_cast<unsigned char>(x)) == std::toupper(static_cast<unsigned char>(y));
+           });
+}
+
+std::string megabytes(size_t size)
+{
+    char text[32];
+    std::snprintf(text, sizeof(text), "%.1f MB", static_cast<double>(size) / (1024 * 1024));
+    return text;
+}
 
 uint64_t now_ms(void)
 {
@@ -331,6 +371,16 @@ void Session::Leave(void)
     // closing joins the network thread, so the mutex can't be held here
     this->transport.Close();
 
+    // the game's bytes, sent or received, only last as long as the session
+    {
+        std::lock_guard<std::mutex> lock(this->mutex);
+        std::vector<uint8_t>().swap(this->gameData);
+        std::vector<GamePart>().swap(this->gameParts);
+        this->uploads.clear();
+        this->download = Download();
+        std::vector<uint8_t>().swap(this->receivedGame);
+    }
+
     // the router stops forwarding the port, in the background: a thread that's
     // still mapping removes it when it's done, otherwise a new one does
     std::shared_ptr<PortMappingLink> link = std::move(this->portMapping);
@@ -423,7 +473,53 @@ SessionInfo Session::GetInfo(void)
             info.inputBy[player] = stream.authority;
         }
     }
+    // (a guest knows how much of the game it has before the host does)
+    if (!info.isHost && this->download.active)
+    {
+        for (PlayerInfo& player : info.players)
+        {
+            if (player.id == info.myId)
+            {
+                player.receiving = std::max(this->download.percent, 0);
+            }
+        }
+    }
     return info;
+}
+
+void Session::SetGameData(std::vector<uint8_t> data)
+{
+    std::vector<Event> events;
+    {
+        std::lock_guard<std::mutex> lock(this->mutex);
+        if (!this->info.isHost || this->ended)
+        {
+            return;
+        }
+
+        this->gameData = data.size() <= MaxGameBytes ? std::move(data) : std::vector<uint8_t>();
+        this->gameParts.assign(game_parts(this->gameData.size()), GamePart());
+        this->info.gameSize = static_cast<uint32_t>(this->gameData.size());
+
+        // the guests who are waiting for the game get these from the start
+        this->uploads.clear();
+        for (PlayerInfo& player : this->info.players)
+        {
+            player.receiving = -1;
+        }
+        for (uint8_t player : this->lackingGame)
+        {
+            this->StartUploadLocked(player, events);
+        }
+        this->BroadcastLocked(this->BuildStateLocked());
+    }
+    this->Emit(events);
+}
+
+std::vector<uint8_t> Session::TakeReceivedGame(void)
+{
+    std::lock_guard<std::mutex> lock(this->mutex);
+    return std::move(this->receivedGame);
 }
 
 void Session::SetHasGame(bool hasGame, const LocalInfo& plugins)
@@ -432,6 +528,12 @@ void Session::SetHasGame(bool hasGame, const LocalInfo& plugins)
     if (this->info.isHost || this->hostPeer == InvalidPeer)
     {
         return;
+    }
+
+    this->hasGameHere = hasGame;
+    if (hasGame)
+    {
+        this->download = Download();
     }
 
     PacketWriter message;
@@ -740,7 +842,7 @@ bool Session::CanStart(std::string& reason)
         anyPorts = anyPorts || player.ports != 0;
         if (!player.hasGame)
         {
-            reason = player.name + " doesn't have the game";
+            reason = player.name + (player.receiving >= 0 ? " is still receiving the game" : " doesn't have the game");
             return false;
         }
         if (player.version != host->version)
@@ -976,6 +1078,9 @@ void Session::OnDisconnected(PeerId peer)
             this->playerPeers.erase(player);
             this->acks.erase(player);
             this->lastFramesSent.erase(peer);
+            // (sending them the game stops)
+            this->uploads.erase(player);
+            this->lackingGame.erase(player);
 
             if (this->info.authorityPlayer == player)
             {
@@ -1168,9 +1273,40 @@ void Session::HandleHostMessage(PeerId peer, uint8_t type, PacketReader& reader,
         player->gfxPlugin       = reader.String();
         player->executionPlugin = reader.String();
         player->rollbackProblem = reader.String();
+        // a guest who doesn't have the game gets it now (once)
+        if (player->hasGame)
+        {
+            this->lackingGame.erase(playerId);
+            this->uploads.erase(playerId);
+            player->receiving = -1;
+        }
+        else if (this->lackingGame.insert(playerId).second)
+        {
+            this->StartUploadLocked(playerId, events);
+        }
         this->BroadcastLocked(this->BuildStateLocked());
         events.push_back({EventType::StateChanged, "", {}});
         break;
+
+    case MsgGameAck:
+    {
+        uint32_t id    = reader.U32();
+        uint32_t count = reader.U32();
+        auto it = this->uploads.find(playerId);
+        if (it == this->uploads.end() || it->second.id != id || count <= it->second.acked || count > it->second.sent)
+        {
+            break;
+        }
+        it->second.acked = count;
+        uint32_t parts = static_cast<uint32_t>(this->gameParts.size());
+        player->receiving = static_cast<int>(static_cast<uint64_t>(count) * 100 / parts);
+        if (count == parts)
+        {
+            events.push_back({EventType::Message, "Sent the game to " + player->name, {}});
+        }
+        this->SendGamePartsLocked();
+        break;
+    }
 
     case MsgPortInfo:
     {
@@ -1315,6 +1451,7 @@ void Session::HandleGuestMessage(uint8_t type, PacketReader& reader, std::vector
         state.myId            = this->info.myId;
         state.gameName        = reader.String();
         state.gameMD5         = reader.String();
+        state.gameSize        = reader.U32();
         state.playing         = reader.U8() != 0;
         state.mode            = static_cast<Mode>(reader.U8());
         state.authorityPlayer = reader.U8();
@@ -1329,6 +1466,8 @@ void Session::HandleGuestMessage(uint8_t type, PacketReader& reader, std::vector
             player.lag             = reader.U8();
             player.ping            = reader.U16();
             player.hasGame         = reader.U8() != 0;
+            uint8_t receiving      = reader.U8();
+            player.receiving       = receiving <= 100 ? receiving : -1;
             player.version         = reader.String();
             player.rspPlugin       = reader.String();
             player.gfxPlugin       = reader.String();
@@ -1500,6 +1639,41 @@ void Session::HandleGuestMessage(uint8_t type, PacketReader& reader, std::vector
         }
         break;
     }
+
+    case MsgGameInfo:
+    {
+        uint32_t id      = reader.U32();
+        std::string md5  = reader.String();
+        uint32_t size    = reader.U32();
+        uint32_t partSize = reader.U32();
+        // only the session's game, of an N64 game's size, when this machine
+        // doesn't have it
+        if (this->hasGameHere)
+        {
+            break;
+        }
+        this->download = Download();
+        std::vector<uint8_t>().swap(this->receivedGame);
+        if (!same_md5(md5, this->info.gameMD5) || size == 0 || size > MaxGameBytes || partSize != GamePartBytes)
+        {
+            events.push_back({EventType::Message, "Refused the game the host sent: it isn't the session's game, or too big", {}});
+            break;
+        }
+        this->download.active = true;
+        this->download.id     = id;
+        this->download.md5    = md5;
+        this->download.size   = size;
+        this->download.parts  = game_parts(size);
+        this->download.data.reserve(size);
+        this->download.hash   = std::make_unique<RomMd5>();
+        events.push_back({EventType::Message, "Receiving the game from the host (" + megabytes(size) + ")", {}});
+        events.push_back({EventType::StateChanged, "", {}});
+        break;
+    }
+
+    case MsgGamePart:
+        this->HandleGamePart(reader, events);
+        break;
 
     case MsgDesync:
     {
@@ -1948,6 +2122,8 @@ void Session::OnTick(void)
             this->EnforceModeLocked(false);
         }
 
+        this->SendGamePartsLocked();
+
         // keep the router forwarding the port
         if (this->portMapping && !this->portMapping->running && this->info.portMapping == SessionInfo::PortMapping::Mapped &&
             now - this->lastPortMapping >= PortMappingRenewMs)
@@ -1990,6 +2166,159 @@ void Session::OnTick(void)
 }
 
 //
+// Sending the game to guests who don't have it
+//
+
+void Session::StartUploadLocked(uint8_t player, std::vector<Event>& events)
+{
+    PlayerInfo* target = this->FindPlayerLocked(player);
+    if (this->gameData.empty() || target == nullptr || this->playerPeers.count(player) == 0)
+    {
+        return;
+    }
+
+    Upload& upload = this->uploads[player];
+    upload    = Upload();
+    upload.id = this->nextUpload++;
+    target->receiving = 0;
+
+    PacketWriter message;
+    message.U8(MsgGameInfo)
+        .U32(upload.id)
+        .String(this->info.gameMD5)
+        .U32(static_cast<uint32_t>(this->gameData.size()))
+        .U32(GamePartBytes);
+    this->SendToPlayerLocked(player, Channel::Game, message.Data());
+    events.push_back({EventType::Message, "Sending the game to " + target->name + " (" + megabytes(this->gameData.size()) + ")", {}});
+
+    this->SendGamePartsLocked();
+}
+
+void Session::SendGamePartsLocked(void)
+{
+    const uint32_t parts = static_cast<uint32_t>(this->gameParts.size());
+    for (auto& [player, upload] : this->uploads)
+    {
+        auto peer = this->playerPeers.find(player);
+        if (peer == this->playerPeers.end())
+        {
+            continue;
+        }
+        while (upload.sent < parts && this->transport.GetUnsentReliableBytes(peer->second) < GameQueuedBytes)
+        {
+            GamePart& part = this->gameParts[upload.sent];
+            if (!part.ready)
+            {
+                size_t offset = static_cast<size_t>(upload.sent) * GamePartBytes;
+                size_t size   = std::min<size_t>(GamePartBytes, this->gameData.size() - offset);
+                const uint8_t* bytes = this->gameData.data() + offset;
+
+                uLongf length = compressBound(static_cast<uLong>(size));
+                part.bytes.resize(length);
+                part.compressed = compress2(part.bytes.data(), &length, bytes, static_cast<uLong>(size), Z_DEFAULT_COMPRESSION) == Z_OK &&
+                                  length < size;
+                if (part.compressed)
+                {
+                    part.bytes.resize(length);
+                }
+                else
+                {
+                    part.bytes.assign(bytes, bytes + size);
+                }
+                part.bytes.shrink_to_fit();
+                part.ready = true;
+            }
+
+            PacketWriter message;
+            message.U8(MsgGamePart).U32(upload.id).U32(upload.sent).U8(part.compressed ? 1 : 0).Bytes(part.bytes);
+            this->SendToPlayerLocked(player, Channel::Game, message.Data());
+            upload.sent++;
+        }
+    }
+}
+
+void Session::HandleGamePart(PacketReader& reader, std::vector<Event>& events)
+{
+    uint32_t id     = reader.U32();
+    uint32_t index  = reader.U32();
+    bool compressed = reader.U8() != 0;
+    std::vector<uint8_t> bytes = reader.Bytes();
+
+    Download& download = this->download;
+    if (!download.active || id != download.id)
+    {
+        return;
+    }
+    // (the channel is reliable and ordered)
+    if (index != download.received || index >= download.parts)
+    {
+        this->DropDownloadLocked("its parts arrived out of order", events);
+        return;
+    }
+
+    size_t offset   = static_cast<size_t>(index) * GamePartBytes;
+    size_t expected = std::min<size_t>(GamePartBytes, download.size - offset);
+    download.data.resize(offset + expected);
+    uint8_t* part = download.data.data() + offset;
+    if (compressed)
+    {
+        uLongf length = static_cast<uLongf>(expected);
+        if (bytes.size() > compressBound(GamePartBytes) ||
+            uncompress(part, &length, bytes.data(), static_cast<uLong>(bytes.size())) != Z_OK || length != expected)
+        {
+            this->DropDownloadLocked("it arrived damaged", events);
+            return;
+        }
+    }
+    else
+    {
+        if (bytes.size() != expected)
+        {
+            this->DropDownloadLocked("it arrived damaged", events);
+            return;
+        }
+        std::memcpy(part, bytes.data(), expected);
+    }
+    download.hash->Update(part, expected);
+    download.received++;
+
+    PacketWriter ack;
+    ack.U8(MsgGameAck).U32(id).U32(download.received);
+    this->transport.Send(this->hostPeer, Channel::Control, ack.Data());
+
+    int percent = static_cast<int>(static_cast<uint64_t>(download.received) * 100 / download.parts);
+    if (percent != download.percent)
+    {
+        download.percent = percent;
+        events.push_back({EventType::StateChanged, "", {}});
+    }
+
+    if (download.received < download.parts)
+    {
+        return;
+    }
+
+    // the game is whole: it's the session's game only if its MD5 is
+    if (!same_md5(download.hash->Final(), download.md5))
+    {
+        this->DropDownloadLocked("its MD5 isn't the game's", events);
+        return;
+    }
+    size_t size = download.size;
+    this->receivedGame = std::move(download.data);
+    this->download = Download();
+    events.push_back({EventType::GameReceived, megabytes(size), {}});
+    events.push_back({EventType::StateChanged, "", {}});
+}
+
+void Session::DropDownloadLocked(const std::string& why, std::vector<Event>& events)
+{
+    this->download = Download();
+    events.push_back({EventType::Message, "Couldn't use the game the host sent: " + why, {}});
+    events.push_back({EventType::StateChanged, "", {}});
+}
+
+//
 // Helpers
 //
 
@@ -2016,6 +2345,7 @@ std::vector<uint8_t> Session::BuildStateLocked(void)
     message.U8(MsgState)
         .String(this->info.gameName)
         .String(this->info.gameMD5)
+        .U32(this->info.gameSize)
         .U8(this->info.playing ? 1 : 0)
         .U8(static_cast<uint8_t>(this->info.mode))
         .U8(this->info.authorityPlayer)
@@ -2029,6 +2359,7 @@ std::vector<uint8_t> Session::BuildStateLocked(void)
             .U8(player.lag)
             .U16(player.ping)
             .U8(player.hasGame ? 1 : 0)
+            .U8(player.receiving >= 0 ? static_cast<uint8_t>(player.receiving) : 0xFF)
             .String(player.version)
             .String(player.rspPlugin)
             .String(player.gfxPlugin)

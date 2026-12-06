@@ -11,6 +11,8 @@
 #define CORE_ROM_HPP
 
 #include <filesystem>
+#include <cstdint>
+#include <vector>
 
 enum class CoreRomType
 {
@@ -20,6 +22,11 @@ enum class CoreRomType
 
 // opens the given file as ROM
 bool CoreOpenRom(std::filesystem::path file);
+
+// (the new netplay) a cartridge ROM that's only in memory, as the core opens
+// it: from now on CoreOpenRom opens it when it's given this name instead of
+// a file (nothing is read or written); an empty name lets go of it
+void CoreSetMemoryRom(std::filesystem::path name, std::vector<uint8_t> data);
 
 // returns whether core has a ROM opened
 bool CoreHasRomOpen(void);

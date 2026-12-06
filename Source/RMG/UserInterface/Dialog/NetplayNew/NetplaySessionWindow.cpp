@@ -12,10 +12,14 @@
 #include "Utilities/QtMessageBox.hpp"
 #include "LogFile.hpp"
 
+#include <RMG-Core/Archive.hpp>
 #include <RMG-Core/CachedRomHeaderAndSettings.hpp>
 #include <RMG-Core/Cheats.hpp>
+#include <RMG-Core/Emulation.hpp>
+#include <RMG-Core/File.hpp>
 #include <RMG-Core/NetplayNew.hpp>
 #include <RMG-Core/Plugins.hpp>
+#include <RMG-Core/Rom.hpp>
 #include <RMG-Core/Settings.hpp>
 #include <RMG-Core/Version.hpp>
 #include <RMG-Netplay-New/Packet.hpp>
@@ -25,6 +29,7 @@
 #include <QCheckBox>
 #include <QCloseEvent>
 #include <QDateTime>
+#include <QFileInfo>
 #include <QHBoxLayout>
 #include <QHeaderView>
 #include <QHostAddress>
@@ -34,6 +39,7 @@
 #include <QNetworkReply>
 #include <QNetworkRequest>
 #include <QPointer>
+#include <QRegularExpression>
 #include <QSignalBlocker>
 #include <QStandardItemModel>
 #include <QTimer>
@@ -168,6 +174,38 @@ bool deserialize_cheats(const std::vector<uint8_t>& data, std::vector<CoreCheat>
         return false;
     }
 }
+
+//
+// The game goes to guests who don't have it as the core opens it: a zip's or
+// 7z's ROM unpacked (like CoreOpenRom does)
+//
+
+bool read_game(QString romFile, std::vector<uint8_t>& data)
+{
+    std::filesystem::path file = romFile.toStdU32String();
+    std::vector<char> buffer;
+    const QString extension = QFileInfo(romFile).suffix().toLower();
+    if (extension == "zip" || extension == "7z")
+    {
+        std::filesystem::path extractedFile;
+        bool isDisk = false;
+        if (!CoreReadArchiveFile(file, extractedFile, isDisk, buffer) || isDisk)
+        {
+            return false;
+        }
+    }
+    else if (!CoreReadFile(file, buffer))
+    {
+        return false;
+    }
+
+    if (buffer.empty() || buffer.size() > NetplayNew::MaxGameBytes)
+    {
+        return false;
+    }
+    data.assign(buffer.begin(), buffer.end());
+    return true;
+}
 } // namespace
 
 NetplaySessionWindow::NetplaySessionWindow(QWidget* parent, const QMap<QString, CoreRomSettings>& roms)
@@ -287,9 +325,29 @@ NetplaySessionWindow::~NetplaySessionWindow(void)
 
     // leaving joins the network thread, so no event arrives after this
     this->session->Leave();
+
+    // the game the host sent goes too (no game runs by now)
+    if (!this->memoryRomFile.isEmpty())
+    {
+        CoreSetMemoryRom({}, {});
+    }
 }
 
 NetplayNew::LocalInfo NetplaySessionWindow::localInfo(QString nickname, QString romFile)
+{
+    if (romFile.isEmpty() || !this->roms.contains(romFile))
+    {
+        return this->localInfo(nickname, nullptr, nullptr);
+    }
+
+    const CoreRomSettings romSettings = this->roms.value(romFile);
+    CoreRomHeader romHeader;
+    bool hasHeader = CoreGetCachedRomHeaderAndSettings(romFile.toStdU32String(), nullptr, &romHeader, nullptr, nullptr);
+    return this->localInfo(nickname, &romSettings, hasHeader ? &romHeader : nullptr);
+}
+
+NetplayNew::LocalInfo NetplaySessionWindow::localInfo(QString nickname, const CoreRomSettings* romSettingsOrNull,
+                                                      const CoreRomHeader* romHeaderOrNull)
 {
     NetplayNew::LocalInfo info;
     info.name            = nickname.toStdString();
@@ -299,15 +357,13 @@ NetplayNew::LocalInfo NetplaySessionWindow::localInfo(QString nickname, QString 
     info.executionPlugin = CoreSettingsGetStringValue(SettingsID::Core_EXECUTION_Plugin);
 
     // a game can override the plugins
-    if (!romFile.isEmpty() && this->roms.contains(romFile))
+    if (romSettingsOrNull != nullptr)
     {
-        const CoreRomSettings romSettings = this->roms.value(romFile);
+        const CoreRomSettings& romSettings = *romSettingsOrNull;
         const std::string section = CoreGetRomSettingsSection(romSettings);
         // the execution plugin has a section of its own (per region, or per ROM)
-        CoreRomHeader romHeader;
         const std::string executionSection =
-            CoreGetCachedRomHeaderAndSettings(romFile.toStdU32String(), nullptr, &romHeader, nullptr, nullptr) ?
-                CoreGetRomExecutionPluginSection(romHeader, romSettings) : romSettings.MD5;
+            romHeaderOrNull != nullptr ? CoreGetRomExecutionPluginSection(*romHeaderOrNull, romSettings) : romSettings.MD5;
         auto override_with = [&](SettingsID id, const std::string& fromSection, std::string& plugin) {
             std::string value = CoreSettingsGetStringValue(id, fromSection);
             if (!value.empty())
@@ -380,6 +436,17 @@ bool NetplaySessionWindow::Host(QString nickname, QString romFile, QString gameN
     }
 
     this->log("Hosting " + gameName + " on UDP port " + QString::number(port));
+
+    // players who don't have the game get it from this computer
+    std::vector<uint8_t> game;
+    if (read_game(romFile, game))
+    {
+        this->session->SetGameData(std::move(game));
+    }
+    else
+    {
+        this->log("Couldn't read the game, so players who don't have it can't get it from you");
+    }
     if (this->session->GetInfo().mode == NetplayNew::Mode::Golf)
     {
         this->log("This is a golf game, so the session starts in Golf mode");
@@ -476,6 +543,11 @@ void NetplaySessionWindow::handleEvent(const NetplayNew::Event& event)
     {
         NetplayNew::SessionInfo info = this->session->GetInfo();
         QString file = info.isHost ? this->romFile : this->findRom(QString::fromStdString(info.gameMD5));
+        if (file.isEmpty())
+        {
+            // (the game the host sent, see useReceivedGame)
+            file = this->memoryRomFile;
+        }
 
         std::vector<CoreCheat> cheats;
         if (file.isEmpty() || !deserialize_cheats(event.cheats, cheats))
@@ -545,6 +617,10 @@ void NetplaySessionWindow::handleEvent(const NetplayNew::Event& event)
 
     case NetplayNew::EventType::Log:
         this->log(text);
+        break;
+
+    case NetplayNew::EventType::GameReceived:
+        this->useReceivedGame(text);
         break;
 
     case NetplayNew::EventType::Ended:
@@ -651,8 +727,9 @@ void NetplaySessionWindow::refresh(void)
         this->sentHasGame = true;
         if (!hasGame)
         {
-            this->log("You don't have " + QString::fromStdString(info.gameName) +
-                      " in your ROM browser, so you can't play this session");
+            this->log("You don't have " + QString::fromStdString(info.gameName) + " in your ROM browser" +
+                      (info.gameSize > 0 ? QString(", so the host is sending it to you")
+                                         : QString(", so you can't play this session")));
         }
     }
 
@@ -771,10 +848,16 @@ void NetplaySessionWindow::refresh(void)
             statusTip = "This player's game drifted apart from the host's: what happens on their screen no longer "
                         "matches. Different plugins or settings are the usual cause.";
         }
+        else if (!player.hasGame && player.receiving >= 0)
+        {
+            status = QString("Receiving the game: %1%").arg(player.receiving);
+            statusTip = "The host is sending the game to this player for this session.";
+        }
         else if (!player.hasGame)
         {
             status = "✗ Doesn't have the game";
-            statusTip = "The game has to be in this player's ROM browser, with the same MD5 as the host's.";
+            statusTip = "The game has to be in this player's ROM browser, with the same MD5 as the host's,\n"
+                        "or the host sends it to them.";
         }
         else if (host != nullptr && player.version != host->version)
         {
@@ -974,6 +1057,43 @@ QString NetplaySessionWindow::findRom(QString md5)
         }
     }
     return QString();
+}
+
+void NetplaySessionWindow::useReceivedGame(QString size)
+{
+    std::vector<uint8_t> game = this->session->TakeReceivedGame();
+    if (game.empty() || CoreIsEmulationRunning())
+    {
+        return;
+    }
+
+    // the core opens it from memory under a name that's no file (the window
+    // title shows it for a game the core doesn't know)
+    QString name = QString::fromStdString(this->session->GetInfo().gameName);
+    name.replace(QRegularExpression("[/\\\\:]"), "-");
+    name += " (from the host)";
+    const std::filesystem::path path = name.toStdU32String();
+    CoreSetMemoryRom(path, std::move(game));
+    this->memoryRomFile = name;
+
+    // the plugins this computer would play it with (a game can override
+    // them), from its header and settings, as for a game in the ROM browser
+    CoreRomHeader romHeader;
+    CoreRomSettings romSettings;
+    bool opened = CoreOpenRom(path);
+    bool known  = opened && CoreGetCurrentRomHeader(romHeader) && CoreGetCurrentRomSettings(romSettings);
+    if (opened)
+    {
+        CoreCloseRom();
+    }
+    if (!known)
+    {
+        this->log("Couldn't read the game's settings, so it's played with your usual plugins");
+    }
+
+    this->session->SetHasGame(true, known ? this->localInfo(this->nickname, &romSettings, &romHeader)
+                                          : this->localInfo(this->nickname, nullptr, nullptr));
+    this->log("Received the game (" + size + ")");
 }
 
 void NetplaySessionWindow::leave(void)

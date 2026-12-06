@@ -329,7 +329,10 @@ extern "C" {
         ENET_PROTOCOL_MAXIMUM_MTU             = 4096,
         ENET_PROTOCOL_MAXIMUM_PACKET_COMMANDS = 32,
         ENET_PROTOCOL_MINIMUM_WINDOW_SIZE     = 4096,
-        ENET_PROTOCOL_MAXIMUM_WINDOW_SIZE     = 65536,
+        /* (RMG: raised from 64 KB, which capped a reliable transfer, such as a
+         * netplay guest receiving the game, at 64 KB per round trip; ENet's
+         * packet throttle still scales the window down when the link backs up) */
+        ENET_PROTOCOL_MAXIMUM_WINDOW_SIZE     = 1024 * 1024,
         ENET_PROTOCOL_MINIMUM_CHANNEL_COUNT   = 1,
         ENET_PROTOCOL_MAXIMUM_CHANNEL_COUNT   = 255,
 #ifdef ENET_USE_MORE_PEERS

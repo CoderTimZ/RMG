@@ -10,6 +10,7 @@
 #ifndef RMG_NETPLAY_NEW_SESSION_HPP
 #define RMG_NETPLAY_NEW_SESSION_HPP
 
+#include "Md5.hpp"
 #include "Nat.hpp"
 #include "Packet.hpp"
 #include "Transport.hpp"
@@ -32,12 +33,15 @@
 namespace NetplayNew
 {
 // bump whenever messages change; machines with different versions can't play together
-constexpr uint32_t ProtocolVersion = 13;
+constexpr uint32_t ProtocolVersion = 14;
 constexpr uint16_t DefaultPort     = 6420;
 // players and spectators, including the host
 constexpr int MaxPlayers = 8;
 constexpr uint8_t NoPlayer = 0xFF;
 constexpr uint8_t HostPlayer = 0;
+// the biggest game the host sends to a guest who doesn't have it (the
+// biggest N64 cartridge); a bigger one isn't sent, or accepted
+constexpr uint32_t MaxGameBytes = 64 * 1024 * 1024;
 
 // Who writes each player's input frames
 enum class Mode : uint8_t
@@ -91,8 +95,12 @@ struct PlayerInfo
     uint8_t lag = 0;
     // round trip time to the host in milliseconds
     uint16_t ping = 0;
-    // whether this player has the session's game
+    // whether this player has the session's game (in their ROM browser, or
+    // received from the host)
     bool hasGame = false;
+    // while the host sends this player the game: how much of it they have,
+    // in percent; -1 otherwise
+    int receiving = -1;
     std::string version;
     std::string rspPlugin;
     std::string gfxPlugin;
@@ -124,6 +132,9 @@ struct SessionInfo
     uint8_t myId   = NoPlayer;
     std::string gameName;
     std::string gameMD5;
+    // the size of the game the host sends to players who don't have it, in
+    // bytes (0: it can't send it)
+    uint32_t gameSize = 0;
     // whether a game is being played
     bool playing = false;
     std::vector<PlayerInfo> players;
@@ -222,6 +233,9 @@ enum class EventType
     Message,
     // something for the log only (desync diagnostics)
     Log,
+    // (guest) the game the host sent arrived, and its MD5 is the session's
+    // game's; TakeReceivedGame has it
+    GameReceived,
     // the session is over; text says why
     Ended,
 };
@@ -278,6 +292,15 @@ class Session
     // guest: tells the host whether this machine has the session's game, and
     // which plugins it would play it with (a game can override the plugins)
     void SetHasGame(bool hasGame, const LocalInfo& plugins);
+
+    // host: the game's bytes, as the core opens them (a zip's or 7z's ROM
+    // unpacked), which it sends to the guests who say they don't have the
+    // game (see SetHasGame), now and whenever one says so later; at most
+    // MaxGameBytes. Setting them again sends the new ones from the start.
+    void SetGameData(std::vector<uint8_t> data);
+    // guest: the game the host sent, once it has arrived (see
+    // EventType::GameReceived); the session lets go of it. Empty if none.
+    std::vector<uint8_t> TakeReceivedGame(void);
 
     // host: assigns N64 ports (a bitmask) to a player, taking them from anyone else
     void SetPorts(uint8_t player, uint8_t ports);
@@ -441,6 +464,48 @@ class Session
     std::shared_ptr<PortMappingLink> portMapping;
     uint64_t lastPortMapping = 0;
 
+    // sending the game to guests who don't have it. On the host: its bytes,
+    // their parts compressed (each once, when it's first sent), and for each
+    // guest who said they don't have it, how far the sending got: the parts
+    // sent (as fast as the link takes them) and the ones they said arrived
+    // (for the progress). A new sending gets a new number, and the guest only
+    // takes the parts of the latest.
+    struct GamePart
+    {
+        bool ready = false;
+        bool compressed = false;
+        std::vector<uint8_t> bytes;
+    };
+    struct Upload
+    {
+        uint32_t id = 0;
+        uint32_t sent = 0;
+        uint32_t acked = 0;
+    };
+    std::vector<uint8_t> gameData;
+    std::vector<GamePart> gameParts;
+    std::set<uint8_t> lackingGame;
+    std::map<uint8_t, Upload> uploads;
+    uint32_t nextUpload = 1;
+    // on a guest: whether it told the host it has the game, and the game
+    // arriving (download: its sending's number, size, the parts that arrived
+    // and their MD5 so far), then the game once it's whole and checked
+    struct Download
+    {
+        bool active = false;
+        uint32_t id = 0;
+        std::string md5;
+        uint32_t size = 0;
+        uint32_t parts = 0;
+        uint32_t received = 0;
+        int percent = -1;
+        std::vector<uint8_t> data;
+        std::unique_ptr<RomMd5> hash;
+    };
+    bool hasGameHere = false;
+    Download download;
+    std::vector<uint8_t> receivedGame;
+
     // game
     bool gameRunning = false;
     // counts the games started, so a wait that outlives its game notices
@@ -547,6 +612,12 @@ class Session
     void HandleFrames(PeerId peer, PacketReader& reader);
     void HandleInputUpdate(PeerId peer, PacketReader& reader);
     void HandleHashes(PeerId peer, PacketReader& reader);
+    // sending the game: (host) to a guest from the start, and its next parts
+    // to everyone it's going to; (guest) a part that arrived
+    void StartUploadLocked(uint8_t player, std::vector<Event>& events);
+    void SendGamePartsLocked(void);
+    void HandleGamePart(PacketReader& reader, std::vector<Event>& events);
+    void DropDownloadLocked(const std::string& why, std::vector<Event>& events);
     void CompareHashLocked(uint8_t player, uint32_t frame, uint32_t hash, std::vector<Event>& events);
     void LogPartsLocked(uint8_t player, uint32_t frame, bool desync);
     void RecordHashLocked(uint32_t frame, uint32_t hash, std::vector<Event>& events);

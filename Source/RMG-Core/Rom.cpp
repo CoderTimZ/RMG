@@ -34,10 +34,18 @@ static bool l_HasDisk          = false;
 static bool l_HasExtractedDisk = false;
 static std::filesystem::path l_ExtractedDiskPath;
 static std::filesystem::path l_RomPath;
+static std::filesystem::path l_MemoryRomName;
+static std::vector<uint8_t>  l_MemoryRom;
 
 //
 // Exported Functions
 //
+
+CORE_EXPORT void CoreSetMemoryRom(std::filesystem::path name, std::vector<uint8_t> data)
+{
+    l_MemoryRomName = name;
+    l_MemoryRom     = name.empty() ? std::vector<uint8_t>() : std::move(data);
+}
 
 CORE_EXPORT bool CoreOpenRom(std::filesystem::path file)
 {
@@ -63,7 +71,15 @@ CORE_EXPORT bool CoreOpenRom(std::filesystem::path file)
     file_extension = file.has_extension() ? file.extension().string() : "";
     file_extension = CoreLowerString(file_extension);
 
-    if (file_extension == ".zip" || 
+    // a ROM that's only in memory (see CoreSetMemoryRom)
+    const bool memory_rom = !l_MemoryRomName.empty() && file == l_MemoryRomName;
+
+    if (memory_rom)
+    {
+        l_HasDisk          = false;
+        l_HasExtractedDisk = false;
+    }
+    else if (file_extension == ".zip" || 
         file_extension == ".7z")
     {
         std::filesystem::path extracted_file;
@@ -130,6 +146,11 @@ CORE_EXPORT bool CoreOpenRom(std::filesystem::path file)
     {
         ret = m64p::Core.DoCommand(M64CMD_DISK_OPEN, 0, nullptr);
         error = "CoreOpenRom: m64p::Core.DoCommand(M64CMD_DISK_OPEN) Failed: ";
+    }
+    else if (memory_rom)
+    {
+        ret = m64p::Core.DoCommand(M64CMD_ROM_OPEN, l_MemoryRom.size(), l_MemoryRom.data());
+        error = "CoreOpenRom: m64p::Core.DoCommand(M64CMD_ROM_OPEN) Failed: ";
     }
     else
     {

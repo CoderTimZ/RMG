@@ -77,6 +77,9 @@ class NetplaySessionWindow : public QDialog
     std::unique_ptr<NetplayNew::Session> session;
     QMap<QString, CoreRomSettings> roms;
     QString romFile;
+    // (guest) the name the core opens the game the host sent under (see
+    // CoreSetMemoryRom); empty if it didn't send one
+    QString memoryRomFile;
     QString nickname;
     // the host's addresses to share, with the port: the first local IPv4
     // address, the first global IPv6 one, and the public IPv4 address from
@@ -112,6 +115,11 @@ class NetplaySessionWindow : public QDialog
 
     // this machine's info; the plugins are the ones it would play romFile with
     NetplayNew::LocalInfo localInfo(QString nickname, QString romFile);
+    // the same for a game with these settings and header (either may be null)
+    NetplayNew::LocalInfo localInfo(QString nickname, const CoreRomSettings* romSettingsOrNull, const CoreRomHeader* romHeaderOrNull);
+    // (guest) the game the host sent arrived: the core gets it, and the host
+    // hears that this machine has the game now
+    void useReceivedGame(QString size);
     void handleEvent(const NetplayNew::Event& event);
     void refresh(void);
     void lookUpPublicIPv4(void);

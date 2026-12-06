@@ -33,6 +33,10 @@ enum class Channel : uint8_t
     Control = 0,
     // unreliable and unsequenced: input frames, which carry their own redundancy
     Input = 1,
+    // reliable and ordered, apart from Control: the game the host sends to a
+    // guest who doesn't have it (a lost part holds up only the game's parts)
+    Game = 2,
+    Count
 };
 
 // A connection to another machine
@@ -91,6 +95,11 @@ class Transport
 
     void Send(PeerId peer, Channel channel, const std::vector<uint8_t>& data);
     void Disconnect(PeerId peer);
+
+    // the bytes of reliable messages to a peer that ENet hasn't sent yet (they
+    // wait for room in its window, which its packet throttle sizes to what
+    // the link takes), for a sender that keeps just enough queued
+    size_t GetUnsentReliableBytes(PeerId peer);
 
     // round trip time in milliseconds, 0 if unknown
     uint32_t GetRoundTripTime(PeerId peer);
