@@ -234,17 +234,46 @@ set(IMGUI_SOURCES
 add_library(imgui STATIC ${IMGUI_SOURCES})
 target_include_directories(imgui PRIVATE ${IMGUI_DIR})
 
-# Lua 5.4 (lua.org), for RMG's BizHawk-compatible Lua scripts (RMG-Core/Lua.cpp);
-# lua.c and luac.c are the standalone interpreter and compiler, not the library.
-# It's built as C++, so a Lua error unwinds RMG-Core's C++ functions with an
-# exception (running their destructors) instead of a longjmp; include lua.h,
-# lualib.h and lauxlib.h directly, not lua.hpp (whose extern "C" is for a C build)
+# CORE-MATH's correctly rounded math functions (core-math/README.md), for Lua's ^
+# and the Game Mods' math library: the same results on every netplay machine.
+# The compiler may not fuse a multiply and an add (which rounds once instead of
+# twice) where the CPU can, here or in Lua.
+set(DETERMINISTIC_FP_FLAGS -ffp-contract=off)
+set(CORE_MATH_DIR ${CMAKE_CURRENT_SOURCE_DIR}/core-math)
+add_library(core-math STATIC
+    ${CORE_MATH_DIR}/acos/acos.c
+    ${CORE_MATH_DIR}/asin/asin.c
+    ${CORE_MATH_DIR}/atan2/atan2.c
+    ${CORE_MATH_DIR}/cos/cos.c
+    ${CORE_MATH_DIR}/exp/exp.c
+    ${CORE_MATH_DIR}/fma/fma.c
+    ${CORE_MATH_DIR}/log/log.c
+    ${CORE_MATH_DIR}/log10/log10.c
+    ${CORE_MATH_DIR}/log2/log2.c
+    ${CORE_MATH_DIR}/pow/pow.c
+    ${CORE_MATH_DIR}/roundeven.c
+    ${CORE_MATH_DIR}/sin/sin.c
+    ${CORE_MATH_DIR}/tan/tan.c
+)
+target_include_directories(core-math PUBLIC ${CORE_MATH_DIR})
+target_compile_options(core-math PRIVATE -include ${CORE_MATH_DIR}/core_math_config.h ${DETERMINISTIC_FP_FLAGS})
+set_target_properties(core-math PROPERTIES POSITION_INDEPENDENT_CODE ON C_STANDARD 11)
+
+# Lua 5.4 (lua.org), for RMG's BizHawk-compatible Lua scripts (RMG-Core/Lua.cpp)
+# and the Game Mods; lua.c and luac.c are the standalone interpreter and
+# compiler, not the library. It's built as C++, so a Lua error unwinds RMG-Core's
+# C++ functions with an exception (running their destructors) instead of a
+# longjmp; include lua.h, lualib.h and lauxlib.h directly, not lua.hpp (whose
+# extern "C" is for a C build). lua-config/LuaConfig.h makes it deterministic.
 set(LUA_DIR ${CMAKE_CURRENT_SOURCE_DIR}/lua/src)
 file(GLOB LUA_SOURCES ${LUA_DIR}/*.c)
 list(REMOVE_ITEM LUA_SOURCES ${LUA_DIR}/lua.c ${LUA_DIR}/luac.c)
 set_source_files_properties(${LUA_SOURCES} PROPERTIES LANGUAGE CXX)
 add_library(lua STATIC ${LUA_SOURCES})
 target_include_directories(lua PUBLIC ${LUA_DIR})
+target_compile_options(lua PRIVATE -include ${CMAKE_CURRENT_SOURCE_DIR}/lua-config/LuaConfig.h ${DETERMINISTIC_FP_FLAGS})
+target_link_libraries(lua PUBLIC core-math)
+set_target_properties(lua PROPERTIES POSITION_INDEPENDENT_CODE ON)
 if (NOT WIN32)
     target_compile_definitions(lua PRIVATE LUA_USE_POSIX)
 endif()
@@ -297,6 +326,8 @@ set(MUPEN64PLUS_PLUGIN_GFX_PARALLEL ${BUILD_BYPRODUCTS} PARENT_SCOPE)
 
 set(IMGUI_DIR ${CMAKE_CURRENT_SOURCE_DIR}/imgui PARENT_SCOPE)
 set(LUA_DIR ${LUA_DIR} PARENT_SCOPE)
+set(CORE_MATH_DIR ${CORE_MATH_DIR} PARENT_SCOPE)
+set(DETERMINISTIC_FP_FLAGS ${DETERMINISTIC_FP_FLAGS} PARENT_SCOPE)
 
 ExternalProject_Get_property(SDL_GameControllerDB BUILD_BYPRODUCTS)
 set(SDL_GAMECONTROLLERDB ${BUILD_BYPRODUCTS} PARENT_SCOPE)
