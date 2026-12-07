@@ -1474,6 +1474,45 @@ void testSaved()
     Stop();
 }
 
+// Two modules' session{...}: each gets its own defaults (the first's aren't mistaken for the session data a save
+// state left, which made the second's one of the first's fields, or crashed)
+const char* SECOND_SESSION_MODULE = R"(
+local S = session {z = 1}
+local M = {}
+function M.setup() on_exec(0x80001000, M.check) end
+function M.check()
+  mem.set_u32(0x80100000, S.z)
+  S.z = S.z + 1
+  mem.set_u32(0x80100004, session_of("First").Second.z)
+end
+return M
+)";
+
+void testTwoSessions()
+{
+    section("two session{...}");
+    const uint32_t R = 0x80100000;
+    startGame("T_SESSIONS", {{"config.txt", "First = true\nSecond = true\n"},
+                             {"First.lua", "local S = session {Second = {z = 5}} return {}"},
+                             {"Second.lua", SECOND_SESSION_MODULE}});
+    CHECK(messagesWith("E:").empty());
+    execute(0x80001000);
+    CHECK_EQ(ram32(R), 1u);
+    CHECK_EQ(ram32(R + 4), 5u);
+    // loading a save state keeps both
+    const void* data = nullptr;
+    uint32_t size = 0;
+    StateSave(&data, &size);
+    std::vector<uint8_t> saved(static_cast<const uint8_t*>(data), static_cast<const uint8_t*>(data) + size);
+    StateLoad(saved.data(), static_cast<uint32_t>(saved.size()));
+    execute(0x80001000);
+    CHECK_EQ(ram32(R), 2u);
+    CHECK_EQ(ram32(R + 4), 5u);
+    if (g_Failures)
+        printMessages();
+    Stop();
+}
+
 // --- Images and the cache ---
 
 // D's shrink (mp3map.d), straight: each new pixel's sum over the source pixels it covers, weighted by both spans
@@ -3112,6 +3151,7 @@ int main()
     testHostMore();
     testHostServer();
     testSaved();
+    testTwoSessions();
     testImages();
     testHash();
     testFeatureOff();

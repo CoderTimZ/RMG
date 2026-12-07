@@ -2800,15 +2800,17 @@ void pushNewState(const std::string& module)
 }
 
 // The modules' session data, pushed (module -> its table): the one in the table at index kept (module -> the data it
-// had; none if that isn't a table), else a copy of its session{...} defaults
+// had; none if it's 0 or that isn't a table), else a copy of its session{...} defaults
 void pushSessions(int kept)
 {
+    // (0 isn't a stack index: lua_istable(L, 0) would read whatever was last above the top)
+    bool hasKept = kept != 0 && lua_istable(L, kept);
     lua_newtable(L);
     for (const auto& [module, bytes] : l_SessionDefaults)
     {
-        if (!lua_istable(L, kept) || lua_getfield(L, kept, module.c_str()) != LUA_TTABLE)
+        if (!hasKept || lua_getfield(L, kept, module.c_str()) != LUA_TTABLE)
         {
-            if (lua_istable(L, kept))
+            if (hasKept)
                 lua_pop(L, 1);
             pushDefaults(l_SessionDefaults, "session", module);
         }
