@@ -236,3 +236,14 @@ jobs:
             --title "$VERSION · $(date -u +%Y-%m-%d) · ${GITHUB_SHA::8}" \
             --notes "Built from ${GITHUB_SHA::8}. RMG updates itself from the latest release (Help > Check for Updates)."
         shell: bash
+      - name: Keep the 10 newest releases
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          # (the updater only reads the latest; older r<number> releases go, with their tags)
+          gh release list --repo "$GITHUB_REPOSITORY" --limit 1000 --json tagName,createdAt \
+            --jq '[.[] | select(.tagName | test("^r[0-9]+$"))] | sort_by(.createdAt) | reverse | .[10:] | .[].tagName' |
+          while read -r tag; do
+            gh release delete "$tag" --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag
+          done
+        shell: bash
