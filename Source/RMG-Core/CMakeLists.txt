@@ -53,6 +53,8 @@ set(RMG_CORE_SOURCES
     Rom.cpp
     Lua.cpp
     LuaSocket.cpp
+    MemoryHooks.cpp
+    GameMods.cpp
 )
 
 if (NETPLAY)
@@ -77,6 +79,7 @@ target_link_libraries(RMG-Core
     ${MINIZIP_LIBRARIES}
     lzma
     lua
+    RMG-GameMods
 )
 
 target_include_directories(RMG-Core PRIVATE 

@@ -32,11 +32,9 @@
 // Local Variables
 //
 
-static m64p::PluginApi l_Plugins[5];
-static std::string     l_PluginFiles[5];
-static char l_PluginContext[5][20];
-// plugin files the settings asked for that don't exist
-static std::string     l_PluginMissing[5];
+static m64p::PluginApi l_Plugins[4];
+static std::string     l_PluginFiles[4];
+static char l_PluginContext[4][20];
 
 //
 // Local Functions
@@ -45,7 +43,7 @@ static std::string     l_PluginMissing[5];
 static m64p::PluginApi& get_plugin(CorePluginType type)
 {
     if (static_cast<int>(type) < 1 || 
-        static_cast<int>(type) > 5)
+        static_cast<int>(type) > 4)
     {
         throw std::runtime_error("get_plugin: called with invalid type");
     }
@@ -65,7 +63,7 @@ static CorePluginType get_plugin_type(m64p::PluginApi& plugin)
     }
 
     if (m64p_type < static_cast<int>(CorePluginType::Rsp) || 
-        m64p_type > static_cast<int>(CorePluginType::Execution))
+        m64p_type > static_cast<int>(CorePluginType::Input))
     {
         return CorePluginType::Invalid;
     }
@@ -109,9 +107,6 @@ static std::string get_plugin_type_name(CorePluginType type)
         case CorePluginType::Input:
             name = "Input";
             break;
-        case CorePluginType::Execution:
-            name = "Execution";
-            break;
     }
 
     return name + " Plugin";
@@ -138,9 +133,6 @@ static std::string get_plugin_context_name(CorePluginType type)
         case CorePluginType::Input:
             name = "[INPUT] ";
             break;
-        case CorePluginType::Execution:
-            name = "[EXEC]  ";
-            break;
     }
 
     return name;
@@ -156,11 +148,6 @@ static std::string get_plugin_path(CorePluginType type, std::string settingsValu
     if (settingsValue.empty())
     {
         return std::string();
-    }
-
-    if (settingsValue == "(None)")
-    {
-        return settingsValue;
     }
 
     pluginPath = CoreGetPluginDirectory().string();
@@ -186,9 +173,6 @@ static std::string get_plugin_path(CorePluginType type, std::string settingsValu
     case CorePluginType::Input:
         typeName = "Input";
         break;
-    case CorePluginType::Execution:
-        typeName = "Execution";
-        break;
     default:
         return path;
     }
@@ -202,7 +186,7 @@ static std::string get_plugin_path(CorePluginType type, std::string settingsValu
     return path;
 }
 
-static bool apply_plugin_settings(const std::array<std::string, 5>& pluginSettings)
+static bool apply_plugin_settings(const std::array<std::string, 4>& pluginSettings)
 {
     std::string       error;
     std::string       settingValue;
@@ -244,14 +228,6 @@ static bool apply_plugin_settings(const std::array<std::string, 5>& pluginSettin
                 plugin.Unhook();
             }
 
-            l_PluginMissing[i].clear();
-
-            if (settingValue == "(None)")
-            {
-                l_PluginFiles[i] = settingValue;
-                continue;
-            }
-
             // ensure library file exists
             if (!std::filesystem::is_regular_file(settingValue))
             {
@@ -259,7 +235,6 @@ static bool apply_plugin_settings(const std::array<std::string, 5>& pluginSettin
                 // because we've unhooked
                 // the existing one
                 l_PluginFiles[i].clear();
-                l_PluginMissing[i] = settingValue;
                 continue;
             }
 
@@ -412,15 +387,10 @@ static bool open_plugin_config(CorePluginType type, void* parent, bool romConfig
 // Exported Functions
 //
 
-CORE_EXPORT bool CorePluginHasFunction(CorePluginType type, std::string settingsValue, const char* function)
-{
-    return CorePluginHasFunctions(type, settingsValue, {function});
-}
-
 CORE_EXPORT bool CorePluginHasFunctions(CorePluginType type, std::string settingsValue, const std::vector<std::string>& functions)
 {
     std::string path = get_plugin_path(type, settingsValue);
-    if (path.empty() || path == "(None)")
+    if (path.empty())
     {
         return false;
     }
@@ -444,9 +414,6 @@ CORE_EXPORT std::vector<CorePlugin> CoreGetAllPlugins(void)
     CorePluginType          plugin_type;
     CoreLibraryHandle       handle;
     m64p::PluginApi         plugin;
-
-    CorePlugin corePlugin = {"(None)", "(None)", CorePluginType::Execution};
-    plugins.emplace_back(corePlugin);
 
     for (const auto& entry : std::filesystem::recursive_directory_iterator(CoreGetPluginDirectory()))
     {
@@ -479,11 +446,6 @@ CORE_EXPORT std::vector<CorePlugin> CoreGetAllPlugins(void)
 
     std::sort(plugins.begin(), plugins.end(), [](CorePlugin& a, CorePlugin& b)
     {
-        // "(None)" first, before the execution plugins
-        if ((a.File == "(None)") != (b.File == "(None)"))
-        {
-            return a.File == "(None)";
-        }
         return a.Name > b.Name;
     });
 
@@ -492,13 +454,12 @@ CORE_EXPORT std::vector<CorePlugin> CoreGetAllPlugins(void)
 
 CORE_EXPORT bool CoreApplyPluginSettings(void)
 {
-    const std::array<std::string, 5> settings = 
+    const std::array<std::string, 4> settings = 
     {
         CoreSettingsGetStringValue(SettingsID::Core_RSP_Plugin),
         CoreSettingsGetStringValue(SettingsID::Core_GFX_Plugin),
         CoreSettingsGetStringValue(SettingsID::Core_AUDIO_Plugin),
-        CoreSettingsGetStringValue(SettingsID::Core_INPUT_Plugin),
-        CoreSettingsGetStringValue(SettingsID::Core_EXECUTION_Plugin),
+        CoreSettingsGetStringValue(SettingsID::Core_INPUT_Plugin)
     };
 
     return apply_plugin_settings(settings);
@@ -513,22 +474,14 @@ CORE_EXPORT bool CoreApplyRomPluginSettings(void)
         return false;
     }
 
-    CoreRomHeader romHeader;
-    if (!CoreGetCurrentRomHeader(romHeader))
-    {
-        return false;
-    }
-
     const std::string section = CoreGetRomSettingsSection(romSettings);
-    const std::string executionSection = CoreGetRomExecutionPluginSection(romHeader, romSettings);
 
-    const std::array<std::string, 5> settings =
+    const std::array<std::string, 4> settings =
     {
         CoreSettingsGetStringValue(SettingsID::Game_RSP_Plugin, section),
         CoreSettingsGetStringValue(SettingsID::Game_GFX_Plugin, section),
         CoreSettingsGetStringValue(SettingsID::Game_AUDIO_Plugin, section),
-        CoreSettingsGetStringValue(SettingsID::Game_INPUT_Plugin, section),
-        CoreSettingsGetStringValue(SettingsID::Game_EXECUTION_Plugin, executionSection),
+        CoreSettingsGetStringValue(SettingsID::Game_INPUT_Plugin, section)
     };
 
     return apply_plugin_settings(settings);
@@ -540,22 +493,6 @@ CORE_EXPORT bool CoreArePluginsReady(void)
 
     for (int i = 0; i < static_cast<int>(CorePluginType::Count); i++)
     {
-        // the execution plugin is optional, but not when
-        // the settings ask for one that doesn't exist
-        if ((CorePluginType)(i + 1) == CorePluginType::Execution)
-        {
-            if (!l_PluginMissing[i].empty())
-            {
-                error = "CoreArePluginsReady Failed: ";
-                error += "the execution plugin ";
-                error += std::filesystem::path(l_PluginMissing[i]).filename().string();
-                error += " doesn't exist!";
-                CoreSetError(error);
-                return false;
-            }
-            continue;
-        }
-
         if (!l_Plugins[i].IsHooked())
         {
             error = "CoreArePluginsReady Failed: ";
@@ -605,8 +542,7 @@ CORE_EXPORT bool CoreAttachPlugins(void)
         M64PLUGIN_GFX,
         M64PLUGIN_AUDIO,
         M64PLUGIN_INPUT,
-        M64PLUGIN_RSP,
-        M64PLUGIN_EXECUTION
+        M64PLUGIN_RSP
     };
 
     if (!m64p::Core.IsHooked())

@@ -18,7 +18,6 @@
 #include "m64p/Api.hpp"
 
 #include <cstring>
-#include <format>
 
 //
 // Local Variables
@@ -206,21 +205,6 @@ CORE_EXPORT std::string CoreGetRomSettingsSection(const CoreRomSettings& setting
     // a ROM of its own: what its section doesn't set comes from the
     // internal name's section (and then from the global settings)
     CoreSettingsSetSectionFallback(settings.MD5, settings.InternalName);
-    return settings.MD5;
-}
-
-CORE_EXPORT std::string CoreGetRomExecutionPluginSection(const CoreRomHeader& header, const CoreRomSettings& settings, int shareVersions)
-{
-    // an execution plugin hooks the code of the releases it was made for: ROMs that
-    // share their versions share it per region, and a ROM of its own only gets one
-    // chosen for it (its section's fallback doesn't apply to the execution plugin)
-    const bool shares = shareVersions < 0 ? CoreGetRomSharesVersions(settings) :
-                                            (shareVersions != 0 && !settings.InternalName.empty());
-    if (shares)
-    {
-        return std::format("{}-{:02X}", settings.InternalName, header.CountryCode & 0xFF);
-    }
-
     return settings.MD5;
 }
 

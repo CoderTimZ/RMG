@@ -10,6 +10,7 @@
 #include "NetplaySessionWindow.hpp"
 
 #include "Utilities/QtMessageBox.hpp"
+#include "UserInterface/Dialog/GameModsDialog.hpp"
 #include "LogFile.hpp"
 
 #include <RMG-Core/Archive.hpp>
@@ -17,6 +18,7 @@
 #include <RMG-Core/Cheats.hpp>
 #include <RMG-Core/Emulation.hpp>
 #include <RMG-Core/File.hpp>
+#include <RMG-Core/GameMods.hpp>
 #include <RMG-Core/NetplayNew.hpp>
 #include <RMG-Core/Plugins.hpp>
 #include <RMG-Core/Rom.hpp>
@@ -252,10 +254,12 @@ NetplaySessionWindow::NetplaySessionWindow(QWidget* parent, const QMap<QString, 
     this->modeComboBox = new QComboBox(this);
     this->modeComboBox->setToolTip("Lockstep: everyone sends their own input, and one player lagging lags everyone.\n"
                                    "Rollback: like Lockstep, but other players' input is guessed instead of waited for, and the\n"
-                                   "game goes back to correct a wrong guess, so there's less input delay. With an execution plugin,\n"
-                                   "only when the plugin can save its state.\n"
+                                   "game goes back to correct a wrong guess, so there's less input delay.\n"
                                    "Authority: one player sends everyone's input; only players who lag fall behind.\n"
                                    "Golf: like Authority, but whoever starts playing becomes the authority.");
+    this->gameModsButton = new QPushButton("Game Mods...", this);
+    this->gameModsButton->setToolTip("Everyone plays with the host's Game Mods and settings; the settings that are "
+                                     "each player's own stay with each player");
     this->pauseButton = new QPushButton("Pause", this);
     this->pauseButton->setToolTip("Pauses the game for everyone");
 
@@ -272,6 +276,7 @@ NetplaySessionWindow::NetplaySessionWindow(QWidget* parent, const QMap<QString, 
     buttons->addWidget(new QLabel("Mode:", this));
     buttons->addWidget(this->modeComboBox);
     buttons->addWidget(this->startReasonLabel, 1);
+    buttons->addWidget(this->gameModsButton);
     buttons->addWidget(this->pauseButton);
     buttons->addWidget(this->startButton);
     buttons->addWidget(this->leaveButton);
@@ -284,6 +289,7 @@ NetplaySessionWindow::NetplaySessionWindow(QWidget* parent, const QMap<QString, 
     layout->addWidget(this->logList);
 
     connect(this->modeComboBox, &QComboBox::activated, this, &NetplaySessionWindow::on_modeComboBox_activated);
+    connect(this->gameModsButton, &QPushButton::clicked, this, &NetplaySessionWindow::on_gameModsButton_clicked);
     connect(this->pauseButton, &QPushButton::clicked, this, &NetplaySessionWindow::on_pauseButton_clicked);
     connect(this->startButton, &QPushButton::clicked, this, &NetplaySessionWindow::on_startButton_clicked);
     connect(this->leaveButton, &QPushButton::clicked, this, &NetplaySessionWindow::on_leaveButton_clicked);
@@ -326,70 +332,50 @@ NetplaySessionWindow::~NetplaySessionWindow(void)
     // leaving joins the network thread, so no event arrives after this
     this->session->Leave();
 
-    // the game the host sent goes too (no game runs by now)
+    // the game the host sent goes too (no game runs by now), and its Game Mods
     if (!this->memoryRomFile.isEmpty())
     {
         CoreSetMemoryRom({}, {});
     }
+    CoreSetNetplayGameMods({}, 0, false);
 }
 
 NetplayNew::LocalInfo NetplaySessionWindow::localInfo(QString nickname, QString romFile)
 {
     if (romFile.isEmpty() || !this->roms.contains(romFile))
     {
-        return this->localInfo(nickname, nullptr, nullptr);
+        return this->localInfo(nickname, nullptr);
     }
 
     const CoreRomSettings romSettings = this->roms.value(romFile);
-    CoreRomHeader romHeader;
-    bool hasHeader = CoreGetCachedRomHeaderAndSettings(romFile.toStdU32String(), nullptr, &romHeader, nullptr, nullptr);
-    return this->localInfo(nickname, &romSettings, hasHeader ? &romHeader : nullptr);
+    return this->localInfo(nickname, &romSettings);
 }
 
-NetplayNew::LocalInfo NetplaySessionWindow::localInfo(QString nickname, const CoreRomSettings* romSettingsOrNull,
-                                                      const CoreRomHeader* romHeaderOrNull)
+NetplayNew::LocalInfo NetplaySessionWindow::localInfo(QString nickname, const CoreRomSettings* romSettingsOrNull)
 {
     NetplayNew::LocalInfo info;
     info.name            = nickname.toStdString();
     info.version         = CoreGetVersion();
     info.rspPlugin       = CoreSettingsGetStringValue(SettingsID::Core_RSP_Plugin);
     info.gfxPlugin       = CoreSettingsGetStringValue(SettingsID::Core_GFX_Plugin);
-    info.executionPlugin = CoreSettingsGetStringValue(SettingsID::Core_EXECUTION_Plugin);
 
     // a game can override the plugins
     if (romSettingsOrNull != nullptr)
     {
         const CoreRomSettings& romSettings = *romSettingsOrNull;
         const std::string section = CoreGetRomSettingsSection(romSettings);
-        // the execution plugin has a section of its own (per region, or per ROM)
-        const std::string executionSection =
-            romHeaderOrNull != nullptr ? CoreGetRomExecutionPluginSection(*romHeaderOrNull, romSettings) : romSettings.MD5;
-        auto override_with = [&](SettingsID id, const std::string& fromSection, std::string& plugin) {
-            std::string value = CoreSettingsGetStringValue(id, fromSection);
+        auto override_with = [&](SettingsID id, std::string& plugin) {
+            std::string value = CoreSettingsGetStringValue(id, section);
             if (!value.empty())
             {
                 plugin = value;
             }
         };
-        override_with(SettingsID::Game_RSP_Plugin, section, info.rspPlugin);
-        override_with(SettingsID::Game_GFX_Plugin, section, info.gfxPlugin);
-        override_with(SettingsID::Game_EXECUTION_Plugin, executionSection, info.executionPlugin);
-    }
-
-    if (info.executionPlugin == "(None)")
-    {
-        info.executionPlugin.clear();
+        override_with(SettingsID::Game_RSP_Plugin, info.rspPlugin);
+        override_with(SettingsID::Game_GFX_Plugin, info.gfxPlugin);
     }
 
     info.rollbackProblem = CoreGetNetplayNewRollbackProblem(info.rspPlugin, info.gfxPlugin);
-
-    // an execution plugin keeps state of its own, which rollback can only
-    // restore when the plugin saves it
-    if (info.rollbackProblem.empty() && !info.executionPlugin.empty() &&
-        !CoreNetplayNewExecutionPluginSavesState(info.executionPlugin))
-    {
-        info.rollbackProblem = "execution plugin can't save its state for rollback";
-    }
     return info;
 }
 
@@ -446,6 +432,13 @@ bool NetplaySessionWindow::Host(QString nickname, QString romFile, QString gameN
     else
     {
         this->log("Couldn't read the game, so players who don't have it can't get it from you");
+    }
+
+    // everyone plays with this computer's Game Mods for the game, if it has some
+    this->sendGameMods();
+    if (!this->session->ModsData().empty())
+    {
+        this->log("Everyone plays with your Game Mods for the game");
     }
     if (this->session->GetInfo().mode == NetplayNew::Mode::Golf)
     {
@@ -559,6 +552,8 @@ void NetplaySessionWindow::handleEvent(const NetplayNew::Event& event)
         }
 
         CoreSetNetplayCheats(cheats);
+        // everyone runs the host's Game Mods, with the host's seed
+        CoreSetNetplayGameMods(this->session->ModsData(), this->session->GameSeed(), info.isHost);
         // (next to the log file, which says where it saved one)
         this->session->SetStateDumpDirectory(LogFileDirectory().toStdString());
         if (!CoreSetNetplayNewCallbacks(this->session->GetCallbacks()))
@@ -869,13 +864,6 @@ void NetplaySessionWindow::refresh(void)
             status = "✗ Different RMG version";
             statusTip = "Host: " + QString::fromStdString(host->version) + "\nThis player: " + QString::fromStdString(player.version);
         }
-        else if (host != nullptr && player.executionPlugin != host->executionPlugin)
-        {
-            auto name = [](const std::string& plugin) { return plugin.empty() ? QString("none") : QString::fromStdString(plugin); };
-            status = "✗ Different execution plugin";
-            statusTip = "Execution plugins change the game, so everyone needs the same one.\nHost: " +
-                        name(host->executionPlugin) + "\nThis player: " + name(player.executionPlugin);
-        }
         else if (host != nullptr && (player.rspPlugin != host->rspPlugin || player.gfxPlugin != host->gfxPlugin))
         {
             status = "⚠ Different plugins";
@@ -951,6 +939,15 @@ void NetplaySessionWindow::refresh(void)
     bool canStart = isHost && this->session->CanStart(reason);
     this->startButton->setVisible(info.isHost);
     this->startButton->setEnabled(canStart);
+    if (this->startWhenReady && (!isHost || info.playing || this->ended))
+    {
+        this->startWhenReady = false;
+    }
+    else if (this->startWhenReady && canStart)
+    {
+        this->startWhenReady = false;
+        QTimer::singleShot(0, this, &NetplaySessionWindow::on_startButton_clicked);
+    }
     this->leaveButton->setText(this->ended ? "Close" : (info.isHost ? "End Session" : "Leave"));
 
     if (this->ended)
@@ -1082,11 +1079,10 @@ void NetplaySessionWindow::useReceivedGame(QString size)
     this->memoryRomFile = name;
 
     // the plugins this computer would play it with (a game can override
-    // them), from its header and settings, as for a game in the ROM browser
-    CoreRomHeader romHeader;
+    // them), from its settings, as for a game in the ROM browser
     CoreRomSettings romSettings;
     bool opened = CoreOpenRom(path);
-    bool known  = opened && CoreGetCurrentRomHeader(romHeader) && CoreGetCurrentRomSettings(romSettings);
+    bool known  = opened && CoreGetCurrentRomSettings(romSettings);
     if (opened)
     {
         CoreCloseRom();
@@ -1096,8 +1092,7 @@ void NetplaySessionWindow::useReceivedGame(QString size)
         this->log("Couldn't read the game's settings, so it's played with your usual plugins");
     }
 
-    this->session->SetHasGame(true, known ? this->localInfo(this->nickname, &romSettings, &romHeader)
-                                          : this->localInfo(this->nickname, nullptr, nullptr));
+    this->session->SetHasGame(true, this->localInfo(this->nickname, known ? &romSettings : nullptr));
     this->log("Received the game (" + size + ")");
 }
 
@@ -1124,8 +1119,106 @@ void NetplaySessionWindow::on_pauseButton_clicked(void)
     this->session->SetPaused(!this->session->GetInfo().paused);
 }
 
+bool NetplaySessionWindow::sendGameMods(void)
+{
+    CoreRomHeader romHeader;
+    CoreRomSettings romSettings;
+    std::vector<uint8_t> mods;
+    if (!CoreGetCachedRomHeaderAndSettings(this->romFile.toStdU32String(), nullptr, &romHeader, nullptr, &romSettings) ||
+        !CoreGetGameModsPackage(romHeader, romSettings, mods))
+    {
+        this->log("Couldn't read the game's Game Mods (the log file says why), so the game is played without them");
+        mods.clear();
+    }
+    // (the first time, even none: the guests then know there are none)
+    std::vector<uint8_t> sent = this->session->ModsData();
+    if (mods == sent && !(mods.empty() && !this->sentGameMods))
+    {
+        return false;
+    }
+    this->sentGameMods = true;
+    this->session->SetModsData(std::move(mods));
+    return true;
+}
+
+void NetplaySessionWindow::on_gameModsButton_clicked(void)
+{
+    NetplayNew::SessionInfo info = this->session->GetInfo();
+    GameMods::Manifest manifest;
+    std::map<std::string, GameMods::Setting> values;
+    if (info.isHost)
+    {
+        CoreRomHeader romHeader;
+        CoreRomSettings romSettings;
+        if (!CoreGetCachedRomHeaderAndSettings(this->romFile.toStdU32String(), nullptr, &romHeader, nullptr, &romSettings) ||
+            !CoreGetGameModsManifest(romHeader, romSettings, manifest))
+        {
+            QtMessageBox::Info(this, "This game has no Game Mods");
+            return;
+        }
+        values = CoreGetGameModsSettings(manifest);
+    }
+    else
+    {
+        // the host's settings, and this computer's own where they're each player's own
+        std::vector<uint8_t> mods = this->session->ModsData();
+        if (mods.empty() || !CoreReadGameModsPackage(mods, manifest, values))
+        {
+            QtMessageBox::Info(this, "The host plays this game without Game Mods");
+            return;
+        }
+        const std::map<std::string, GameMods::Setting> mine = CoreGetGameModsSettings(manifest);
+        for (const auto& [id, setting] : GameMods::SettingsOf(manifest))
+        {
+            if (!setting.host)
+            {
+                values[id] = mine.at(id);
+            }
+        }
+    }
+
+    Dialog::GameModsDialog dialog(this, manifest, values, !info.isHost);
+    if (dialog.exec() != QDialog::Accepted)
+    {
+        return;
+    }
+    std::map<std::string, GameMods::Setting> changed = dialog.GetValues();
+    if (!info.isHost)
+    {
+        // (a guest keeps its own values of the host's settings, for when it plays the game itself)
+        for (const auto& [id, setting] : GameMods::SettingsOf(manifest))
+        {
+            if (setting.host)
+            {
+                changed.erase(id);
+            }
+        }
+    }
+    if (!CoreSetGameModsSettings(manifest, changed))
+    {
+        this->log("Couldn't save the Game Mods settings");
+    }
+    // (during a game, they go to everyone at the next start)
+    if (info.isHost && !this->session->GetInfo().playing && this->sendGameMods())
+    {
+        this->log("Sent everyone your changed Game Mods settings");
+    }
+    this->refresh();
+}
+
 void NetplaySessionWindow::on_startButton_clicked(void)
 {
+    // the settings may have changed since they were sent (on the Game Mods page of the ROM browser, or during the
+    // last game): then the game starts once everyone has the new ones
+    if (this->sendGameMods())
+    {
+        this->log("Sending everyone your changed Game Mods settings first");
+        this->startWhenReady = true;
+        this->refresh();
+        return;
+    }
+    this->startWhenReady = false;
+
     std::string error;
     std::vector<uint8_t> cheats = serialize_cheats(get_enabled_cheats(this->romFile));
     if (!this->session->Start(cheats, error))

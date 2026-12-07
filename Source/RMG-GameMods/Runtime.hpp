@@ -1,0 +1,130 @@
+/*
+ * RMG-GameMods - the Game Mods' runtime: it runs a game's mods, sandboxed Lua scripts that change the game, the same
+ * way on every netplay machine (Runtime.cpp has how).
+ *
+ * RMG-Core starts the mods when a game starts, with what they use of the emulator (the core's debugger API), and calls
+ * the rest from the core's callbacks for the frontend's game mods and its memory hooks (m64p_mod_callbacks and
+ * m64p_memory_hooks in m64p_types.h). Everything here runs on the emulation thread.
+ */
+#ifndef RMG_GAMEMODS_RUNTIME_HPP
+#define RMG_GAMEMODS_RUNTIME_HPP
+
+#include <cstdint>
+#include <map>
+#include <set>
+#include <string>
+#include <vector>
+
+namespace GameMods
+{
+// What the tests use of the emulator (in test mode only, see Game::test)
+struct TestHost
+{
+    bool (*loadState)(const char* path);   // Loads a save state file (once the frame ends)
+    bool (*saveState)(const char* path);   // Saves one, in mupen64plus's format (once the frame ends)
+    void (*screenshot)(void);              // Takes a screenshot of the next frame
+    std::string (*newestScreenshot)(void); // The newest screenshot's file ("" if none)
+    void (*speedLimiter)(bool on);
+    void (*stop)(void);                    // Stops the emulator
+    void (*log)(const char* line);         // A line for the tests' log file
+};
+
+// What the mods use of the emulator
+struct Emulator
+{
+    void (*setHook)(uint32_t addr, int kind, int on); // A hook (kind: M64HOOK_*) on the word at addr, or none
+    uint32_t (*pc)(void);                              // The address of the instruction that runs
+    void (*jump)(uint32_t addr);                       // Moves the game's code on to addr (from a hook)
+    void (*invalidateCode)(uint32_t addr, uint32_t size); // After the mods changed the game's code
+    int64_t* gpr;                                      // The 32 general-purpose registers
+    uint8_t* fpr;                                      // The 32 floating-point registers (8 bytes each)
+    uint8_t* rdram;
+    uint32_t rdramSize;
+    void (*message)(int level, const char* text);      // For the log (level: M64MSG_*)
+    void (*saveState)(int slot);                       // Saves a save state in the slot (0..9), which it selects
+    void (*serverSend)(const char* text, uint32_t size); // Sends a message to the game's server (see Game::server)
+    TestHost test;                                     // (test mode only)
+};
+
+// A setting's value, as the scripts get it in config.<name>
+struct Setting
+{
+    enum class Type
+    {
+        Bool,
+        Integer,
+        Number,
+        Text,
+        List, // (several choices: texts)
+    } type = Type::Bool;
+    bool on = false;
+    double number = 0;
+    std::string text;
+    std::vector<std::string> list;
+};
+
+// A game's mods
+struct Game
+{
+    std::string package; // The package's name (its manifest's)
+    std::string romName; // The ROM header's name
+    std::string romMd5;  // The ROM's MD5, in hex
+    // The Lua modules, by name: the package's, those of the packages it requires, and the standard library's
+    // ("rmg.<name>")
+    std::map<std::string, std::string> modules;
+    // The assets of the package and of those it requires ("<package>/<file name>" -> bytes, the package by its
+    // folder's name), and the package each module is from (module -> package; not the standard library's), for
+    // asset(name)
+    std::map<std::string, std::string> assets;
+    std::map<std::string, std::string> packages;
+    std::vector<std::string> features;         // The modules of the features that are on, in the manifest's order
+    std::set<std::string> featuresOff;         // The features that are off: if a module requires one, its module
+                                               // loads, but its setup doesn't run
+    std::map<std::string, Setting> config;     // config.<name>: each setting's value, and each feature's (on or off)
+    uint64_t seed = 0;                         // The game's random seed (the host's, in netplay)
+    bool netplay = false;                      // Whether it's a new netplay game
+    bool host = true;                          // Whether this machine is the netplay host (or plays alone)
+    // The address of the server the scripts talk to (the setting the manifest's server names; empty: none). RMG-Core
+    // connects to it (during netplay, only the speaker does) and hands what it sends to ServerMessage.
+    std::string server;
+
+    // Test mode (RMG started with N64TEST set, never in netplay): the package's tests run, from the modules of its
+    // tests folder (the last features), with the `test` functions (see rmg.test, in the standard library)
+    bool test = false;
+    std::vector<std::string> testModules;
+    std::string testNames; // The tests to run, by name, separated by commas (all if empty)
+    std::string testArg;   // An argument for the tests
+    uint32_t profileFrames = 0; // Every this many frames, the time the scripts' handlers took, in the log (0: never)
+};
+
+// The game starts (before its first instruction): the mods load and set up their hooks
+void Start(const Emulator& emulator, const Game& game);
+// The game ended
+void Stop(void);
+
+// Whether the mods run (they didn't stop with an error, and a game has some)
+bool Running(void);
+
+// The core's callbacks (see m64p_mod_callbacks and m64p_memory_hooks)
+void Frame(void);
+void Input(int port, unsigned int* buttons);
+void Execute(uint32_t pc);
+void ExecuteDone(uint32_t pc);
+void Read(uint32_t pc, uint32_t addr, uint32_t size, uint64_t* value);
+void Write(uint32_t pc, uint32_t addr, uint32_t size, uint64_t* value);
+bool StateReady(void);
+void StateSave(const void** data, uint32_t* size);
+void StateLoad(const void* data, uint32_t size);
+void Reset(bool hard);
+void NetplayFrame(uint32_t frame, uint32_t finalFrames, int flags);
+void NetplayMessage(const void* data, uint32_t size);
+// A message from the game's server (outside netplay, at the end of a frame; during netplay, the speaker passes them on
+// to everyone, and they come with NetplayMessage)
+void ServerMessage(const void* data, uint32_t size);
+void NetplaySaveState(uint32_t frame);
+void NetplayLoadState(uint32_t frame);
+void NetplayDropState(uint32_t frame);
+uint64_t NetplayStateHash(void);
+} // namespace GameMods
+
+#endif

@@ -38,7 +38,6 @@
 #include "dummy_input.h"
 #include "dummy_rsp.h"
 #include "dummy_video.h"
-#include "dummy_execution.h"
 #include "device/r4300/new_dynarec/new_dynarec.h"
 #include "main/main.h"
 #include "main/netplay_new.h"
@@ -54,7 +53,6 @@ gfx_plugin_functions gfx;
 audio_plugin_functions audio;
 input_plugin_functions input;
 rsp_plugin_functions rsp;
-execution_plugin_functions execution;
 
 uint8_t execution_hooks[EXECUTION_HOOK_MAPS][EXECUTION_HOOK_WORDS / 8];
 uint8_t execution_hook_pages[EXECUTION_HOOK_MAPS][EXECUTION_HOOK_PAGES / 8];
@@ -65,14 +63,14 @@ unsigned int execution_jumps = 0;
 unsigned int execution_sync_exceptions = 0;
 int execution_reload_pending = 0;
 
-/* Whose each hook is: the execution plugin's, the frontend's (RMG's Lua scripts, see DebugSetMemoryHook), or both.
- * The maps above have a word's bit while either has it, and execution's Execute..Write64 are the dispatchers below,
- * which call the plugin's own functions (l_plugin) for its hooks and the frontend's for its hooks. */
-static uint8_t l_plugin_hooks[EXECUTION_HOOK_MAPS][EXECUTION_HOOK_WORDS / 8];
+/* The frontend's hooks (RMG's Lua scripts and game mods, see DebugSetMemoryHook). The maps above have a word's bit
+ * while the frontend has it, and execution's Execute..Write64 are the dispatchers below, which call the frontend's
+ * functions for its hooks. */
 static uint8_t l_frontend_hooks[EXECUTION_HOOK_MAPS][EXECUTION_HOOK_WORDS / 8];
 static unsigned int l_frontend_hook_count = 0;
 static m64p_memory_hooks l_frontend_hook_functions;
-static execution_plugin_functions l_plugin;
+static m64p_mod_callbacks l_mods;
+static int l_mods_starting = 0; /* (the frontend's hooks can be set while the mods start, before the game runs) */
 
 /* local data structures and functions */
 static const gfx_plugin_functions dummy_gfx = {
@@ -138,38 +136,15 @@ static const rsp_plugin_functions dummy_rsp = {
     dummyrsp_RomClosed
 };
 
-static const execution_plugin_functions dummy_execution = {
-    dummyexecution_PluginGetVersion,
-    dummyexecution_RomOpen,
-    dummyexecution_RomClosed,
-    dummyexecution_InitiateExecution,
-    dummyexecution_Input,
-    dummyexecution_Frame,
-    dummyexecution_Execute,
-    dummyexecution_ExecuteDone,
-    dummyexecution_Read8,
-    dummyexecution_Read16,
-    dummyexecution_Read32,
-    dummyexecution_Read64,
-    dummyexecution_Write8,
-    dummyexecution_Write16,
-    dummyexecution_Write32,
-    dummyexecution_Write64,
-    dummyexecution_StateLoaded,
-    dummyexecution_Reset
-};
-
 static GFX_INFO gfx_info;
 static AUDIO_INFO audio_info;
 static CONTROL_INFO control_info;
 static RSP_INFO rsp_info;
-static EXECUTION_INFO execution_info;
 
 static int l_RspAttached = 0;
 static int l_InputAttached = 0;
 static int l_AudioAttached = 0;
 static int l_GfxAttached = 0;
-static int l_ExecutionAttached = 0;
 
 static unsigned int dummy;
 
@@ -671,115 +646,14 @@ static m64p_error plugin_start_rsp(void)
     return M64ERR_SUCCESS;
 }
 
-static void install_execution_dispatchers(void);
-
 static void clear_execution_hooks(void)
 {
-    memset(l_plugin_hooks, 0, sizeof(l_plugin_hooks));
     memset(l_frontend_hooks, 0, sizeof(l_frontend_hooks));
     l_frontend_hook_count = 0;
     memset(execution_hooks, 0, sizeof(execution_hooks));
     memset(execution_hook_pages, 0, sizeof(execution_hook_pages));
     memset(execution_hook_page_flags, 0, sizeof(execution_hook_page_flags));
     memset(execution_hook_page_count, 0, sizeof(execution_hook_page_count));
-}
-
-static void plugin_disconnect_execution(void)
-{
-    execution = dummy_execution;
-    install_execution_dispatchers();
-    clear_execution_hooks();
-    execution_branch_cancelled = 0;
-    execution_reload_pending = 0;
-    l_ExecutionAttached = 0;
-}
-
-static m64p_error plugin_connect_execution(m64p_dynlib_handle plugin_handle)
-{
-    /* attach the Execution plugin function pointers */
-    if (plugin_handle != NULL)
-    {
-        m64p_plugin_type PluginType;
-        int PluginVersion, APIVersion;
-
-        if (l_ExecutionAttached)
-            return M64ERR_INVALID_STATE;
-
-        if (!GET_FUNC(ptr_PluginGetVersion, execution.getVersion, "PluginGetVersion") ||
-            !GET_FUNC(ptr_RomOpen, execution.romOpen, "RomOpen") ||
-            !GET_FUNC(ptr_RomClosed, execution.romClosed, "RomClosed") ||
-            !GET_FUNC(ptr_InitiateExecution, execution.initiateExecution, "InitiateExecution") ||
-            !GET_FUNC(ptr_Input, execution.input, "Input") ||
-            !GET_FUNC(ptr_Frame, execution.frame, "Frame") ||
-            !GET_FUNC(ptr_Execute, execution.execute, "Execute") ||
-            !GET_FUNC(ptr_ExecuteDone, execution.executeDone, "ExecuteDone") ||
-            !GET_FUNC(ptr_Read8, execution.read8, "Read8") ||
-            !GET_FUNC(ptr_Read16, execution.read16, "Read16") ||
-            !GET_FUNC(ptr_Read32, execution.read32, "Read32") ||
-            !GET_FUNC(ptr_Read64, execution.read64, "Read64") ||
-            !GET_FUNC(ptr_Write8, execution.write8, "Write8") ||
-            !GET_FUNC(ptr_Write16, execution.write16, "Write16") ||
-            !GET_FUNC(ptr_Write32, execution.write32, "Write32") ||
-            !GET_FUNC(ptr_Write64, execution.write64, "Write64"))
-        {
-            DebugMessage(M64MSG_ERROR, "broken execution plugin; function(s) not found.");
-            plugin_disconnect_execution();
-            return M64ERR_INPUT_INVALID;
-        }
-
-        /* optional functions */
-        if (!GET_FUNC(ptr_StateLoaded, execution.stateLoaded, "StateLoaded"))
-            execution.stateLoaded = dummyexecution_StateLoaded;
-        if (!GET_FUNC(ptr_Reset, execution.reset, "Reset"))
-            execution.reset = dummyexecution_Reset;
-        if (!GET_FUNC(ptr_StateSaving, execution.stateSaving, "StateSaving"))
-            execution.stateSaving = NULL;
-        if (!GET_FUNC(ptr_NetplayStart, execution.netplayStart, "NetplayStart"))
-            execution.netplayStart = NULL;
-        if (!GET_FUNC(ptr_NetplayExport, execution.netplayExport, "NetplayExport"))
-            execution.netplayExport = NULL;
-        if (!GET_FUNC(ptr_NetplayImport, execution.netplayImport, "NetplayImport"))
-            execution.netplayImport = NULL;
-        if (!GET_FUNC(ptr_NetplayFrame, execution.netplayFrame, "NetplayFrame"))
-            execution.netplayFrame = NULL;
-        if (!GET_FUNC(ptr_NetplayMessage, execution.netplayMessage, "NetplayMessage"))
-            execution.netplayMessage = NULL;
-        if (!GET_FUNC(ptr_NetplayStateSize, execution.netplayStateSize, "NetplayStateSize") ||
-            !GET_FUNC(ptr_NetplaySaveState, execution.netplaySaveState, "NetplaySaveState") ||
-            !GET_FUNC(ptr_NetplayLoadState, execution.netplayLoadState, "NetplayLoadState") ||
-            !GET_FUNC(ptr_NetplayDropState, execution.netplayDropState, "NetplayDropState"))
-        {
-            /* all four or none */
-            execution.netplayStateSize = NULL;
-            execution.netplaySaveState = NULL;
-            execution.netplayLoadState = NULL;
-            execution.netplayDropState = NULL;
-        }
-        if (!GET_FUNC(ptr_NetplayStateHash, execution.netplayStateHash, "NetplayStateHash"))
-            execution.netplayStateHash = NULL;
-
-        /* check the version info */
-        (*execution.getVersion)(&PluginType, &PluginVersion, &APIVersion, NULL, NULL);
-        if (PluginType != M64PLUGIN_EXECUTION || (APIVersion & 0xffff0000) != (EXECUTION_API_VERSION & 0xffff0000))
-        {
-            DebugMessage(M64MSG_ERROR, "incompatible execution plugin");
-            plugin_disconnect_execution();
-            return M64ERR_INCOMPATIBLE;
-        }
-
-        install_execution_dispatchers();
-        l_ExecutionAttached = 1;
-    }
-    else {
-        plugin_disconnect_execution();
-    }
-
-    return M64ERR_SUCCESS;
-}
-
-static m64p_error plugin_start_execution(void)
-{
-    return M64ERR_SUCCESS;
 }
 
 /* global functions */
@@ -801,8 +675,6 @@ m64p_error plugin_connect(m64p_plugin_type type, m64p_dynlib_handle plugin_handl
             return plugin_connect_input(plugin_handle);
         case M64PLUGIN_RSP:
             return plugin_connect_rsp(plugin_handle);
-        case M64PLUGIN_EXECUTION:
-            return plugin_connect_execution(plugin_handle);
         default:
             return M64ERR_INPUT_INVALID;
     }
@@ -822,8 +694,6 @@ m64p_error plugin_start(m64p_plugin_type type)
             return plugin_start_audio();
         case M64PLUGIN_INPUT:
             return plugin_start_input();
-        case M64PLUGIN_EXECUTION:
-            return plugin_start_execution();
         default:
             return M64ERR_INPUT_INVALID;
     }
@@ -845,13 +715,8 @@ m64p_error plugin_check(void)
     return M64ERR_SUCCESS;
 }
 
-static void save_state(void)
-{
-    main_state_save(1, NULL);
-}
-
-/* jump() for the plugin: continues at the address instead of the current instruction (from Execute), or after the
- * current instruction (from the other callbacks) */
+/* Moves the game's code on to the address: instead of the current instruction (from an execute hook), or after the
+ * current instruction (from the other hooks); see DebugSetPC */
 static void execution_jump(uint32_t address)
 {
     struct r4300_core* r4300 = &g_dev.r4300;
@@ -863,7 +728,7 @@ static void execution_jump(uint32_t address)
      * jumped: about a cycle per 4 bytes forward, and about 2^30 cycles for a jump back (the subtraction wrapped). */
     cp0_update_count(r4300);
 
-    /* In a delay slot, the branch would take the PC away from where the plugin wants it */
+    /* In a delay slot, the branch would take the PC away from where the hook wants it */
     if (r4300->delay_slot)
         execution_branch_cancelled = 1;
 
@@ -945,7 +810,7 @@ static void set_shared_hook(uint32_t addr, int kind, int on)
     }
 
 #if defined(NEW_DYNAREC) && !defined(NO_ASM)
-    /* The dynamic recompiler decides where to call the plugin as it compiles (see new_dynarec.c) */
+    /* The dynamic recompiler decides where to call the hooks as it compiles (see new_dynarec.c) */
     if (g_dev.r4300.emumode == EMUMODE_DYNAREC)
     {
         if (kind == M64HOOK_EXECUTE && was_on != (on != 0))
@@ -979,31 +844,28 @@ static int hooks_access(const uint8_t* map, uint32_t addr, uint32_t size)
     return hook_bit(map, addr) || (size == 8 && hook_bit(map, addr + 4));
 }
 
-/* the plugin's set_hook */
-static void execution_set_hook(uint32_t addr, int kind, int on)
-{
-    if (kind < M64HOOK_EXECUTE || kind > M64HOOK_WRITE)
-        return;
-
-    set_hook_bit(l_plugin_hooks[kind], addr, on);
-    set_shared_hook(addr, kind, hook_bit(l_plugin_hooks[kind], addr) | hook_bit(l_frontend_hooks[kind], addr));
-}
-
 static void dispatch_execute(uint32_t pc)
 {
     if (l_frontend_hook_functions.execute != NULL && hook_bit(l_frontend_hooks[M64HOOK_EXECUTE], pc))
         l_frontend_hook_functions.execute(pc);
-    if (hook_bit(l_plugin_hooks[M64HOOK_EXECUTE], pc))
-        l_plugin.execute(pc);
 }
 
 static void dispatch_execute_done(uint32_t pc)
 {
-    if (hook_bit(l_plugin_hooks[M64HOOK_EXECUTE], pc))
-        l_plugin.executeDone(pc);
+    if (l_frontend_hook_functions.execute_done != NULL && hook_bit(l_frontend_hooks[M64HOOK_EXECUTE], pc))
+        l_frontend_hook_functions.execute_done(pc);
 }
 
-#define DISPATCH_ACCESS(name, kind, type, frontend)                                                    static void dispatch_##name(type* value, uint32_t pc, uint32_t addr)                                    {                                                                                                           if (hooks_access(l_plugin_hooks[kind], addr, sizeof(type)))                                                 l_plugin.name(value, pc, addr);                                                                     if (l_frontend_hook_functions.frontend != NULL && hooks_access(l_frontend_hooks[kind], addr, sizeof(type)))         l_frontend_hook_functions.frontend(pc, addr, sizeof(type), (uint64_t)*value);                   }
+#define DISPATCH_ACCESS(name, kind, type, frontend)                                                    \
+static void dispatch_##name(type* value, uint32_t pc, uint32_t addr)                                    \
+{                                                                                                       \
+    if (l_frontend_hook_functions.frontend != NULL && hooks_access(l_frontend_hooks[kind], addr, sizeof(type))) \
+    {                                                                                                   \
+        uint64_t v = *value;                                                                            \
+        l_frontend_hook_functions.frontend(pc, addr, sizeof(type), &v);                                 \
+        *value = (type)v;                                                                               \
+    }                                                                                                   \
+}
 DISPATCH_ACCESS(read8,   M64HOOK_READ,  uint8_t,  read)
 DISPATCH_ACCESS(read16,  M64HOOK_READ,  uint16_t, read)
 DISPATCH_ACCESS(read32,  M64HOOK_READ,  uint32_t, read)
@@ -1013,31 +875,18 @@ DISPATCH_ACCESS(write16, M64HOOK_WRITE, uint16_t, write)
 DISPATCH_ACCESS(write32, M64HOOK_WRITE, uint32_t, write)
 DISPATCH_ACCESS(write64, M64HOOK_WRITE, uint64_t, write)
 
-/* execution's Execute..Write64 become the dispatchers, after the plugin's (or the dummies) were put there */
-static void install_execution_dispatchers(void)
-{
-    l_plugin.execute     = execution.execute;
-    l_plugin.executeDone = execution.executeDone;
-    l_plugin.read8       = execution.read8;
-    l_plugin.read16      = execution.read16;
-    l_plugin.read32      = execution.read32;
-    l_plugin.read64      = execution.read64;
-    l_plugin.write8      = execution.write8;
-    l_plugin.write16     = execution.write16;
-    l_plugin.write32     = execution.write32;
-    l_plugin.write64     = execution.write64;
-
-    execution.execute     = dispatch_execute;
-    execution.executeDone = dispatch_execute_done;
-    execution.read8       = dispatch_read8;
-    execution.read16      = dispatch_read16;
-    execution.read32      = dispatch_read32;
-    execution.read64      = dispatch_read64;
-    execution.write8      = dispatch_write8;
-    execution.write16     = dispatch_write16;
-    execution.write32     = dispatch_write32;
-    execution.write64     = dispatch_write64;
-}
+const execution_hook_functions execution = {
+    dispatch_execute,
+    dispatch_execute_done,
+    dispatch_read8,
+    dispatch_read16,
+    dispatch_read32,
+    dispatch_read64,
+    dispatch_write8,
+    dispatch_write16,
+    dispatch_write32,
+    dispatch_write64
+};
 
 EXPORT void CALL DebugSetMemoryHooks(const m64p_memory_hooks* hooks)
 {
@@ -1051,7 +900,7 @@ EXPORT void CALL DebugSetMemoryHook(unsigned int addr, int kind, int on)
 {
     int was_on;
 
-    if (!g_EmulatorRunning || kind < M64HOOK_EXECUTE || kind > M64HOOK_WRITE)
+    if ((!g_EmulatorRunning && !l_mods_starting) || kind < M64HOOK_EXECUTE || kind > M64HOOK_WRITE)
         return;
 
     was_on = hook_bit(l_frontend_hooks[kind], addr);
@@ -1062,7 +911,7 @@ EXPORT void CALL DebugSetMemoryHook(unsigned int addr, int kind, int on)
     if (on && l_frontend_hook_count++ == 0)
     {
 #if defined(NEW_DYNAREC) && !defined(NO_ASM)
-        /* the recompiled code without a plugin leaves out what a hook needs (see execution_plugin_attached) */
+        /* the recompiled code without hooks leaves out what a hook needs (see execution_hooks_active) */
         if (g_dev.r4300.emumode == EMUMODE_DYNAREC)
             new_dynarec_execution_memory_hooks_changed();
 #endif
@@ -1070,7 +919,7 @@ EXPORT void CALL DebugSetMemoryHook(unsigned int addr, int kind, int on)
     else if (!on)
         --l_frontend_hook_count;
 
-    set_shared_hook(addr, kind, hook_bit(l_plugin_hooks[kind], addr) | hook_bit(l_frontend_hooks[kind], addr));
+    set_shared_hook(addr, kind, hook_bit(l_frontend_hooks[kind], addr));
 }
 
 EXPORT void CALL DebugSetPC(unsigned int addr)
@@ -1080,122 +929,122 @@ EXPORT void CALL DebugSetPC(unsigned int addr)
     execution_jump(addr);
 }
 
-/* (also while the frontend has hooks: the recompiled code then checks what a plugin's hook may change) */
-int execution_plugin_attached(void)
+/* (while the frontend has hooks: the recompiled code then checks what a hook may change) */
+int execution_hooks_active(void)
 {
-    return l_ExecutionAttached || l_frontend_hook_count > 0;
+    return l_frontend_hook_count > 0;
 }
 
-void initiate_execution_plugin(void)
+void mods_game_start(void)
 {
     clear_execution_hooks();
     execution_branch_cancelled = 0;
     execution_reload_pending = 0;
 
-    execution_info.window = NULL;
-    execution_info.rom_name = ROM_HEADER.Name;
-    execution_info.rom_hash = (uint8_t*)ROM_SETTINGS.MD5;
-    execution_info.set_hook = execution_set_hook;
-    execution_info.pc = r4300_pc_g;
-    execution_info.jump = execution_jump;
-    execution_info.gpr = r4300_regs(&g_dev.r4300);
-    execution_info.fpr = (double*)r4300_cp1_regs(&g_dev.r4300.cp1);
-    execution_info.rdram = mem_base_u32(g_mem_base, MM_RDRAM_DRAM);
-    execution_info.rdram_size = g_dev.rdram.dram_size;
-    execution_info.save_state = save_state;
-    execution_info.set_save_state_slot = main_state_set_slot;
-    execution.initiateExecution(execution_info);
+    if (l_mods.start != NULL)
+    {
+        l_mods_starting = 1;
+        l_mods.start();
+        l_mods_starting = 0;
+    }
 }
 
-void execution_state_loaded(void)
+void plugin_set_mod_callbacks(const m64p_mod_callbacks* callbacks)
 {
-    /* A jump the plugin made in a delay slot belongs to the state before the load */
+    if (callbacks != NULL)
+        l_mods = *callbacks;
+    else
+        memset(&l_mods, 0, sizeof(l_mods));
+}
+
+int mods_state_ready(void)
+{
+    return l_mods.state_ready == NULL || l_mods.state_ready();
+}
+
+/* The mods stop, and the hooks are cleared (a hook left from this game would make the next one start as if it had
+ * hooks, see execution_hooks_active) */
+void mods_game_ended(void)
+{
+    if (l_mods.stop != NULL)
+        l_mods.stop();
+    clear_execution_hooks();
+}
+
+void mods_frame(uint32_t frame)
+{
+    if (l_mods.frame != NULL)
+        l_mods.frame(frame);
+}
+
+void mods_input(int port, unsigned int* buttons)
+{
+    if (l_mods.input != NULL)
+        l_mods.input(port, buttons);
+}
+
+void execution_state_loaded(const void* data, uint32_t size)
+{
+    /* A jump a hook made in a delay slot belongs to the state before the load */
     execution_branch_cancelled = 0;
-    execution.stateLoaded();
+    if (l_mods.state_load != NULL)
+        l_mods.state_load(data, data != NULL ? size : 0);
+}
+
+int execution_state_save(const void** data, uint32_t* size)
+{
+    *data = NULL;
+    *size = 0;
+    if (l_mods.state_save != NULL)
+        l_mods.state_save(data, size);
+    if (*data == NULL)
+        *size = 0;
+    return *size != 0;
 }
 
 int execution_state_saving(void)
 {
-    return execution.stateSaving == NULL || execution.stateSaving();
+    return mods_state_ready();
 }
 
 void execution_reset(int hard)
 {
     execution_branch_cancelled = 0;
-    execution.reset(hard);
-}
-
-void execution_netplay_start(int is_host)
-{
-    if (l_ExecutionAttached && execution.netplayStart != NULL)
-        execution.netplayStart(is_host);
-}
-
-int execution_netplay_export(const void** data, uint32_t* size)
-{
-    *data = NULL;
-    *size = 0;
-    if (!l_ExecutionAttached || execution.netplayExport == NULL)
-        return 0;
-    if (execution.netplayExport(data, size) != 0 || *data == NULL)
-    {
-        DebugMessage(M64MSG_WARNING, "The execution plugin couldn't export its settings for netplay");
-        *data = NULL;
-        *size = 0;
-        return 0;
-    }
-    return 1;
-}
-
-void execution_netplay_import(const void* data, uint32_t size)
-{
-    if (!l_ExecutionAttached || execution.netplayImport == NULL || size == 0)
-        return;
-    if (execution.netplayImport(data, size) != 0)
-        DebugMessage(M64MSG_WARNING, "The execution plugin couldn't import the host's settings for netplay");
+    if (l_mods.reset != NULL)
+        l_mods.reset(hard);
 }
 
 void execution_netplay_frame(uint32_t frame, uint32_t final_frames, int flags)
 {
-    if (l_ExecutionAttached && execution.netplayFrame != NULL)
-        execution.netplayFrame(frame, final_frames, flags);
+    if (l_mods.netplay_frame != NULL)
+        l_mods.netplay_frame(frame, final_frames, flags);
 }
 
 void execution_netplay_message(const void* data, uint32_t size)
 {
-    if (l_ExecutionAttached && execution.netplayMessage != NULL)
-        execution.netplayMessage(data, size);
+    if (l_mods.netplay_message != NULL)
+        l_mods.netplay_message(data, size);
 }
 
-int execution_netplay_can_roll_back(void)
+void execution_netplay_save_state(uint32_t frame)
 {
-    return !l_ExecutionAttached || execution.netplaySaveState != NULL;
+    if (l_mods.netplay_save_state != NULL)
+        l_mods.netplay_save_state(frame);
 }
 
-uint32_t execution_netplay_state_size(void)
+void execution_netplay_load_state(uint32_t frame)
 {
-    return (l_ExecutionAttached && execution.netplayStateSize != NULL) ? execution.netplayStateSize() : 0;
-}
-
-void execution_netplay_save_state(uint32_t frame, void* data)
-{
-    if (l_ExecutionAttached && execution.netplaySaveState != NULL)
-        execution.netplaySaveState(frame, data);
-}
-
-void execution_netplay_load_state(uint32_t frame, const void* data)
-{
-    if (l_ExecutionAttached && execution.netplayLoadState != NULL)
-        execution.netplayLoadState(frame, data);
+    if (l_mods.netplay_load_state != NULL)
+        l_mods.netplay_load_state(frame);
 }
 
 void execution_netplay_drop_state(uint32_t frame)
 {
-    if (l_ExecutionAttached && execution.netplayDropState != NULL)
-        execution.netplayDropState(frame);
+    if (l_mods.netplay_drop_state != NULL)
+        l_mods.netplay_drop_state(frame);
 }
 
 uint64_t execution_netplay_state_hash(void)
 {
-    return (l_ExecutionAttached && execution.netplayStateHash != NULL) ? execution.netplayStateHash() : 0;
+    return l_mods.netplay_state_hash != NULL ? l_mods.netplay_state_hash() * UINT64_C(0x9E3779B97F4A7C15) : 0;
 }

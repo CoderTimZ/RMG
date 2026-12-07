@@ -1226,7 +1226,7 @@ void new_vi(void)
 
     /* during the new netplay, the frame's number in the session, which goes
      * back for frames re-run after a rollback (l_CurrentVI doesn't count them) */
-    execution.frame(netplay_new_active() ? netplay_new_frame() : l_CurrentVI);
+    mods_frame(netplay_new_active() ? netplay_new_frame() : l_CurrentVI);
 
     if (!rerun) {
         if (l_CurrentVI % 30 == 0) {
@@ -1772,14 +1772,6 @@ void main_change_gb_cart(int control_id)
 */
 
 
-/* Whether the dynamic recompiler calls the execution plugin: only the new one on x86-64 does (see
- * new_dynarec_execution_supported) */
-#if defined(NEW_DYNAREC) && NEW_DYNAREC == NEW_DYNAREC_X64 && !defined(NO_ASM)
-#define DYNAREC_CALLS_EXECUTION_PLUGIN 1
-#else
-#define DYNAREC_CALLS_EXECUTION_PLUGIN 0
-#endif
-
 m64p_error main_run(void)
 {
     size_t i, k;
@@ -1865,16 +1857,6 @@ m64p_error main_run(void)
     //During netplay, player 1 is the source of truth for these settings
     netplay_sync_settings(&count_per_op, &count_per_op_denom_pot, &disable_extra_mem, &si_dma_duration, &emumode, &no_compiled_jump);
 
-#if !DYNAREC_CALLS_EXECUTION_PLUGIN
-    /* The execution plugin follows the game's code through the interpreters, and the new dynamic recompiler on
-     * x86-64 (the other dynamic recompilers send it nothing) */
-    if (emumode == EMUMODE_DYNAREC && execution_plugin_attached())
-    {
-        DebugMessage(M64MSG_INFO, "Using the cached interpreter instead of the dynamic recompiler for the execution plugin");
-        emumode = EMUMODE_INTERPRETER;
-    }
-#endif
-
     /* During the new netplay, the host is the source of truth for everything that changes how the game runs */
     if (netplay_new_active())
     {
@@ -1899,13 +1881,6 @@ m64p_error main_run(void)
         count_per_op_denom_pot = netplay_settings.count_per_op_denom_pot;
         disable_extra_mem = netplay_settings.disable_extra_mem;
         si_dma_duration = netplay_settings.si_dma_duration;
-#if !DYNAREC_CALLS_EXECUTION_PLUGIN
-        if (netplay_settings.emumode == EMUMODE_DYNAREC && execution_plugin_attached())
-        {
-            /* (the host's build can, this one can't) */
-            DebugMessage(M64MSG_WARNING, "Netplay: the game runs with the host's CPU emulator, the dynamic recompiler, which can't call the execution plugin in this build; the plugin won't see the game's code here, and this game may drift apart from the others");
-        }
-#endif
         emumode = netplay_settings.emumode;
         no_compiled_jump = netplay_settings.no_compiled_jump;
         ROM_SETTINGS.savetype = (unsigned char)netplay_settings.save_type;
@@ -2214,7 +2189,7 @@ m64p_error main_run(void)
                 dd_rom_size,
                 &dd_disk, dd_idisk);
 
-    // the execution plugin's frame count and the VI/s measurement start again for each game
+    // the mods' frame count and the VI/s measurement start again for each game
     l_CurrentVI = 0;
     l_LastVITime = -1;
 
@@ -2232,10 +2207,7 @@ m64p_error main_run(void)
         StateChanged(M64CORE_SPEED_LIMITER, l_MainSpeedLimit);
     }
 
-    if (netplay_new_active() && execution_plugin_attached())
-        netplay_new_initiate_execution_plugin();
-    else
-        initiate_execution_plugin();
+    mods_game_start();
 
     // Attach rom to plugins
     failure_rval = M64ERR_PLUGIN_FAIL;
@@ -2250,10 +2222,6 @@ m64p_error main_run(void)
     if (!input.romOpen())
     {
         goto on_input_open_failure;
-    }
-    if (!execution.romOpen())
-    {
-        goto on_execution_open_failure;
     }
 
     /* set up the SDL key repeat and event filter to catch keyboard/joystick commands for the core */
@@ -2339,7 +2307,7 @@ m64p_error main_run(void)
     }
 
     rsp.romClosed();
-    execution.romClosed();
+    mods_game_ended();
     input.romClosed();
     audio.romClosed();
     gfx.romClosed();
@@ -2353,8 +2321,7 @@ m64p_error main_run(void)
 on_disk_failure:
     failure_rval = M64ERR_INVALID_STATE;
     rsp.romClosed();
-    execution.romClosed();
-on_execution_open_failure:
+    mods_game_ended();
     input.romClosed();
 on_input_open_failure:
     audio.romClosed();

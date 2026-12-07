@@ -96,6 +96,7 @@ class RomBrowserWidget : public QWidget
     QAction* action_EditGameSettings;
     QAction* action_EditGameInputSettings;
     QAction* action_EditCheats;
+    QAction* action_EditGameMods;
     QAction* action_ResetColumnSizes;
     QAction* action_SetCoverImage;
     QAction* action_RemoveCoverImage;
@@ -153,6 +154,7 @@ class RomBrowserWidget : public QWidget
     void on_Action_EditGameSettings(void);
     void on_Action_EditGameInputSettings(void);
     void on_Action_EditCheats(void);
+    void on_Action_EditGameMods(void);
     void on_Action_ResetColumnSizes(void);
     void on_Action_SetCoverImage(void);
     void on_Action_RemoveCoverImage(void);
@@ -165,6 +167,7 @@ class RomBrowserWidget : public QWidget
     void EditGameSettings(QString file);
     void EditGameInputSettings(QString file);
     void Cheats(QString file);
+    void EditGameMods(QString file);
     void ChangeRomDirectory(void);
     void RomInformation(QString file);
 

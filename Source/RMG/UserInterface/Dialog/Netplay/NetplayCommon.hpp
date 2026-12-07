@@ -33,7 +33,7 @@ namespace NetplayCommon
     // (or the MD5 when the ROM isn't in the cache)
     QString GetGameSettingsSection(QString md5, QString file);
 
-    // Retrieves the RSP, GFX and execution plugin names for the
+    // Retrieves the RSP and GFX plugin names for the
     // game settings section (see GetGameSettingsSection)
     QList<QString> GetPluginNames(QString section);
 

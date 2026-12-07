@@ -19,6 +19,7 @@
 #include "Plugins.hpp"
 #include "Cheats.hpp"
 #include "Lua.hpp"
+#include "GameMods.hpp"
 #include "Error.hpp"
 #include "File.hpp"
 #include "Rom.hpp"
@@ -260,6 +261,7 @@ CORE_EXPORT bool CoreStartEmulation(std::filesystem::path n64rom, std::filesyste
     {
         // Lua scripts run with the game (not with a netplay game)
         CoreLuaGameStarting(netplay || netplay_new);
+        CoreGameModsGameStarting(netplay_new);
 
         m64p_ret = m64p::Core.DoCommand(M64CMD_EXECUTE, 0, nullptr);
         if (m64p_ret != M64ERR_SUCCESS)
@@ -268,6 +270,7 @@ CORE_EXPORT bool CoreStartEmulation(std::filesystem::path n64rom, std::filesyste
             error += m64p::Core.ErrorMessage(m64p_ret);
         }
 
+        CoreGameModsGameEnded();
         CoreLuaGameEnded();
     }
 

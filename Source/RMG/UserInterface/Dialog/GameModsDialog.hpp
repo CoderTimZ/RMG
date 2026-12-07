@@ -1,0 +1,63 @@
+/*
+ * Rosalie's Mupen GUI - https://github.com/Rosalie241/RMG
+ *  Copyright (C) 2020-2026 Rosalie Wanders <rosalie@mailbox.org>
+ *
+ *  This program is free software: you can redistribute it and/or modify
+ *  it under the terms of the GNU General Public License version 3.
+ *  You should have received a copy of the GNU General Public License
+ *  along with this program. If not, see <https://www.gnu.org/licenses/>.
+ */
+#ifndef GAMEMODSDIALOG_HPP
+#define GAMEMODSDIALOG_HPP
+
+#include <RMG-GameMods/Manifest.hpp>
+
+#include <QDialog>
+#include <QWidget>
+
+#include <functional>
+#include <map>
+#include <string>
+#include <vector>
+
+class QFormLayout;
+
+namespace UserInterface
+{
+namespace Dialog
+{
+// A game's Game Mods (RMG-Core/GameMods.hpp): a line per feature with its switch, its settings indented under it,
+// then the package's own settings, all from the package's manifest; the help texts are tooltips
+class GameModsDialog : public QDialog
+{
+    Q_OBJECT
+
+  public:
+    // hostReadOnly: in a netplay session as a guest, where the host's settings are the host's (shown, not changed)
+    // and only each player's own can change
+    GameModsDialog(QWidget* parent, const GameMods::Manifest& manifest,
+                   const std::map<std::string, GameMods::Setting>& values, bool hostReadOnly = false);
+
+    // the settings as the dialog has them
+    std::map<std::string, GameMods::Setting> GetValues(void);
+
+  private:
+    GameMods::Manifest manifest;
+    bool hostReadOnly = false;
+    // each setting's widget: (id, writes the value into the widget, reads it from the widget)
+    struct Field
+    {
+        std::string id;
+        std::function<void(const GameMods::Setting&)> set;
+        std::function<GameMods::Setting(void)> get;
+    };
+    std::vector<Field> fields;
+    std::map<std::string, GameMods::Setting> values;
+
+    void addSettings(QWidget* parent, QFormLayout* layout, const std::vector<GameMods::SettingInfo>& settings);
+    void showValues(const std::map<std::string, GameMods::Setting>& values);
+};
+} // namespace Dialog
+} // namespace UserInterface
+
+#endif // GAMEMODSDIALOG_HPP

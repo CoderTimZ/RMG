@@ -13,6 +13,7 @@
 #include "Dialog/Cheats/CheatsDialog.hpp"
 #include "Dialog/SettingsDialog.hpp"
 #include "Dialog/RomInfoDialog.hpp"
+#include "Dialog/GameModsDialog.hpp"
 #ifdef UPDATER
 #include "UserInterface/Dialog/Update/DownloadUpdateDialog.hpp"
 #include "UserInterface/Dialog/Update/InstallUpdateDialog.hpp"
@@ -29,6 +30,7 @@
 #include "UserInterface/EventFilter.hpp"
 #include "Utilities/QtKeyToSdl3Key.hpp"
 #include "Utilities/QtMessageBox.hpp"
+#include "Utilities/GameModsServer.hpp"
 #include "OnScreenDisplay.hpp"
 #include "Callbacks.hpp"
 #include "VidExt.hpp"
@@ -80,6 +82,7 @@
 #include <RMG-Core/NetplayNew.hpp>
 #include <RMG-Core/Version.hpp>
 #include <RMG-Core/Cheats.hpp>
+#include <RMG-Core/GameMods.hpp>
 #include <RMG-Core/Volume.hpp>
 #include <RMG-Core/Error.hpp>
 #include <RMG-Core/Video.hpp>
@@ -112,6 +115,9 @@ bool MainWindow::Init(QApplication* app, bool showUI, bool launchROM)
     }
 
     this->configureTheme(app);
+
+    // (the connection Game Mods use to talk to their games' servers)
+    new Utilities::GameModsServer(this);
 
     this->initializeUI(launchROM);
     this->initializeActions();
@@ -355,6 +361,8 @@ void MainWindow::initializeUI(bool launchROM)
             &MainWindow::on_RomBrowser_EditGameInputSettings);
     connect(this->ui_Widget_RomBrowser, &Widget::RomBrowserWidget::Cheats, this,
             &MainWindow::on_RomBrowser_Cheats);
+    connect(this->ui_Widget_RomBrowser, &Widget::RomBrowserWidget::EditGameMods, this,
+            &MainWindow::on_RomBrowser_EditGameMods);
     connect(this->ui_Widget_RomBrowser, &Widget::RomBrowserWidget::ChangeRomDirectory, this,
             &MainWindow::on_RomBrowser_ChangeRomDirectory);
     connect(this->ui_Widget_RomBrowser, &Widget::RomBrowserWidget::RomInformation, this,
@@ -2468,6 +2476,27 @@ void MainWindow::on_RomBrowser_EditGameSettings(QString file)
     if (isRefreshingRomList)
     {
         this->ui_Widget_RomBrowser->RefreshRomList();
+    }
+}
+
+void MainWindow::on_RomBrowser_EditGameMods(QString file)
+{
+    CoreRomHeader romHeader;
+    CoreRomSettings romSettings;
+    GameMods::Manifest manifest;
+    if (!CoreGetCachedRomHeaderAndSettings(file.toStdU32String(), nullptr, &romHeader, nullptr, &romSettings) ||
+        !CoreGetGameModsManifest(romHeader, romSettings, manifest))
+    {
+        QtMessageBox::Info(this, "This game has no Game Mods",
+                           "Game Mods are packages in the GameMods folder of RMG's data folder. If this game has one, "
+                           "the log says why it couldn't be read.");
+        return;
+    }
+
+    Dialog::GameModsDialog dialog(this, manifest, CoreGetGameModsSettings(manifest));
+    if (dialog.exec() == QDialog::Accepted && !CoreSetGameModsSettings(manifest, dialog.GetValues()))
+    {
+        this->showErrorMessage("CoreSetGameModsSettings() Failed", QString::fromStdString(CoreGetError()));
     }
 }
 

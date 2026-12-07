@@ -177,7 +177,7 @@ void InterpretOpcode(struct r4300_core* r4300)
 	if (hooked)
 	{
 		execution.execute(pc);
-		if (*r4300_pc(r4300) != pc) return; /* the plugin jumped elsewhere */
+		if (*r4300_pc(r4300) != pc) return; /* a hook jumped elsewhere */
 	}
 
 	exceptions = execution_sync_exceptions;

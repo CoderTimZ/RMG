@@ -214,7 +214,7 @@ struct ll_entry
   u_int reg32;
   u_int start;
   u_int length;
-  u_int stale; // Execution plugin: compiled for hooks that changed since, so never restored (see verify_dirty)
+  u_int stale; // Execution hooks: compiled for hooks that changed since, so never restored (see verify_dirty)
 };
 
 /* linkage */
@@ -299,7 +299,7 @@ static u_int copy_size;
 static struct ll_entry* hash_table[65536][2];
 static struct ll_entry *jump_in[4096];
 static struct ll_entry *jump_dirty[4096];
-// Execution plugin: entries taken out of jump_dirty when marked stale, until their code expires
+// Execution hooks: entries taken out of jump_dirty when marked stale, until their code expires
 static struct ll_entry *jump_stale[4096];
 static struct ll_entry *jump_out[4096];
 static unsigned char restore_candidate[512];
@@ -2091,14 +2091,14 @@ static unsigned int hshift(uint32_t address)
     return ((address & 2) ^ 2) << 3;
 }
 
-/* Execution plugin: the loads and stores below call its Read and Write hooks as the interpreters do (see
+/* Execution hooks: the loads and stores below call the Read and Write hooks as the interpreters do (see
  * mips_instructions.def). The compiled code comes here for RDRAM too when the page has a hook of the kind (see
- * emit_execution_hook_check). pcaddr is the address after the instruction, with bit 0 set in a delay slot. If the
- * plugin jumps, or its hooks or code change, the block is left after the instruction (see execution_resume). */
+ * emit_execution_hook_check). pcaddr is the address after the instruction, with bit 0 set in a delay slot. If a
+ * hook jumps, or the hooks or code change, the block is left after the instruction (see execution_resume). */
 #define EXECUTION_STUB_PC(pcaddr) ((((uint32_t)(pcaddr)) & ~UINT32_C(1)) - 4)
 
 /* Whether an address is in RDRAM through KSEG0 or KSEG1, where reading it has no side effects (for showing the
- * plugin the whole word or doubleword a partial store makes) */
+ * hooks the whole word or doubleword a partial store makes) */
 static int execution_rdram_addr(uint32_t addr)
 {
   return (addr & UINT32_C(0xc0000000)) == UINT32_C(0x80000000) && (addr & UINT32_C(0x1fffffff)) < UINT32_C(0x00800000);
@@ -2108,14 +2108,14 @@ static int execution_rdram_addr(uint32_t addr)
  * execution_request_exit) */
 static int execution_exit_ok = 0;
 
-/* A load or store function that leaves the block without an exception (the plugin jumped, or asked to leave through
+/* A load or store function that leaves the block without an exception (a hook jumped, or asked to leave through
  * execution_request_exit) goes on after its instruction: the load's result and, in a delay slot, where the branch
  * goes are filled in by execution_apply_resume, from do_interrupt, after the stub has written the registers back */
 static struct
 {
   int active;
   uint32_t pc;    // the load's or store's address
-  int branch;     // in a delay slot, and the plugin didn't jump: go where the branch goes
+  int branch;     // in a delay slot, and no hook jumped: go where the branch goes
   int load;       // a load that read its value
   uint64_t value; // the value it read (rdword)
 } execution_resume;
@@ -2133,19 +2133,19 @@ static void execution_stub_exit(int pcaddr, unsigned int exceptions, unsigned in
 {
   struct new_dynarec_hot_state* state = &g_dev.r4300.new_dynarec_hot_state;
   int jumped = execution_jumps != jumps;
-  /* Not when staying in the block, or after an exception the instruction raised (it didn't complete). (Without the
-   * plugin, a stub for a constant address doesn't always check pending_exception, see inline_writestub.) */
-  if(!state->pending_exception || execution_sync_exceptions != exceptions || !execution_plugin_attached()) return;
+  /* Not when staying in the block, or after an exception the instruction raised (it didn't complete). (Without
+   * hooks, a stub for a constant address doesn't always check pending_exception, see inline_writestub.) */
+  if(!state->pending_exception || execution_sync_exceptions != exceptions || !execution_hooks_active()) return;
   /* Nor after an interrupt (pcaddr is its handler) */
   if(!jumped && (uint32_t)state->pcaddr != ((uint32_t)pcaddr & ~UINT32_C(1))) return;
   execution_resume.active = 1;
   execution_resume.pc = EXECUTION_STUB_PC(pcaddr);
-  execution_resume.branch = (pcaddr & 1) && !jumped; // the plugin's jump cancels the branch
+  execution_resume.branch = (pcaddr & 1) && !jumped; // a hook's jump cancels the branch
   execution_resume.load = load;
   execution_resume.value = state->rdword;
 }
 
-/* What the block being compiled calls the plugin for (set as compiling starts) */
+/* What the block being compiled calls the hooks for (set as compiling starts) */
 static int exec_hooks_execute = 0;
 static int exec_hooks_read = 0;
 static int exec_hooks_write = 0;
@@ -2273,7 +2273,7 @@ static void write_dword_new(int pcaddr, int count)
   state->pcaddr = pcaddr&~1;
   r4300->delay_slot = pcaddr & 1;
   EXECUTION_STUB_IN
-  uint64_t v = state->wdword; /* a copy: the plugin may change what is written, not the register */
+  uint64_t v = state->wdword; /* a copy: a hook may change what is written, not the register */
   if (execution_dword_hooked(M64HOOK_WRITE, state->address)) execution.write64(&v, EXECUTION_STUB_PC(pcaddr), state->address);
   /* NOTE: in dynarec, we only need an all-one mask */
   r4300_write_aligned_dword(r4300, state->address, v, ~UINT64_C(0));
@@ -2294,7 +2294,7 @@ static void LWL_new(int pcaddr, int count)
   uint32_t mask = BITS_BELOW_MASK32(8 * n);
   if (r4300_read_aligned_word(r4300, state->address & ~UINT32_C(0x3), &value)) {
     loaded = 1;
-    /* The plugin is shown the whole (aligned) word the bytes come from */
+    /* The hooks are shown the whole (aligned) word the bytes come from */
     if (execution_hooked(M64HOOK_READ, state->address)) execution.read32(&value, EXECUTION_STUB_PC(pcaddr), state->address & ~UINT32_C(3));
     state->rdword = (uint64_t)((state->wword & mask) | (value << shift));
   }
@@ -2315,7 +2315,7 @@ static void LWR_new(int pcaddr, int count)
   uint32_t mask = (n == 3) ? UINT32_C(0) : BITS_ABOVE_MASK32(8 * (n + 1));
   if (r4300_read_aligned_word(r4300, state->address & ~UINT32_C(0x3), &value)) {
     loaded = 1;
-    /* The plugin is shown the whole (aligned) word the bytes come from */
+    /* The hooks are shown the whole (aligned) word the bytes come from */
     if (execution_hooked(M64HOOK_READ, state->address)) execution.read32(&value, EXECUTION_STUB_PC(pcaddr), state->address & ~UINT32_C(3));
     state->rdword = (uint64_t)((state->wword & mask) | (value >> shift));
   }
@@ -2374,7 +2374,7 @@ static void SWL_new(int pcaddr, int count)
   uint32_t mask = (n == 0) ? ~UINT32_C(0) : BITS_BELOW_MASK32(8 * (4 - n));
   const uint32_t aligned = state->address & ~UINT32_C(0x3);
   uint32_t word;
-  /* The plugin is shown the whole word as the store leaves it (and can change all of it) */
+  /* The hooks are shown the whole word as the store leaves it (and can change all of it) */
   if (execution_hooked(M64HOOK_WRITE, aligned) && execution_rdram_addr(aligned) && r4300_read_aligned_word(r4300, aligned, &word)) {
     word = (word & ~mask) | ((state->wword >> shift) & mask);
     execution.write32(&word, EXECUTION_STUB_PC(pcaddr), aligned);
@@ -2397,7 +2397,7 @@ static void SWR_new(int pcaddr, int count)
   uint32_t mask = BITS_ABOVE_MASK32(8 * (3 - n));
   const uint32_t aligned = state->address & ~UINT32_C(0x3);
   uint32_t word;
-  /* The plugin is shown the whole word as the store leaves it (and can change all of it) */
+  /* The hooks are shown the whole word as the store leaves it (and can change all of it) */
   if (execution_hooked(M64HOOK_WRITE, aligned) && execution_rdram_addr(aligned) && r4300_read_aligned_word(r4300, aligned, &word)) {
     word = (word & ~mask) | ((state->wword << shift) & mask);
     execution.write32(&word, EXECUTION_STUB_PC(pcaddr), aligned);
@@ -2420,7 +2420,7 @@ static void SDL_new(int pcaddr, int count)
   uint64_t mask = (n == 0) ? ~UINT64_C(0) : BITS_BELOW_MASK64(8 * (8 - n));
   const uint32_t aligned = state->address & ~UINT32_C(0x7);
   uint64_t dword;
-  /* The plugin is shown the whole doubleword as the store leaves it (and can change all of it) */
+  /* The hooks are shown the whole doubleword as the store leaves it (and can change all of it) */
   if (execution_dword_hooked(M64HOOK_WRITE, aligned) && execution_rdram_addr(aligned) && r4300_read_aligned_dword(r4300, aligned, &dword)) {
     dword = (dword & ~mask) | ((state->wdword >> shift) & mask);
     execution.write64(&dword, EXECUTION_STUB_PC(pcaddr), aligned);
@@ -2443,7 +2443,7 @@ static void SDR_new(int pcaddr, int count)
   uint64_t mask = BITS_ABOVE_MASK64(8 * (7 - n));
   const uint32_t aligned = state->address & ~UINT32_C(0x7);
   uint64_t dword;
-  /* The plugin is shown the whole doubleword as the store leaves it (and can change all of it) */
+  /* The hooks are shown the whole doubleword as the store leaves it (and can change all of it) */
   if (execution_dword_hooked(M64HOOK_WRITE, aligned) && execution_rdram_addr(aligned) && r4300_read_aligned_dword(r4300, aligned, &dword)) {
     dword = (dword & ~mask) | ((state->wdword << shift) & mask);
     execution.write64(&dword, EXECUTION_STUB_PC(pcaddr), aligned);
@@ -3224,16 +3224,16 @@ void dynarec_gen_interrupt(void)
         *candidate = 0;
     }
 
-    /* An interrupt (the plugin's Frame, say) may change the plugin's hooks: then the code goes on at pcaddr, where
+    /* An interrupt (a Game Mod's Frame, say) may change the hooks: then the code goes on at pcaddr, where
      * the branch that called this goes */
     execution_exit_ok = 1;
     gen_interrupt(r4300);
     execution_exit_ok = 0;
 }
 
-/**** Execution plugin ****/
+/**** Execution hooks ****/
 
-/* The plugin's M64HOOK_EXECUTE hooks: a hooked instruction, or a jump or branch whose delay slot is hooked, isn't
+/* The M64HOOK_EXECUTE hooks: a hooked instruction, or a jump or branch whose delay slot is hooked, isn't
  * compiled. Its block ends there with a jump to jump_execution_hook (linkage), which calls execution_hook_new to run
  * it here the way the cached interpreter does (see exec_cached_ops), and goes on at the address that leaves. Hook
  * changes recompile the code they affect (new_dynarec_execution_hook_changed). Read and write hooks are in the load
@@ -3270,14 +3270,14 @@ static int execution_jump_opcode(uint32_t iw)
   return 0;
 }
 
-/* Instructions the plugin can't hook under this recompiler (the cached interpreter's version doesn't update its
+/* Instructions that can't be hooked under this recompiler (the cached interpreter's version doesn't update its
  * memory map) */
 static int execution_unhookable(uint32_t iw)
 {
   return (iw>>26)==0x10&&((iw>>21)&0x1f)==0x10&&((iw&0x3f)==0x02||(iw&0x3f)==0x06); // TLBWI, TLBWR
 }
 
-/* Execute for the instruction at pc (the current PC): 0 if the plugin jumped elsewhere */
+/* Execute for the instruction at pc (the current PC): 0 if a hook jumped elsewhere */
 static int execution_execute(struct r4300_core* r4300, uint32_t pc)
 {
   if(execution_hooked(M64HOOK_EXECUTE, pc))
@@ -3285,7 +3285,7 @@ static int execution_execute(struct r4300_core* r4300, uint32_t pc)
     execution.execute(pc);
     if((uint32_t)r4300->new_dynarec_hot_state.pcaddr!=pc) return 0;
   }
-  /* The instruction is read from memory after this, so a change the plugin made to it is seen */
+  /* The instruction is read from memory after this, so a change a hook made to it is seen */
   execution_reload_pending=0;
   return 1;
 }
@@ -3432,7 +3432,7 @@ static void execution_run_jump(struct r4300_core* r4300, uint32_t pc, uint32_t i
     execution_step(r4300, pc + 4);
     r4300->delay_slot = 0;
     if(execution_branch_cancelled)
-      execution_branch_cancelled = 0; // The plugin jumped elsewhere from the delay slot
+      execution_branch_cancelled = 0; // A hook jumped elsewhere from the delay slot
     else if(state->pending_exception)
       ds_exception = 1; // The delay slot raised an exception: pcaddr is the handler
     else if(take)
@@ -5553,8 +5553,8 @@ static void inline_readstub(int type, int i, u_int addr_const, char addr, struct
 
   restore_regs(reglist);
 
-  // (Or the execution plugin jumped elsewhere from its Read hook)
-  if((signed int)addr_const>=(signed int)0xC0000000||execution_plugin_attached()) {
+  // (Or a Read hook jumped elsewhere)
+  if((signed int)addr_const>=(signed int)0xC0000000||execution_hooks_active()) {
     // Theoretically we can have a pagefault here, if the TLB has never
     // been enabled and the address is outside the range 80000000..BFFFFFFF
     // Write out the registers so the pagefault can be handled.  This is
@@ -5763,8 +5763,8 @@ static void inline_writestub(int type, int i, u_int addr_const, char addr, struc
 
   restore_regs(reglist);
 
-  // (Or the execution plugin jumped elsewhere from its Write hook, or changed its hooks, see execution_exit_ok)
-  if(((signed int)addr_const>=(signed int)0xC0000000)||((addr_const>>16)==0xa430)||((addr_const>>16)==0x8430)||execution_plugin_attached()) {
+  // (Or a Write hook jumped elsewhere, or the hooks changed, see execution_exit_ok)
+  if(((signed int)addr_const>=(signed int)0xC0000000)||((addr_const>>16)==0xa430)||((addr_const>>16)==0x8430)||execution_hooks_active()) {
     // Theoretically we can have a pagefault here, if the TLB has never
     // been enabled and the address is outside the range 80000000..BFFFFFFF
     // Write out the registers so the pagefault can be handled.  This is
@@ -6691,7 +6691,7 @@ void shift_assemble(int i,struct regstat *i_regs)
 }
 #endif
 
-/* Execution plugin: a jne (for add_stub, to the load or store function, which calls the plugin) taken when the page
+/* Execution hooks: a jne (for add_stub, to the load or store function, which calls the hooks) taken when the page
  * of the address in r has a hook of the kind. The page is the address's bits 12-22, as execution_hooked() takes them,
  * so this works for TLB-mapped addresses too. Uses r13 and r14, which the register allocator never hands out. Emitted
  * only while some page has a hook of the kind (see exec_hooks_read). */
@@ -7589,7 +7589,7 @@ static void syscall_assemble(int i,struct regstat *i_regs)
   emit_addimm(HOST_CCREG,CLOCK_DIVIDER*ccadj[i],HOST_CCREG); // CHECK: is this right?  There should probably be an extra cycle...
 #if NEW_DYNAREC == NEW_DYNAREC_X64
   if(hookcall[i])
-    emit_jmp((intptr_t)jump_execution_hook); // Execution plugin (see execution_hook_new)
+    emit_jmp((intptr_t)jump_execution_hook); // Execution hooks (see execution_hook_new)
   else
 #endif
     emit_jmp((intptr_t)jump_syscall);
@@ -9762,7 +9762,7 @@ int new_recompile_block(int addr)
       case 0x3F: assem_strcpy(insn[i],"SD"); type=STORE; break;
       default: assem_strcpy(insn[i],"???"); type=NI; break;
     }
-    /* Execution plugin: a hooked instruction, or a jump or branch whose delay slot is hooked, ends the block and is
+    /* Execution hooks: a hooked instruction, or a jump or branch whose delay slot is hooked, ends the block and is
      * run by execution_hook_new (see syscall_assemble). Not in a delay slot: the jump or branch before it is. */
     hookcall[i]=0;
 #if NEW_DYNAREC == NEW_DYNAREC_X64

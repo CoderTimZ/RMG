@@ -28,7 +28,7 @@
  * the frontend before emulation starts. It also hashes every frame for
  * desync detection (and after a desync, logs the hash's parts and saves the
  * machine's state when the session asks), saves and restores the machine
- * for rollback, and hands the execution plugin's messages over.
+ * for rollback, and hands the game mods' messages over.
  *
  * This is separate from netplay.c, the server-based netplay. */
 
@@ -63,10 +63,6 @@ void netplay_new_stop(void);
 /* replace the values with the host's */
 void netplay_new_sync_settings(m64p_netplay_new_settings* settings);
 void netplay_new_sync_data(m64p_netplay_new_sync kind, void* data, size_t size);
-
-/* starts the execution plugin with the host's settings and state
- * (instead of initiate_execution_plugin()) */
-void netplay_new_initiate_execution_plugin(void);
 
 /* sets up Controls[] for the session; control_ids receives the local
  * controller driving each port (-1 if none) */

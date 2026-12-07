@@ -229,7 +229,7 @@ Used by dynarec only, check should be unnecessary
         if (!r4300->skip_jump)
         {
             exec_cached_ops(r4300);
-            /* Back to the branch's block, for the branch to find its target in (unless the execution plugin jumped
+            /* Back to the branch's block, for the branch to find its target in (unless a hook jumped
              * elsewhere, which cancels the branch) */
             if (!execution_branch_cancelled)
             {

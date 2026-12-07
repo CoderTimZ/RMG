@@ -93,13 +93,6 @@ CORE_EXPORT std::string CoreGetNetplayNewRollbackProblem(std::string rspPlugin, 
     return std::string();
 }
 
-CORE_EXPORT bool CoreNetplayNewExecutionPluginSavesState(std::string executionPlugin)
-{
-    // (mupen64plus-core's plugin.c takes all four or none)
-    return CorePluginHasFunctions(CorePluginType::Execution, executionPlugin,
-                                  {"NetplayStateSize", "NetplaySaveState", "NetplayLoadState", "NetplayDropState"});
-}
-
 //
 // Internal Functions
 //

@@ -217,7 +217,7 @@ new_dyna_stop:
     ret             ;exit dynarec
 
 do_interrupt:
-    call    execution_apply_resume ;a load or store the execution plugin left the block in (see new_dynarec.c)
+    call    execution_apply_resume ;a load or store a hook left the block in (see new_dynarec.c)
     mov     edx,    DWORD[rel g_dev_r4300_new_dynarec_hot_state_stop]
     test    edx,    edx
     jne     new_dyna_stop
@@ -237,7 +237,7 @@ jump_syscall:
     jmp     rax
 
 jump_execution_hook:
-    ;eax = the address of an instruction the execution plugin hooked (see execution_hook_new)
+    ;eax = the address of a hooked instruction (see execution_hook_new)
     mov     DWORD[rel g_dev_r4300_new_dynarec_hot_state_pcaddr],    eax
     mov     DWORD[rel g_dev_r4300_new_dynarec_hot_state_cycle_count],    CCREG
     call    execution_hook_new

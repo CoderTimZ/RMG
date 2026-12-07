@@ -87,7 +87,6 @@ EXPORT m64p_error CALL CoreStartup(int APIVersion, const char *ConfigPath, const
     plugin_connect(M64PLUGIN_GFX, NULL);
     plugin_connect(M64PLUGIN_AUDIO, NULL);
     plugin_connect(M64PLUGIN_INPUT, NULL);
-    plugin_connect(M64PLUGIN_EXECUTION, NULL);
     plugin_connect(M64PLUGIN_CORE, NULL);
 
     savestates_init();
@@ -332,6 +331,9 @@ EXPORT m64p_error CALL CoreDoCommand(m64p_command Command, int ParamInt, void *P
             return M64ERR_SUCCESS;
         case M64CMD_SET_INPUT_CALLBACK:
             *(void**)&g_InputCallback = ParamPtr;
+            return M64ERR_SUCCESS;
+        case M64CMD_SET_MOD_CALLBACKS:
+            plugin_set_mod_callbacks((const m64p_mod_callbacks*)ParamPtr);
             return M64ERR_SUCCESS;
         case M64CMD_TAKE_NEXT_SCREENSHOT:
             if (!g_EmulatorRunning)

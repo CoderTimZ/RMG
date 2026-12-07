@@ -181,7 +181,6 @@ void CreateNetplaySessionDialog::createSession(void)
     QJsonObject jsonFeatures;
     jsonFeatures.insert("rsp_plugin", plugins[0]);
     jsonFeatures.insert("gfx_plugin", plugins[1]);
-    jsonFeatures.insert("execution_plugin", plugins[2]);
 
     QJsonObject json;
     QJsonObject session;

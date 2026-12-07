@@ -33,7 +33,7 @@
 namespace NetplayNew
 {
 // bump whenever messages change; machines with different versions can't play together
-constexpr uint32_t ProtocolVersion = 15;
+constexpr uint32_t ProtocolVersion = 18;
 constexpr uint16_t DefaultPort     = 6420;
 // players and spectators, including the host
 constexpr int MaxPlayers = 8;
@@ -42,6 +42,9 @@ constexpr uint8_t HostPlayer = 0;
 // the biggest game the host sends to a guest who doesn't have it (the
 // biggest N64 cartridge); a bigger one isn't sent, or accepted
 constexpr uint32_t MaxGameBytes = 64 * 1024 * 1024;
+// the biggest Game Mods package the host sends (RMG-Core caps a package's
+// assets at 64 MB)
+constexpr uint32_t MaxModsBytes = 96 * 1024 * 1024;
 
 // Who writes each player's input frames
 enum class Mode : uint8_t
@@ -56,8 +59,7 @@ enum class Mode : uint8_t
     Golf = 2,
     // like Lockstep, but instead of waiting for another player's input,
     // guess it (their last input) and go back to correct the game when the
-    // guess was wrong. With an execution plugin, only when it can save its
-    // state.
+    // guess was wrong.
     Rollback = 3,
 };
 
@@ -74,7 +76,7 @@ constexpr uint32_t RollbackWindow = 8;
 // by guessing instead of by lag (3 frames: 50 ms). Rollbacks this short
 // are hard to see; the rest is lag, as in Lockstep.
 constexpr uint32_t RollbackHide = 3;
-// Execution plugin messages apply this many frames after the input frame
+// Game Mods messages apply this many frames after the input frame
 // that carries them. That's more than the Rollback window, so by the time a
 // machine runs the frame a message applies at, the frame carrying it has
 // arrived (nobody guesses that far ahead): a message never makes a guess wrong.
@@ -104,8 +106,6 @@ struct PlayerInfo
     std::string version;
     std::string rspPlugin;
     std::string gfxPlugin;
-    // empty when no execution plugin is attached
-    std::string executionPlugin;
     // why this player's machine can't roll back, or empty
     std::string rollbackProblem;
 };
@@ -120,7 +120,7 @@ struct RollbackStats
     uint64_t framesRerun = 0;
     // the most frames re-run at once
     uint32_t deepest = 0;
-    // guesses that were wrong only about execution plugin messages (none are
+    // guesses that were wrong only about Game Mods messages (none are
     // expected: see MessageDelayFrames)
     uint64_t messageMisses = 0;
 };
@@ -175,7 +175,7 @@ struct SessionInfo
     // during a game, on this machine (Rollback mode)
     RollbackStats rollback;
 
-    // during a game, on the host: execution plugin messages it sent to a
+    // during a game, on the host: Game Mods messages it sent to a
     // stream's authority again because a player who wrote that stream left
     // (the messages may have gone with them)
     uint32_t messagesResent = 0;
@@ -205,8 +205,7 @@ struct LocalInfo
     std::string version;
     std::string rspPlugin;
     std::string gfxPlugin;
-    std::string executionPlugin;
-    // why this machine can't roll back (its video, RSP or execution plugin), or empty
+    // why this machine can't roll back (its video or RSP plugin), or empty
     std::string rollbackProblem;
 };
 
@@ -302,6 +301,18 @@ class Session
     // EventType::GameReceived); the session lets go of it. Empty if none.
     std::vector<uint8_t> TakeReceivedGame(void);
 
+    // host: the game's Game Mods package (RMG-Core's CoreGetGameModsPackage;
+    // empty if the game has none), which every guest gets now, and whoever
+    // joins later; a game starts once everyone has it. Not during a game.
+    // Setting it again sends the new one.
+    void SetModsData(std::vector<uint8_t> data);
+    // the package everyone runs: the host's (on a guest, once it arrived);
+    // empty if there's none
+    std::vector<uint8_t> ModsData(void);
+    // the game's random seed, the host's (from the game's start), the same
+    // on every machine
+    uint64_t GameSeed(void);
+
     // host: assigns N64 ports (a bitmask) to a player, taking them from anyone else
     void SetPorts(uint8_t player, uint8_t ports);
 #ifdef NETPLAY_NEW_TESTS
@@ -379,7 +390,7 @@ class Session
         // when this machine is the authority: the host asked for a state
         // dump, which marks the next frame it writes (see DumpMark)
         bool pendingMark = false;
-        // the execution plugins' messages in each frame (only frames that
+        // the Game Mods' messages in each frame (only frames that
         // have some), and when this machine is the authority, the ones
         // waiting for the next frame it writes: their numbers (the host
         // numbers them), with their bytes in messageBodies. A frame doesn't
@@ -590,6 +601,28 @@ class Session
         bool noticed = false;
     };
     StateDownload stateDownload;
+
+    // The host's Game Mods package (see SetModsData), which every guest gets
+    // before a game, in parts like the game. On the host: its bytes and MD5,
+    // the parts made of it so far, how far it got to each guest, and who has
+    // it all (or couldn't take it). On a guest: the one arriving, then the
+    // package, in memory only.
+    struct ModsUpload
+    {
+        uint32_t id = 0;
+        std::vector<uint8_t> data;
+        std::string md5;
+        std::vector<GamePart> parts;
+        std::map<uint8_t, Upload> to;
+        std::set<uint8_t> done;
+        std::set<uint8_t> failed;
+    };
+    ModsUpload modsUpload;
+    uint32_t modsSeq = 0;
+    StateDownload modsDownload;
+    std::vector<uint8_t> modsData;
+    // the game's seed (see GameSeed)
+    uint64_t gameSeed = 0;
     // the states this machine has (number -> bytes), until its core loaded
     // them; the messages that load one (message -> state); the frames at
     // whose end one loads (frame -> state), from the final frames of the
@@ -667,6 +700,12 @@ class Session
     void CheckStateUploadLocked(std::vector<Event>& events);
     void HandleStateInfo(PacketReader& reader, std::vector<Event>& events);
     void HandleStatePart(PacketReader& reader, std::vector<Event>& events);
+    // the Game Mods package: (host) to a guest from the start, and its next
+    // parts to everyone, as the links take them; (guest) its start and parts
+    void StartModsUploadLocked(uint8_t player);
+    void SendModsPartsLocked(void);
+    void HandleModsInfo(PacketReader& reader, std::vector<Event>& events);
+    void HandleModsPart(PacketReader& reader, std::vector<Event>& events);
     // a state this machine couldn't receive or load: the game ends for
     // everyone (only here on a spectator, who tells the host it's done with it)
     void StateFailedLocked(const std::string& why, std::vector<Event>& events);
@@ -706,7 +745,7 @@ class Session
     // host plays no port); (host) numbering a new one and sending its bytes
     // to everyone; and passing one on to its stream's authority
     Stream* MessageStreamLocked(void);
-    // what a message is: an execution plugin's, the host's pacing, or the
+    // what a message is: the Game Mods', the host's pacing, or the
     // number of a state everyone loads (u32)
     enum class MessageKind : uint8_t
     {

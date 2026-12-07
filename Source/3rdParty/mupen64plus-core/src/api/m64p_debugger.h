@@ -142,11 +142,11 @@ EXPORT unsigned int CALL DebugMemGetSize(m64p_dbg_memptr_type);
 
 /* DebugSetMemoryHooks(), DebugSetMemoryHook()
  *
- * A frontend's hooks on the game's code and memory (RMG's Lua scripts), through
- * the same mechanism as the execution plugins' hooks, so they work with every
- * CPU emulator, the dynamic recompiler included. DebugSetMemoryHooks sets the
- * functions they call (NULL: none); DebugSetMemoryHook turns a kind of hook
- * (m64p_execution_hook in m64p_plugin.h: 0 execute, 1 read, 2 write) on or off
+ * A frontend's hooks on the game's code and memory (RMG's Lua scripts and Game
+ * Mods), which work with every CPU emulator, the dynamic recompiler included
+ * (on x86-64). DebugSetMemoryHooks sets the functions they call (NULL: none);
+ * DebugSetMemoryHook turns a kind of hook (m64p_execution_hook in
+ * m64p_types.h: 0 execute, 1 read, 2 write) on or off
  * for the 32-bit word of RDRAM at addr (modulo 8 MB, so a KSEG0 address and its
  * KSEG1 mirror share it: the functions check the full address). The hooks are
  * cleared when a game starts and ends. Both work without the debugger, on the
@@ -161,13 +161,37 @@ EXPORT void CALL DebugSetMemoryHook(unsigned int addr, int kind, int on);
 
 /* DebugSetPC()
  *
- * Moves the game's code on to addr, as an execution plugin's jump() does (from
- * a hook: instead of the instruction about to run, or after the current one).
- * On the emulation thread while a game runs.
+ * Moves the game's code on to addr (from a hook: instead of the instruction
+ * about to run, or after the current one). On the emulation thread while a
+ * game runs.
  */
 typedef void (*ptr_DebugSetPC)(unsigned int);
 #if defined(M64P_CORE_PROTOTYPES)
 EXPORT void CALL DebugSetPC(unsigned int addr);
+#endif
+
+/* ExecutionInvalidateCode()
+ *
+ * Tells the cached interpreter and the dynamic recompiler that the frontend
+ * changed code at the address, so they don't keep running the old
+ * instructions. The address is a virtual address in KSEG0 or KSEG1 (like
+ * 0x80001234); both are invalidated. It works without the debugger.
+ */
+typedef void (*ptr_ExecutionInvalidateCode)(uint32_t addr, uint32_t size);
+#if defined(M64P_CORE_PROTOTYPES)
+EXPORT void CALL ExecutionInvalidateCode(uint32_t addr, uint32_t size);
+#endif
+
+/* ExecutionNetplaySendMessage()
+ *
+ * Broadcasts a message from the frontend's game mods to every machine's mods
+ * during the new netplay (see m64p_mod_callbacks.netplay_message in
+ * m64p_types.h), up to M64P_NETPLAY_NEW_MAX_MESSAGE bytes. Returns 0 if it
+ * can't (no netplay game, or the message is too big). On the emulation thread.
+ */
+typedef int (*ptr_ExecutionNetplaySendMessage)(const void* data, uint32_t size);
+#if defined(M64P_CORE_PROTOTYPES)
+EXPORT int CALL ExecutionNetplaySendMessage(const void* data, uint32_t size);
 #endif
 
 /* DebugMemoryStateSize(), DebugMemoryStateRequest()

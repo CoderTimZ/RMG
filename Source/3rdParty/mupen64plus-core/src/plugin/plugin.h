@@ -39,7 +39,6 @@ extern CONTROL Controls[NUM_CONTROLLER];
 #define GFX_API_VERSION       0x20200
 #define AUDIO_API_VERSION     0x20000
 #define INPUT_API_VERSION     0x20101
-#define EXECUTION_API_VERSION 0x20200
 
 /* video plugin function pointers */
 typedef struct _gfx_plugin_functions
@@ -122,47 +121,28 @@ typedef struct _rsp_plugin_functions
 
 extern rsp_plugin_functions rsp;
 
-/* execution plugin function pointers */
-typedef struct _execution_plugin_functions
+/* What the CPU cores call for a hooked instruction or memory access (the frontend's hooks, see DebugSetMemoryHook):
+ * Execute before a hooked instruction and ExecuteDone after it, ReadN after a hooked load and WriteN before a hooked
+ * store (they can change the value) */
+typedef struct _execution_hook_functions
 {
-	ptr_PluginGetVersion    getVersion;
-	ptr_RomOpen             romOpen;
-	ptr_RomClosed           romClosed;
-	ptr_InitiateExecution   initiateExecution;
-	ptr_Input               input;
-	ptr_Frame               frame;
-	ptr_Execute             execute;
-	ptr_ExecuteDone         executeDone;
-	ptr_Read8               read8;
-	ptr_Read16              read16;
-	ptr_Read32              read32;
-	ptr_Read64              read64;
-	ptr_Write8              write8;
-	ptr_Write16             write16;
-	ptr_Write32             write32;
-	ptr_Write64             write64;
-	/* optional: a plugin without them gets the dummy (no-op) versions */
-	ptr_StateLoaded         stateLoaded;
-	ptr_Reset               reset;
-	/* optional, NULL when the plugin doesn't have them */
-	ptr_StateSaving         stateSaving;
-	ptr_NetplayStart        netplayStart;
-	ptr_NetplayExport       netplayExport;
-	ptr_NetplayImport       netplayImport;
-	ptr_NetplayFrame        netplayFrame;
-	ptr_NetplayMessage      netplayMessage;
-	ptr_NetplayStateSize    netplayStateSize;
-	ptr_NetplaySaveState    netplaySaveState;
-	ptr_NetplayLoadState    netplayLoadState;
-	ptr_NetplayDropState    netplayDropState;
-	ptr_NetplayStateHash    netplayStateHash;
-} execution_plugin_functions;
+	void (*execute)(uint32_t pc);
+	void (*executeDone)(uint32_t pc);
+	void (*read8)(uint8_t* value, uint32_t pc, uint32_t addr);
+	void (*read16)(uint16_t* value, uint32_t pc, uint32_t addr);
+	void (*read32)(uint32_t* value, uint32_t pc, uint32_t addr);
+	void (*read64)(uint64_t* value, uint32_t pc, uint32_t addr);
+	void (*write8)(uint8_t* value, uint32_t pc, uint32_t addr);
+	void (*write16)(uint16_t* value, uint32_t pc, uint32_t addr);
+	void (*write32)(uint32_t* value, uint32_t pc, uint32_t addr);
+	void (*write64)(uint64_t* value, uint32_t pc, uint32_t addr);
+} execution_hook_functions;
 
-extern execution_plugin_functions execution;
+extern const execution_hook_functions execution;
 
-/* The plugin's hooks: a bit per word of RDRAM for each kind (m64p_execution_hook), set by the plugin through set_hook().
- * Addresses are taken modulo 8 MB, so a KSEG0 address and its KSEG1 mirror share a bit, and the plugin checks the full
- * address itself. execution_hook_pages has a bit per 4 KB page for the pages with a hook (256 bytes per kind, which
+/* The hooks: a bit per word of RDRAM for each kind (m64p_execution_hook), set by the frontend through
+ * DebugSetMemoryHook. Addresses are taken modulo 8 MB, so a KSEG0 address and its KSEG1 mirror share a bit, and the
+ * frontend checks the full address itself. execution_hook_pages has a bit per 4 KB page for the pages with a hook (256 bytes per kind, which
  * stay in the L1 cache), so most checks never read the 256 KB maps. */
 #define EXECUTION_HOOK_MAPS 3
 #define EXECUTION_HOOK_WORDS (UINT32_C(0x800000) / 4)
@@ -175,24 +155,24 @@ extern uint8_t execution_hook_pages[EXECUTION_HOOK_MAPS][EXECUTION_HOOK_PAGES / 
 extern uint8_t execution_hook_page_flags[EXECUTION_HOOK_MAPS][EXECUTION_HOOK_PAGES];
 extern unsigned int execution_hook_page_count[EXECUTION_HOOK_MAPS];
 
-/* Set when the plugin calls jump() during a delay slot: the branch the delay slot belongs to is not taken, so execution
- * continues where the plugin jumped (the interpreters' branch code and the dynamic recompiler's execution_hook_new
+/* Set when a hook moves the PC (DebugSetPC) during a delay slot: the branch the delay slot belongs to is not taken, so
+ * execution continues where the hook jumped (the interpreters' branch code and the dynamic recompiler's execution_hook_new
  * check and clear it) */
 extern int execution_branch_cancelled;
 
-/* Counts the plugin's calls of jump() (the dynamic recompiler tells them from exceptions with it) */
+/* Counts the hooks' jumps (DebugSetPC; the dynamic recompiler tells them from exceptions with it) */
 extern unsigned int execution_jumps;
 
 /* Counts the exceptions an instruction raised itself (not interrupts): ExecuteDone isn't sent for an instruction that
  * didn't complete because of one */
 extern unsigned int execution_sync_exceptions;
 
-/* Set when the plugin invalidated cached code: the cached interpreter reloads the current block before its next
- * instruction, so a change to code just ahead of the current instruction is seen right away (the dynamic recompiler
- * leaves the current block where it can, see new_dynarec_execution_code_changed) */
+/* Set when a hook invalidated cached code (ExecutionInvalidateCode): the cached interpreter reloads the current block
+ * before its next instruction, so a change to code just ahead of the current instruction is seen right away (the
+ * dynamic recompiler leaves the current block where it can, see new_dynarec_execution_code_changed) */
 extern int execution_reload_pending;
 
-extern int execution_plugin_attached(void);
+extern int execution_hooks_active(void);
 
 /* waits until the video plugin's RDP has written everything to RDRAM (for
  * plugins that write it asynchronously; others are done already) */
@@ -208,29 +188,33 @@ extern void plugin_load_rdp_state(const void* data);
 extern unsigned int plugin_rsp_state_size(void);
 extern void plugin_save_rsp_state(void* data);
 extern void plugin_load_rsp_state(const void* data);
-extern void initiate_execution_plugin(void);
-extern void execution_state_loaded(void);
-/* Before a save state is made: 0 if the execution plugin puts it off (see ptr_StateSaving) */
+/* As the game starts: clears the hooks and starts the mods */
+extern void mods_game_start(void);
+/* After a save state was loaded: the mods' section of it (NULL, 0 if it has none; see m64p_mod_callbacks.state_load) */
+extern void execution_state_loaded(const void* data, uint32_t size);
+/* As a save state is made: the mods' section for it (0 if they have none; see m64p_mod_callbacks.state_save) */
+extern int execution_state_save(const void** data, uint32_t* size);
+/* Before a save state is made: 0 if the mods put it off (see mods_state_ready) */
 extern int execution_state_saving(void);
+/* The frontend's game mods (M64CMD_SET_MOD_CALLBACKS; NULL: none) */
+extern void plugin_set_mod_callbacks(const m64p_mod_callbacks* callbacks);
+/* Whether the mods can be saved now (see m64p_mod_callbacks.state_ready) */
+extern int mods_state_ready(void);
+extern void mods_game_ended(void);
+extern void mods_frame(uint32_t frame);
+extern void mods_input(int port, unsigned int* buttons);
 extern void execution_reset(int hard);
 
-/* the new netplay (see NetplayStart in m64p_plugin.h); the export and import return 0 if the plugin has nothing */
-extern void execution_netplay_start(int is_host);
-extern int execution_netplay_export(const void** data, uint32_t* size);
-extern void execution_netplay_import(const void* data, uint32_t size);
+/* the new netplay (see m64p_mod_callbacks' netplay_* in m64p_types.h) */
 extern void execution_netplay_frame(uint32_t frame, uint32_t final_frames, int flags);
 extern void execution_netplay_message(const void* data, uint32_t size);
-/* whether the plugin can be rolled back (no plugin is attached, or it exports the four state functions,
- * NetplayStateSize, NetplaySaveState, NetplayLoadState and NetplayDropState) */
-extern int execution_netplay_can_roll_back(void);
-extern uint32_t execution_netplay_state_size(void);
-extern void execution_netplay_save_state(uint32_t frame, void* data);
-extern void execution_netplay_load_state(uint32_t frame, const void* data);
+extern void execution_netplay_save_state(uint32_t frame);
+extern void execution_netplay_load_state(uint32_t frame);
 extern void execution_netplay_drop_state(uint32_t frame);
-/* (the rollback self-test) a hash of the plugin's state, 0 if it has none */
+/* (the rollback self-test and the desync check) a hash of the mods' state, 0 if they have none */
 extern uint64_t execution_netplay_state_hash(void);
 
-/* Whether the plugin hooked the word at the address for a kind of call (an m64p_execution_hook) */
+/* Whether the frontend hooked the word at the address for a kind of call (an m64p_execution_hook) */
 static inline int execution_hooked(int kind, uint32_t addr) {
 	uint32_t page = (addr >> 12) & (EXECUTION_HOOK_PAGES - 1);
 	uint32_t word = (addr >> 2) & (EXECUTION_HOOK_WORDS - 1);

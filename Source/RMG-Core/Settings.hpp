@@ -69,7 +69,6 @@ enum class SettingsID
     Core_AUDIO_Plugin,
     Core_INPUT_Plugin,
     Core_RSP_Plugin,
-    Core_EXECUTION_Plugin,
 
     // Core 64DD ROM Settings
     Core_64DD_JapaneseIPL,
@@ -146,7 +145,6 @@ enum class SettingsID
     Game_AUDIO_Plugin,
     Game_INPUT_Plugin,
     Game_RSP_Plugin,
-    Game_EXECUTION_Plugin,
 
     // Whether every ROM with the game's internal name shares its saves and
     // settings (stored in the internal name's section)

@@ -100,7 +100,7 @@ struct Machine
     unsigned slowDowns = 0;
     // frames below this were final when the machine stopped
     unsigned finalFrames = 0;
-    // execution plugin messages: the ones this machine's stand-in plugin
+    // Game Mods messages: the ones this machine's stand-in mods
     // sent, and the ones each frame delivered (in the end, after re-runs)
     std::vector<std::string> sent;
     std::vector<std::vector<std::string>> delivered;
@@ -789,8 +789,6 @@ struct Scenario
     unsigned spectatorBlipAt = 0;
     // RMG_NETPLAY_NEW_DELAY_MS for this scenario (0: none)
     unsigned delayMs = 0;
-    // the execution plugin every machine has (none: empty)
-    std::string hostExecutionPlugin;
     // the host sends a message every frame for 30 frames from this one (0: it doesn't)
     unsigned hostMessageBurstAt = 0;
     // everyone sends the messages of large_messages_of too
@@ -849,7 +847,7 @@ static bool run(const Scenario& scenario)
     }
 
     std::string error;
-    LocalInfo info{"Host", "v1", "rsp", "gfx", scenario.hostExecutionPlugin, ""};
+    LocalInfo info{"Host", "v1", "rsp", "gfx", ""};
     // the host can always send the game: guests who have it get nothing
     std::vector<uint8_t> game = fake_rom(scenario.sendGame ? 6 * 1024 * 1024 + 1000 : 256 * 1024, scenario.port);
     if (!host.session->Host(scenario.port, info, "Test Game", scenario.sendGame ? rom_md5(game) : "ABC", scenario.internalName, error))
@@ -859,7 +857,6 @@ static bool run(const Scenario& scenario)
     }
     host.session->SetGameData(game);
     info.name = "Player";
-    info.executionPlugin = scenario.hostExecutionPlugin;
     if (!player.session->Join(g_address, scenario.port, info, error))
     {
         std::printf("  join failed: %s\n", error.c_str());
@@ -2194,7 +2191,7 @@ int main()
             m->session = std::make_unique<Session>([m](const Event& event) { on_event(*m, event); });
         }
         std::vector<uint8_t> game = fake_rom(4 * 1024 * 1024, 7);
-        LocalInfo info{"Host", "v1", "rsp", "gfx", "", ""};
+        LocalInfo info{"Host", "v1", "rsp", "gfx", ""};
         std::string error;
         bool good = host.session->Host(47142, info, "Test Game", rom_md5(game), "", error);
         host.session->SetGameData(game);
@@ -2266,31 +2263,88 @@ int main()
         ok = good && ok;
     }
 
-    // Rollback isn't available with an execution plugin that can't save its state
+    // Everyone gets the host's Game Mods package before a game, also a guest
+    // who joins later, and the game waits for it; everyone gets the host's
+    // seed with the game; a new package (or none) replaces the one there was
     {
-        std::printf("=== Rollback refused with an execution plugin that can't save its state\n");
+        std::printf("=== Everyone gets the host's Game Mods\n");
+        set_env("RMG_NETPLAY_NEW_DELAY_MS", "20");
+        Machine host{"host"}, early{"early"}, late{"late"};
+        for (Machine* m : {&host, &early, &late})
+        {
+            m->session = std::make_unique<Session>([m](const Event& event) { on_event(*m, event); });
+        }
+        // (half of it compresses, half doesn't)
+        std::vector<uint8_t> mods = fake_rom(600 * 1024, 11);
+        LocalInfo info{"Host", "v1", "rsp", "gfx", ""};
+        std::string error, reason;
+        bool good = host.session->Host(47144, info, "Test Game", "ABC", "", error);
+        host.session->SetModsData(mods);
+        info.name = "Early";
+        good = good && early.session->Join(g_address, 47144, info, error) &&
+               wait_for(5, [&]() { return early.session->GetInfo().myId != NoPlayer; });
+        early.session->SetHasGame(true, info);
+        // the game waits until the package is there
+        bool waited = good && wait_for(5, [&]() {
+                          return !host.session->CanStart(reason) && reason.find("Game Mods") != std::string::npos;
+                      });
+        std::printf("  while it arrives: %s\n", reason.c_str());
+        bool first = wait_for(30, [&]() { return host.session->CanStart(reason); }) && early.session->ModsData() == mods;
+
+        // one who joins later gets it too
+        info.name = "Late";
+        good = good && late.session->Join(g_address, 47144, info, error) &&
+               wait_for(5, [&]() { return late.session->GetInfo().myId != NoPlayer; });
+        late.session->SetHasGame(true, info);
+        bool second = wait_for(30, [&]() { return host.session->CanStart(reason); }) && late.session->ModsData() == mods;
+
+        // the seed is the host's everywhere
+        bool started = host.session->Start({}, error) &&
+                       wait_for(5, [&]() { return early.starting.load() && late.starting.load(); });
+        uint64_t seed = host.session->GameSeed();
+        bool seeds = started && seed != 0 && early.session->GameSeed() == seed && late.session->GameSeed() == seed;
+        host.session->GameStopped();
+        bool stopped = wait_for(5, [&]() {
+            return !early.session->GetInfo().playing && !late.session->GetInfo().playing && !host.session->GetInfo().playing;
+        });
+
+        // none replaces it
+        host.session->SetModsData({});
+        bool none = stopped && wait_for(10, [&]() {
+                        return host.session->CanStart(reason) && early.session->ModsData().empty() &&
+                               late.session->ModsData().empty();
+                    });
+        // and a new one replaces that
+        std::vector<uint8_t> other = fake_rom(40 * 1024, 12);
+        host.session->SetModsData(other);
+        bool replaced = none && wait_for(10, [&]() {
+                            return host.session->CanStart(reason) && early.session->ModsData() == other &&
+                                   late.session->ModsData() == other;
+                        });
+        std::printf("  waited %d, early %d, late %d, seed %016llx the same %d, none %d, replaced %d\n", waited, first,
+                    second, static_cast<unsigned long long>(seed), seeds, none, replaced);
+        late.session->Leave();
+        early.session->Leave();
+        host.session->Leave();
+        set_env("RMG_NETPLAY_NEW_DELAY_MS", nullptr);
+        good = good && waited && first && second && seeds && none && replaced;
+        std::printf("  %s\n", good ? "PASS" : "FAIL");
+        ok = good && ok;
+    }
+
+    // Rollback isn't available with a plugin that can't save its state
+    {
+        std::printf("=== Rollback refused with a plugin that can't save its state\n");
         Scenario s;
         s.port = 47133;
         Session host([](const Event&) {});
-        LocalInfo info{"Host", "v1", "rsp", "gfx", "Golf Plugin", "execution plugin can't save its state for rollback"};
+        LocalInfo info{"Host", "v1", "rsp", "gfx", "video plugin can't save its state for rollback"};
         std::string error;
         bool refused = host.Host(s.port, info, "Test Game", "ABC", "", error) &&
                        !host.SetMode(Mode::Rollback, HostPlayer, error) && !error.empty() &&
                        host.GetInfo().mode == Mode::Lockstep;
         std::printf("  %s\n  %s\n", error.c_str(), refused ? "PASS" : "FAIL");
         ok = refused && ok;
-        host.Leave();
-    }
-    // and is with one that saves it
-    {
-        std::printf("=== Rollback allowed with an execution plugin that saves its state\n");
-        Session host([](const Event&) {});
-        LocalInfo info{"Host", "v1", "rsp", "gfx", "Party Plugin", ""};
-        std::string error;
-        bool allowed = host.Host(47134, info, "Test Game", "ABC", "", error) &&
-                       host.SetMode(Mode::Rollback, HostPlayer, error) && host.GetInfo().mode == Mode::Rollback;
-        std::printf("  %s\n", allowed ? "PASS" : ("FAIL: " + error).c_str());
-        ok = allowed && ok;
         host.Leave();
     }
 
@@ -2300,7 +2354,7 @@ int main()
         std::printf("=== A spectator can't be the authority\n");
         Session host([](const Event&) {});
         Session watcher([](const Event&) {});
-        LocalInfo info{"Host", "v1", "rsp", "gfx", "", ""};
+        LocalInfo info{"Host", "v1", "rsp", "gfx", ""};
         std::string error;
         bool refused = host.Host(47137, info, "Test Game", "ABC", "", error);
         info.name = "Watcher";

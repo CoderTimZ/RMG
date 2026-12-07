@@ -107,7 +107,6 @@ typedef enum {
   M64PLUGIN_GFX,
   M64PLUGIN_AUDIO,
   M64PLUGIN_INPUT,
-  M64PLUGIN_EXECUTION,
   M64PLUGIN_CORE
 } m64p_plugin_type;
 
@@ -178,7 +177,8 @@ typedef enum {
   M64CMD_SET_VIDEO_CROP,
   M64CMD_SET_PAUSED_CALLBACK, /* a m64p_frame_callback the core calls on the emulation thread about every 10 ms while
                                  the game is paused, with the current frame number (RMG's Lua scripts run on it) */
-  M64CMD_SET_INPUT_CALLBACK   /* a m64p_controller_callback for the controller reads the game gets an answer to */
+  M64CMD_SET_INPUT_CALLBACK,  /* a m64p_controller_callback for the controller reads the game gets an answer to */
+  M64CMD_SET_MOD_CALLBACKS    /* a m64p_mod_callbacks (or NULL) for the frontend's game mods */
 } m64p_command;
 
 /* M64CMD_SET_INPUT_CALLBACK: called on the emulation thread for each controller the game read, with its port (0-3)
@@ -187,13 +187,85 @@ typedef enum {
 typedef void (*m64p_controller_callback)(int port, unsigned int* buttons);
 
 /* The functions a frontend's memory hooks call (see DebugSetMemoryHooks in m64p_debugger.h), on the emulation thread
- * as the CPU runs: execute before the instruction at pc runs, read after a load from addr (its value), write before a
- * store to addr (the value it stores); size is in bytes */
+ * as the CPU runs: execute before the instruction at pc runs and execute_done after it ran (not for an instruction
+ * that raised an exception), read after a load from addr (the value the game gets, which it may change), write before
+ * a store to addr (the value stored, which it may change); size is in bytes. Members may be NULL. */
 typedef struct {
   void (*execute)(uint32_t pc);
-  void (*read)(uint32_t pc, uint32_t addr, uint32_t size, uint64_t value);
-  void (*write)(uint32_t pc, uint32_t addr, uint32_t size, uint64_t value);
+  void (*execute_done)(uint32_t pc);
+  void (*read)(uint32_t pc, uint32_t addr, uint32_t size, uint64_t* value);
+  void (*write)(uint32_t pc, uint32_t addr, uint32_t size, uint64_t* value);
 } m64p_memory_hooks;
+
+/* The kinds of memory hook (see DebugSetMemoryHook in m64p_debugger.h) */
+typedef enum {
+  M64HOOK_EXECUTE = 0, /* execute before the instruction at the address runs, and execute_done after it */
+  M64HOOK_READ,        /* read for loads from the address */
+  M64HOOK_WRITE        /* write for stores to it */
+} m64p_execution_hook;
+
+/* M64CMD_SET_MOD_CALLBACKS: the frontend's game mods (RMG's Game Mods), which change the game through its memory
+ * hooks (DebugSetMemoryHooks) and keep data of their own: in save states (a section after the core's state), in the
+ * new netplay's rollback snapshots and desync hash, and in netplay messages tied to frames (sent with
+ * ExecutionNetplaySendMessage, see m64p_debugger.h). All on the emulation thread; any member may be NULL. */
+typedef struct {
+  /* The game starts, before its first instruction: the hooks were cleared, and DebugSetMemoryHook works from here on
+   * (also within this call) */
+  void (*start)(void);
+  /* The game ended */
+  void (*stop)(void);
+  /* At the end of each frame: frames re-run after a rollback too, with the session's frame number during the new
+   * netplay */
+  void (*frame)(uint32_t frame);
+  /* Each controller read the game got an answer to: its port (0-3) and the buttons it reads (a BUTTONS, see
+   * m64p_plugin.h), which the mods may change */
+  void (*input)(int port, unsigned int* buttons);
+  /* A save state's data: *data and *size, valid until the next call (none: size 0) */
+  void (*state_save)(const void** data, uint32_t* size);
+  /* After a save state was loaded, with its data (none: NULL, 0) */
+  void (*state_load)(const void* data, uint32_t size);
+  /* 0 while the mods are in the middle of something a state can't hold (a script waiting for the game within the
+   * frame): save states, rollback snapshots, desync dumps and the host's state loads wait for the next safe point */
+  int (*state_ready)(void);
+  /* After a reset (hard: the power was cycled) */
+  void (*reset)(int hard);
+  /* The new netplay.
+   *
+   * netplay_frame(frame, final_frames, flags): at the start of every frame, also while frames are re-run after a
+   * rollback: once for each frame run, the first frame run again included (right after its netplay_load_state). The
+   * frame's number is the one frame() gets at its end (the session's frame number, which goes back for frames run
+   * again). Frames before final_frames are final: their input won't change. The mods do what reaches outside the game
+   * (sending to a server, writing files, logging) only for final frames: they wait for them, and forget what they
+   * were going to do for frames they go back from (netplay_load_state). A final frame can still be run again (a
+   * rollback goes back to the newest frame the core saved before the wrong guess), but with the same input it does
+   * the same, so what it did outside the game was done already and is skipped. flags: NETPLAY_FRAME_RERUN when the
+   * frame is run again after a rollback; NETPLAY_FRAME_SPEAKER when this machine is the one that talks to services
+   * outside the session (one machine at a time: the host in RMG's new netplay).
+   *
+   * netplay_message(data, size): a message the mods broadcast with the core's ExecutionNetplaySendMessage, on every
+   * machine at the end of the same frame (and again when that frame is re-run), the one the session decides (see
+   * get_message in m64p_netplay_new_callbacks). The mods apply what a server tells them here, rather than when it
+   * arrives, so every game applies it at the same point.
+   *
+   * Rollback: the mods keep their rollback snapshots themselves, by frame. The core has them save their state with
+   * each state it saves (netplay_save_state, at the start of the frame), restore it when it goes back to that frame
+   * (netplay_load_state, the frames after it are then run again) and drop it when it can't go back that far anymore
+   * (netplay_drop_state). When it goes back, the core also drops the saves of the frames after that one.
+   *
+   * netplay_state_hash(): a hash of the mods' state, for the desync check and the core's rollback self-test
+   * (RMG_NETPLAY_NEW_ROLLBACK_TEST): it must be the same at the end of a frame run again as at the end of its first
+   * run. */
+  void (*netplay_frame)(uint32_t frame, uint32_t final_frames, int flags);
+  void (*netplay_message)(const void* data, uint32_t size);
+  void (*netplay_save_state)(uint32_t frame);
+  void (*netplay_load_state)(uint32_t frame);
+  void (*netplay_drop_state)(uint32_t frame);
+  uint64_t (*netplay_state_hash)(void);
+} m64p_mod_callbacks;
+
+/* m64p_mod_callbacks.netplay_frame's flags */
+#define NETPLAY_FRAME_RERUN   1
+#define NETPLAY_FRAME_SPEAKER 2
 
 typedef struct {
   uint32_t address;
@@ -263,11 +335,11 @@ typedef struct {
  * one of those frames, the core goes back to it and re-runs the frames from
  * there to where it was, quickly and without showing or playing them.
  *
- * Messages: an execution plugin can broadcast a message (bytes of its own
- * format) to every machine's plugin with send_message(). The session puts
+ * Messages: the frontend's game mods can broadcast a message (bytes of their
+ * own format) to every machine's mods with send_message(). The session puts
  * it into an input frame, and at the end of a later frame of the session's
  * choosing (the same everywhere) every machine's core hands it to its
- * plugin (get_message), so every game applies it at the same point.
+ * mods (get_message), so every game applies it at the same point.
  *
  * Savestates: the host can load one during a game (request_load_state). The
  * session sends it to everyone, and at the end of a frame of its choosing
@@ -275,7 +347,7 @@ typedef struct {
  * same point of the game. Anyone can save one; that changes nothing in the
  * game. */
 
-#define M64P_NETPLAY_NEW_API_VERSION 0x010B00
+#define M64P_NETPLAY_NEW_API_VERSION 0x010C00
 
 /* the largest message send_message() takes */
 #define M64P_NETPLAY_NEW_MAX_MESSAGE 32768
@@ -292,8 +364,6 @@ typedef enum {
   M64P_NETPLAY_NEW_SYNC_EEPROM,
   M64P_NETPLAY_NEW_SYNC_FLASHRAM,
   M64P_NETPLAY_NEW_SYNC_SRAM,
-  M64P_NETPLAY_NEW_SYNC_EXECUTION_SIZE, /* uint32_t: the size of the next one */
-  M64P_NETPLAY_NEW_SYNC_EXECUTION,      /* the execution plugin's settings and state (see NetplayExport) */
   M64P_NETPLAY_NEW_SYNC_RSP_SETTINGS    /* the RSP plugins' settings that change how the game runs (the core's own format) */
 } m64p_netplay_new_sync;
 
@@ -372,7 +442,7 @@ typedef struct {
   /* A hash of the emulated machine's core state at the end of a frame (re-run
    * ones too), for noticing when players' games drift apart: the CPU's and
    * the FPU's registers, CP0, the event queue, the SI's registers, the PIF's
-   * RAM and the execution plugin's state. Memory isn't part of it (it can
+   * RAM and the game mods' state. Memory isn't part of it (it can
    * differ by pixels a video plugin copied from the GPU). It depends on the
    * input up to that frame. Called before frame_end. May be NULL. */
   void (*frame_hash)(void* context, unsigned int frame, uint32_t hash);
@@ -392,11 +462,11 @@ typedef struct {
 
   /* Messages (all four may be NULL).
    *
-   * Broadcasts a message from this machine's execution plugin, up to
+   * Broadcasts a message from this machine's game mods, up to
    * M64P_NETPLAY_NEW_MAX_MESSAGE bytes. Returns 0 if it can't be sent. */
   int (*send_message)(void* context, const void* data, unsigned int size);
 
-  /* The messages to hand to the plugin at the end of a frame, in order
+  /* The messages to hand to the mods at the end of a frame, in order
    * (index 0, 1, ...). Called at the end of the frame, after get_input.
    * Returns the message's bytes, valid until the next call, and sets *size;
    * NULL when there are no more. The session decides which messages apply at
@@ -407,8 +477,8 @@ typedef struct {
   const void* (*get_message)(void* context, unsigned int frame, unsigned int index, unsigned int* size);
 
   /* Whether this machine talks to services outside the session (like a
-   * bingo site) for the execution plugin. One machine does at a time; the
-   * others' plugins only take part through messages. Asked at every frame
+   * bingo site) for the game mods. One machine does at a time; the
+   * others' mods only take part through messages. Asked at every frame
    * boundary (RMG's session answers 1 on the host, which a game keeps: a
    * session without its host ends). */
   int (*speaker)(void* context);

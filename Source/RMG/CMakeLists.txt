@@ -6,6 +6,8 @@ set(CMAKE_AUTORCC ON)
 set(CMAKE_AUTOUIC ON)
 
 find_package(Qt6 COMPONENTS Gui Widgets Core REQUIRED)
+# (Game Mods talk to their games' servers over WebSockets)
+find_package(Qt6 COMPONENTS WebSockets REQUIRED)
 
 if (NOT WIN32)
     find_package(Qt6 REQUIRED COMPONENTS DBus)
@@ -75,6 +77,7 @@ set(RMG_SOURCES
     UserInterface/Dialog/LogDialog.cpp
     UserInterface/Dialog/LogDialog.ui
     UserInterface/Dialog/LuaScriptsDialog.cpp
+    UserInterface/Dialog/GameModsDialog.cpp
     UserInterface/NoFocusDelegate.cpp
     UserInterface/EventFilter.cpp
     UserInterface/UIResources.rc
@@ -83,6 +86,7 @@ set(RMG_SOURCES
     Thread/EmulationThread.cpp
     Utilities/QtKeyToSdl3Key.cpp
     Utilities/QtMessageBox.cpp
+    Utilities/GameModsServer.cpp
     OnScreenDisplay.cpp
     Callbacks.cpp
     LogFile.cpp
@@ -157,7 +161,7 @@ target_include_directories(RMG PRIVATE
     ${IMGUI_DIR}
 )
 
-target_link_libraries(RMG Qt6::Gui Qt6::Widgets)
+target_link_libraries(RMG Qt6::Gui Qt6::Widgets Qt6::WebSockets)
 
 if (NOT WIN32)
     target_link_libraries(RMG Qt6::DBus)

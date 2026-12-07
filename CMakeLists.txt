@@ -106,6 +106,7 @@ if (VRU)
     add_subdirectory(Source/3rdParty/vosk-api)
 endif(VRU)
 
+add_subdirectory(Source/RMG-GameMods)
 add_subdirectory(Source/RMG-Core)
 if (NETPLAY_NEW)
     add_subdirectory(Source/RMG-Netplay-New)
@@ -196,8 +197,6 @@ install(FILES ${MUPEN64PLUS_PLUGIN_GFX_PARALLEL}
     DESTINATION ${PLUGIN_INSTALL_PATH}/GFX
     PERMISSIONS ${LIB_PERMISSIONS}
 )
-# no execution plugin ships with RMG, but the folder is where RMG looks for them
-install(DIRECTORY DESTINATION ${PLUGIN_INSTALL_PATH}/Execution)
 
 if (INSTALL_DESKTOP_FILE)
     install(FILES Package/com.github.Rosalie241.RMG.desktop

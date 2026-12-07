@@ -17,8 +17,8 @@
 // emulation thread, between the CPU's instructions) calls the script's
 // event.onframeend functions and resumes it. So every memory access happens
 // between frames, whatever the CPU emulator (the dynamic recompiler too); a
-// write to RDRAM also invalidates the recompiled code it covers (the execution
-// plugins' ExecutionInvalidateCode), in case it changed code.
+// write to RDRAM also invalidates the recompiled code it covers (the core's
+// ExecutionInvalidateCode), in case it changed code.
 //
 // Unlike BizHawk, the scripts also keep running while the game is paused (the
 // core's paused callback, about 60 times a second), so a connector keeps
@@ -30,7 +30,9 @@
 
 #define CORE_INTERNAL
 #include "Lua.hpp"
+#include "ScriptLocale.hpp"
 #include "LuaSocket.hpp"
+#include "MemoryHooks.hpp"
 #include "SpeedFactor.hpp"
 #include "RomSettings.hpp"
 #include "Emulation.hpp"
@@ -68,9 +70,6 @@
 // what client.getversion() says: a BizHawk version the scripts know (Archipelago's
 // common.lua warns above 2.9, connector_bizhawk_generic.lua needs 2.7 or later)
 #define L_BIZHAWK_VERSION  "2.9.1"
-
-// the core's ExecutionInvalidateCode (m64p_plugin.h, for execution plugins)
-typedef void (*ptr_ExecutionInvalidateCode)(uint32_t addr, uint32_t size);
 
 //
 // Local Structures
@@ -139,8 +138,6 @@ static std::chrono::steady_clock::time_point l_LastPausedTick;
 
 static ptr_DebugGetCPUDataPtr      l_DebugGetCPUDataPtr      = nullptr;
 static ptr_DebugSetPC              l_DebugSetPC              = nullptr;
-static ptr_DebugSetMemoryHooks     l_DebugSetMemoryHooks     = nullptr;
-static ptr_DebugSetMemoryHook      l_DebugSetMemoryHook      = nullptr;
 static ptr_DebugMemoryStateSize    l_DebugMemoryStateSize    = nullptr;
 static ptr_DebugMemoryStateRequest l_DebugMemoryStateRequest = nullptr;
 
@@ -954,7 +951,7 @@ static int emu_setregister(lua_State* L)
 
     if (pc != nullptr)
     {
-        // the core moves the code on there, as an execution plugin's jump() does
+        // the core moves the code on there (DebugSetPC)
         if (l_DebugSetPC != nullptr)
         {
             l_DebugSetPC(static_cast<uint32_t>(value));
@@ -1517,10 +1514,7 @@ static bool hook_address(lua_Integer address, l_Domain domain, uint32_t& physica
 static void add_hook(l_Script* script, int kind, uint32_t physical, const std::string& id, int functionRef)
 {
     l_Hooks.push_back({script, kind, physical, id, functionRef});
-    if (l_DebugSetMemoryHook != nullptr)
-    {
-        l_DebugSetMemoryHook(0x80000000 | physical, kind, 1);
-    }
+    CoreSetMemoryHook(CoreMemoryHookOwner::Lua, 0x80000000 | physical, kind, true);
 }
 
 // removes a script's hooks, the one with the id or (id nullptr) all of them
@@ -1548,9 +1542,9 @@ static void remove_hooks(l_Script* script, const std::string* id)
         {
             return other.Kind == hook.Kind && ((other.Address >> 2) & 0x1fffff) == ((hook.Address >> 2) & 0x1fffff);
         });
-        if (!shared && l_DebugSetMemoryHook != nullptr)
+        if (!shared)
         {
-            l_DebugSetMemoryHook(0x80000000 | hook.Address, hook.Kind, 0);
+            CoreSetMemoryHook(CoreMemoryHookOwner::Lua, 0x80000000 | hook.Address, hook.Kind, false);
         }
     }
 }
@@ -2047,6 +2041,7 @@ static void open_api(lua_State* L, l_Script* script)
 // calls a kind of event's functions; false (with the error) when one failed
 static bool call_events(l_Script* script, const char* kind, std::string& error)
 {
+    GameMods::ScriptLocale locale; // (numbers as text the same everywhere: "1.5", not "1,5")
     lua_State* L = script->L;
 
     // a copy of the list, as a function may register or unregister others
@@ -2111,6 +2106,7 @@ static void fail_script(l_Script* script, const std::string& error)
 
 static void start_script(l_Script* script)
 {
+    GameMods::ScriptLocale locale;
     script->RanThisGame = true;
     script->BodyDone    = false;
     script->Domain      = l_Domain::RDRAM;
@@ -2168,6 +2164,7 @@ static void start_script(l_Script* script)
 
 static void run_script(l_Script* script)
 {
+    GameMods::ScriptLocale locale;
     std::string error;
 
     if (!call_events(script, "framestart", error) || !call_events(script, "frameend", error))
@@ -2242,6 +2239,7 @@ static void call_all_events(const char* kind)
 // address, the value (0 for execute) and flags (0), as BizHawk calls them
 static void call_hooks(int kind, uint32_t address, uint32_t size, uint64_t value)
 {
+    GameMods::ScriptLocale locale;
     uint32_t physical;
     if ((address & 0xc0000000) == 0x80000000)
     {
@@ -2298,14 +2296,14 @@ static void hook_execute(uint32_t pc)
     call_hooks(0, pc, 1, 0);
 }
 
-static void hook_read(uint32_t pc, uint32_t address, uint32_t size, uint64_t value)
+static void hook_read(uint32_t pc, uint32_t address, uint32_t size, uint64_t* value)
 {
-    call_hooks(1, address, size, value);
+    call_hooks(1, address, size, *value);
 }
 
-static void hook_write(uint32_t pc, uint32_t address, uint32_t size, uint64_t value)
+static void hook_write(uint32_t pc, uint32_t address, uint32_t size, uint64_t* value)
 {
-    call_hooks(2, address, size, value);
+    call_hooks(2, address, size, *value);
 }
 
 // the core's input callback (M64CMD_SET_INPUT_CALLBACK): joypad.set's buttons for
@@ -2503,8 +2501,6 @@ void CoreLuaGameStarting(bool netplay)
     l_ExecutionInvalidateCode  = reinterpret_cast<ptr_ExecutionInvalidateCode>(CoreGetLibrarySymbol(handle, "ExecutionInvalidateCode"));
     l_DebugGetCPUDataPtr       = reinterpret_cast<ptr_DebugGetCPUDataPtr>(CoreGetLibrarySymbol(handle, "DebugGetCPUDataPtr"));
     l_DebugSetPC               = reinterpret_cast<ptr_DebugSetPC>(CoreGetLibrarySymbol(handle, "DebugSetPC"));
-    l_DebugSetMemoryHooks      = reinterpret_cast<ptr_DebugSetMemoryHooks>(CoreGetLibrarySymbol(handle, "DebugSetMemoryHooks"));
-    l_DebugSetMemoryHook       = reinterpret_cast<ptr_DebugSetMemoryHook>(CoreGetLibrarySymbol(handle, "DebugSetMemoryHook"));
     l_DebugMemoryStateSize     = reinterpret_cast<ptr_DebugMemoryStateSize>(CoreGetLibrarySymbol(handle, "DebugMemoryStateSize"));
     l_DebugMemoryStateRequest  = reinterpret_cast<ptr_DebugMemoryStateRequest>(CoreGetLibrarySymbol(handle, "DebugMemoryStateRequest"));
     l_LastPausedTick           = std::chrono::steady_clock::now();
@@ -2518,11 +2514,8 @@ void CoreLuaGameStarting(bool netplay)
     l_StateLoadedPending = false;
     l_StateSavedPending  = false;
 
-    static const m64p_memory_hooks hooks = {hook_execute, hook_read, hook_write};
-    if (l_DebugSetMemoryHooks != nullptr)
-    {
-        l_DebugSetMemoryHooks(&hooks);
-    }
+    static const m64p_memory_hooks hooks = {hook_execute, nullptr, hook_read, hook_write};
+    CoreSetMemoryHookFunctions(CoreMemoryHookOwner::Lua, &hooks);
 
     m64p::Core.DoCommand(M64CMD_SET_FRAME_CALLBACK, 0, reinterpret_cast<void*>(frame_callback));
     m64p::Core.DoCommand(M64CMD_SET_PAUSED_CALLBACK, 0, reinterpret_cast<void*>(paused_callback));
@@ -2546,10 +2539,7 @@ void CoreLuaGameEnded(void)
     m64p::Core.DoCommand(M64CMD_SET_FRAME_CALLBACK, 0, nullptr);
     m64p::Core.DoCommand(M64CMD_SET_PAUSED_CALLBACK, 0, nullptr);
     m64p::Core.DoCommand(M64CMD_SET_INPUT_CALLBACK, 0, nullptr);
-    if (l_DebugSetMemoryHooks != nullptr)
-    {
-        l_DebugSetMemoryHooks(nullptr);
-    }
+    CoreSetMemoryHookFunctions(CoreMemoryHookOwner::Lua, nullptr);
     if (l_DebugMemoryStateRequest != nullptr)
     {
         l_DebugMemoryStateRequest(0, nullptr);

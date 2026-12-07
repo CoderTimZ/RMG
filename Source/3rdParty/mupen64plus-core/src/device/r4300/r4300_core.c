@@ -248,11 +248,7 @@ unsigned int* r4300_llbit(struct r4300_core* r4300)
     return &r4300->llbit;
 }
 
-uint32_t r4300_pc_g(void) {
-    return *r4300_pc(&g_dev.r4300);
-}
-
-/* Runs the cached interpreter's current instruction, with the execution plugin's Execute and ExecuteDone around it */
+/* Runs the cached interpreter's current instruction, with the hooks' Execute and ExecuteDone around it */
 void exec_cached_ops(struct r4300_core* r4300)
 {
     struct precomp_instr* inst = *r4300_pc_struct(r4300);
@@ -260,7 +256,7 @@ void exec_cached_ops(struct r4300_core* r4300)
     unsigned int exceptions;
     unsigned int unsafe;
 
-    /* Most instructions: nothing for the plugin */
+    /* Most instructions: no hook */
     if (!(execution_hooked(M64HOOK_EXECUTE, pc) | execution_reload_pending))
     {
         inst->ops();
@@ -278,12 +274,12 @@ void exec_cached_ops(struct r4300_core* r4300)
     if (execution_hooked(M64HOOK_EXECUTE, pc))
     {
         execution.execute(pc);
-        if (*r4300_pc(r4300) != pc) return; /* the plugin jumped elsewhere */
+        if (*r4300_pc(r4300) != pc) return; /* the hook jumped elsewhere */
     }
 
     if (execution_reload_pending)
     {
-        /* The plugin changed code: if that made the current block invalid, load it again (it's decoded from memory as
+        /* A hook changed code: if that made the current block invalid, load it again (it's decoded from memory as
          * it runs), so a change just ahead of this instruction, or to it, is seen at once */
         execution_reload_pending = 0;
         if (r4300->cached_interp.invalid_code[pc >> 12])

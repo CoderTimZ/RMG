@@ -1,0 +1,80 @@
+/*
+ * Rosalie's Mupen GUI - https://github.com/Rosalie241/RMG
+ *  Copyright (C) 2020-2026 Rosalie Wanders <rosalie@mailbox.org>
+ *
+ *  This program is free software: you can redistribute it and/or modify
+ *  it under the terms of the GNU General Public License version 3.
+ *  You should have received a copy of the GNU General Public License
+ *  along with this program. If not, see <https://www.gnu.org/licenses/>.
+ */
+#ifndef CORE_GAMEMODS_HPP
+#define CORE_GAMEMODS_HPP
+
+// Game Mods: sandboxed Lua scripts that change a game, the same way on every
+// netplay machine (Source/RMG-GameMods runs them). They come in packages: the
+// folders of the shared data directory's GameMods folder that have a
+// manifest.lua (RMG-GameMods/Manifest.hpp), which says which games a package
+// is for. The GameMods/lib folder is the standard library (its name.lua is
+// the module rmg.name). A game's mods run with it when it has a package.
+
+#include "RomHeader.hpp"
+#include "RomSettings.hpp"
+
+#include <RMG-GameMods/Manifest.hpp>
+
+#include <cstdint>
+#include <map>
+#include <string>
+#include <vector>
+
+// the game's package from the GameMods folder (with the packages it requires and the standard library) and its
+// host's settings (those everyone gets), as one set of bytes (RMG-GameMods/Manifest.hpp's Package): what a netplay host sends everyone. Empty if
+// the game has no package; false if it has one that can't be read (the log says why).
+bool CoreGetGameModsPackage(const CoreRomHeader& header, const CoreRomSettings& settings, std::vector<uint8_t>& package);
+
+// the game's package's manifest (from the GameMods folder); false if the game has none (or it can't be read)
+bool CoreGetGameModsManifest(const CoreRomHeader& header, const CoreRomSettings& settings, GameMods::Manifest& manifest);
+
+// a package's settings as this computer has them (its section of mupen64plus.cfg, "Game Mods - <name>"; the
+// manifest's defaults where it has none), by id: each feature's switch and each setting. They apply from the next
+// game on.
+std::map<std::string, GameMods::Setting> CoreGetGameModsSettings(const GameMods::Manifest& manifest);
+bool CoreSetGameModsSettings(const GameMods::Manifest& manifest, const std::map<std::string, GameMods::Setting>& values);
+
+// a netplay host's package (see CoreGetGameModsPackage): its manifest, and the settings everyone gets (the host's,
+// with the manifest's defaults for the others); false if it isn't one
+bool CoreReadGameModsPackage(const std::vector<uint8_t>& package, GameMods::Manifest& manifest,
+                             std::map<std::string, GameMods::Setting>& values);
+
+// the next netplay games' mods: the host's package (empty: none) and the game's seed. In netplay, every machine runs
+// these, from memory, and never its own GameMods folder's. host: whether this machine is the host (the only one whose
+// scripts save save states).
+void CoreSetNetplayGameMods(std::vector<uint8_t> package, uint64_t seed, bool host);
+
+// the connection to a game's server (a package's manifest names the setting with its address), which the frontend
+// makes: the core asks it to connect (to the URL; generation: this connection's, for what it passes back),
+// disconnect (from the last one) or send a text message, on the emulation thread. Outside netplay the core connects
+// when a game whose package has a server starts; during netplay only the speaker does (see NETPLAY_FRAME_SPEAKER).
+// Not in test mode.
+struct CoreGameModsServer
+{
+    void (*connect)(const std::string& url, int generation) = nullptr;
+    void (*disconnect)(void) = nullptr;
+    void (*send)(const std::string& text) = nullptr;
+};
+void CoreSetGameModsServer(const CoreGameModsServer& server);
+// from the frontend, on any thread: a text message the server sent, or the connection opened (connected) or closed
+// or failed (why), for the connection of that generation (else it's ignored)
+void CoreGameModsServerReceived(int generation, const std::string& text);
+void CoreGameModsServerStatus(int generation, bool connected, const std::string& why);
+
+#ifdef CORE_INTERNAL
+// called on the emulation thread right before a game starts: the core gets
+// the Game Mods' callbacks, and starts them with the game
+void CoreGameModsGameStarting(bool netplay);
+
+// called on the emulation thread after the game ended
+void CoreGameModsGameEnded(void);
+#endif // CORE_INTERNAL
+
+#endif // CORE_GAMEMODS_HPP

@@ -255,9 +255,6 @@ static l_Setting get_setting(SettingsID settingId)
 #endif // _WIN32
                   };
         break;
-    case SettingsID::Core_EXECUTION_Plugin:
-        setting = {SETTING_SECTION_CORE, "EXECUTION_Plugin", std::string("(None)")};
-        break;
 
     case SettingsID::Core_OverrideGameSpecificSettings:
         setting = {SETTING_SECTION_CORE, "OverrideGameSpecificSettings", false};
@@ -436,9 +433,6 @@ static l_Setting get_setting(SettingsID settingId)
         break;
     case SettingsID::Game_RSP_Plugin:
         setting = {"", "RSP_Plugin", std::string("")};
-        break;
-    case SettingsID::Game_EXECUTION_Plugin:
-        setting = {"", "EXECUTION_Plugin", std::string("")};
         break;
     case SettingsID::Game_ShareVersions:
         setting = {"", "ShareVersions", false};
@@ -1570,10 +1564,9 @@ static bool config_option_get(const std::string& requestedSection, const std::st
 
     // a key the section doesn't have comes from its fallback, when it has one
     // (checking that the sections exist first: opening one creates it)
-    // (but not the execution plugin, which a ROM of its own only gets when chosen for it)
     std::string section = requestedSection;
     const auto fallback = l_sectionFallbacks.find(requestedSection);
-    if (fallback != l_sectionFallbacks.end() && key != "EXECUTION_Plugin" &&
+    if (fallback != l_sectionFallbacks.end() &&
         !(config_section_exists(requestedSection) && config_key_exists(requestedSection, key)) &&
         config_section_exists(fallback->second) && config_key_exists(fallback->second, key))
     {

@@ -202,6 +202,7 @@ RomBrowserWidget::RomBrowserWidget(QWidget *parent) : QWidget(parent)
     this->action_EditGameSettings = new QAction(this);
     this->action_EditGameInputSettings = new QAction(this);
     this->action_EditCheats = new QAction(this);
+    this->action_EditGameMods = new QAction(this);
     this->action_ResetColumnSizes = new QAction(this);
     this->action_SetCoverImage = new QAction(this);
     this->action_RemoveCoverImage = new QAction(this);
@@ -233,6 +234,8 @@ RomBrowserWidget::RomBrowserWidget(QWidget *parent) : QWidget(parent)
     this->action_EditGameInputSettings->setIcon(QIcon::fromTheme("gamepad-line"));
     this->action_EditCheats->setText("Edit Cheats");
     this->action_EditCheats->setIcon(QIcon::fromTheme("code-box-line"));
+    this->action_EditGameMods->setText("Game Mods...");
+    this->action_EditGameMods->setIcon(QIcon::fromTheme("file-list-line"));
     this->action_ResetColumnSizes->setText("Reset Column Sizes");
     this->action_ResetColumnSizes->setIcon(QIcon::fromTheme("restart-line"));
     this->menu_Columns->menuAction()->setText("Show/Hide Columns");
@@ -251,6 +254,7 @@ RomBrowserWidget::RomBrowserWidget(QWidget *parent) : QWidget(parent)
     connect(this->action_EditGameSettings, &QAction::triggered, this, &RomBrowserWidget::on_Action_EditGameSettings);
     connect(this->action_EditGameInputSettings, &QAction::triggered, this, &RomBrowserWidget::on_Action_EditGameInputSettings);
     connect(this->action_EditCheats, &QAction::triggered, this, &RomBrowserWidget::on_Action_EditCheats);
+    connect(this->action_EditGameMods, &QAction::triggered, this, &RomBrowserWidget::on_Action_EditGameMods);
     connect(this->action_ResetColumnSizes, &QAction::triggered, this, &RomBrowserWidget::on_Action_ResetColumnSizes);
     connect(this->action_SetCoverImage, &QAction::triggered, this, &RomBrowserWidget::on_Action_SetCoverImage);
     connect(this->action_RemoveCoverImage, &QAction::triggered, this, &RomBrowserWidget::on_Action_RemoveCoverImage);
@@ -271,6 +275,7 @@ RomBrowserWidget::RomBrowserWidget(QWidget *parent) : QWidget(parent)
     this->contextMenu->addAction(this->action_EditGameSettings);
     this->contextMenu->addAction(this->action_EditGameInputSettings);
     this->contextMenu->addAction(this->action_EditCheats);
+    this->contextMenu->addAction(this->action_EditGameMods);
     this->contextMenu->addSeparator();
     this->contextMenu->addAction(this->action_ResetColumnSizes);
     this->contextMenu->addMenu(this->menu_Columns);
@@ -712,6 +717,7 @@ void RomBrowserWidget::customContextMenuRequested(QPoint position)
     this->action_EditGameSettings->setEnabled(hasSelection);
     this->action_EditGameInputSettings->setEnabled(hasSelection && CorePluginsHasROMConfig(CorePluginType::Input));
     this->action_EditCheats->setEnabled(hasSelection);
+    this->action_EditGameMods->setEnabled(hasSelection);
     this->action_ResetColumnSizes->setVisible(view == this->listViewWidget);
     this->menu_Columns->menuAction()->setVisible(view == this->listViewWidget);
     this->action_SetCoverImage->setEnabled(hasSelection);
@@ -1184,6 +1190,11 @@ void RomBrowserWidget::on_Action_EditGameInputSettings(void)
 void RomBrowserWidget::on_Action_EditCheats(void)
 {
     emit this->Cheats(this->getCurrentRom());
+}
+
+void RomBrowserWidget::on_Action_EditGameMods(void)
+{
+    emit this->EditGameMods(this->getCurrentRom());
 }
 
 void RomBrowserWidget::on_Action_ResetColumnSizes(void)

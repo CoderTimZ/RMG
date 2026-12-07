@@ -20,8 +20,7 @@ enum class CorePluginType
     Gfx = 2,
     Audio = 3,
     Input = 4,
-    Execution = 5,
-    Count = 5,
+    Count = 4,
     Invalid,
 };
 
@@ -34,10 +33,6 @@ struct CorePlugin
 
 // retrieves all available plugins
 std::vector<CorePlugin> CoreGetAllPlugins(void);
-
-// whether the plugin a setting names (like Core_EXECUTION_Plugin's value)
-// exports a function
-bool CorePluginHasFunction(CorePluginType type, std::string settingsValue, const char* function);
 
 // whether the plugin a setting names exports all of these functions
 bool CorePluginHasFunctions(CorePluginType type, std::string settingsValue, const std::vector<std::string>& functions);

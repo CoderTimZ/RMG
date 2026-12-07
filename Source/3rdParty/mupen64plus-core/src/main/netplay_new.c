@@ -115,8 +115,8 @@ static int l_saved_plugin[4];
  * settings: a frame drawn again uses them), the RSP plugin's state between
  * tasks (an LLE RSP's registers carry over from one task to the next, and a
  * microcode can read what the last task left there; the HLE RSP saves its
- * own state and its fallback's) and the execution plugin's state
- * (NetplaySaveState).
+ * own state and its fallback's) and the game mods' state
+ * (m64p_mod_callbacks.netplay_save_state).
  * It's taken at the end of gen_interrupt, where savestates are saved, once
  * the frame has started: at the VI's interrupt, or at a later one if an RSP
  * task was running or the RDP was still in the middle of its commands then.
@@ -144,8 +144,6 @@ struct snapshot
     uint8_t* rdp_state;
     /* the RSP plugin's state between tasks */
     uint8_t* rsp_state;
-    /* the execution plugin's state (none if it keeps its saves itself) */
-    uint8_t* exec_state;
     /* (self-test: hashes of the machine when the snapshot was taken, see
      * selftest_hash_machine; NULL when the self-test is off) */
     uint32_t* check;
@@ -155,8 +153,7 @@ struct snapshot
     unsigned int events_through[4];
 };
 
-/* whether this game can roll back (the frontend supports it, and the
- * execution plugin, if any, saves and restores its own state) */
+/* whether this game can roll back (the frontend supports it) */
 static int l_rollback_possible = 0;
 static struct snapshot l_snapshots[MAX_SNAPSHOTS];
 /* the session wants a snapshot of the frame that just started */
@@ -175,7 +172,6 @@ static size_t l_tracked_count = 0;
 /* the size of the video plugin's RDP state (0: it has none to hand over) */
 static unsigned int l_rdp_state_size = 0;
 static unsigned int l_rsp_state_size = 0;
-static unsigned int l_exec_state_size = 0;
 /* (asked once the video plugin has started, at the first snapshot) */
 static int l_rdp_state_known = 0;
 
@@ -215,7 +211,7 @@ static void flush_saves(unsigned int confirmed);
 #define SELFTEST_PAGES (RDRAM_MAX_SIZE / 0x4000)
 /* what selftest_hash_machine fills in: 16 parts, then 512 RDRAM pages */
 #define SELFTEST_CHECKS (16 + 512)
-/* (exec: the execution plugin's own state, see NetplayStateHash) */
+/* (exec: the game mods' own state, see m64p_mod_callbacks.netplay_state_hash) */
 enum { SELFTEST_CP0, SELFTEST_SP, SELFTEST_GPR, SELFTEST_FPR, SELFTEST_QUEUE, SELFTEST_DP, SELFTEST_EXEC, SELFTEST_PARTS };
 static const char* const l_selftest_names[SELFTEST_PARTS] = {"cp0", "sp", "gpr", "fpr", "queue", "dp", "exec"};
 static int l_selftest = -1;
@@ -314,10 +310,10 @@ static int netplay_new_speaker(void)
     return l_active && l_callbacks.speaker != NULL && l_callbacks.speaker(l_callbacks.context);
 }
 
-/* For execution plugins (they look it up in the core library): broadcasts a
- * message to every machine's plugin, which each gets at the end of the same
- * frame, some frames after the one the session puts it into (see
- * NetplayMessage in m64p_plugin.h) */
+/* For the frontend's game mods (it looks it up in the core library):
+ * broadcasts a message to every machine's mods, which each get at the end of
+ * the same frame, some frames after the one the session puts it into (see
+ * m64p_mod_callbacks.netplay_message in m64p_types.h) */
 EXPORT int CALL ExecutionNetplaySendMessage(const void* data, uint32_t size)
 {
     if (!l_active || l_ended || l_callbacks.send_message == NULL || (data == NULL && size > 0) ||
@@ -326,7 +322,7 @@ EXPORT int CALL ExecutionNetplaySendMessage(const void* data, uint32_t size)
     return l_callbacks.send_message(l_callbacks.context, data, size);
 }
 
-/* hands the messages put into this frame to the execution plugin */
+/* hands the messages put into this frame to the game mods */
 static void deliver_messages(void)
 {
     unsigned int index;
@@ -428,14 +424,8 @@ void netplay_new_start(void)
         l_events_through[i] = 0;
     }
 
-    /* an execution plugin keeps state of its own, which a rollback can only
-     * restore if the plugin saves it */
     free_snapshots();
-    l_rollback_possible = l_callbacks.rollback != NULL && l_callbacks.snapshot != NULL && execution_netplay_can_roll_back();
-    if (l_callbacks.rollback != NULL && !l_rollback_possible)
-    {
-        DebugMessage(M64MSG_INFO, "Netplay: rollback isn't possible with an execution plugin that can't save its state");
-    }
+    l_rollback_possible = l_callbacks.rollback != NULL && l_callbacks.snapshot != NULL;
     l_snapshot_wanted = 0;
     l_restore = NULL;
     l_restore_selftest = 0;
@@ -443,7 +433,6 @@ void netplay_new_start(void)
     l_read_this_frame = 0;
     l_rdp_state_size = 0;
     l_rsp_state_size = 0;
-    l_exec_state_size = 0;
     l_rdp_state_known = 0;
     {
         l_selftest = 0;
@@ -713,42 +702,6 @@ void netplay_new_sync_data(m64p_netplay_new_sync kind, void* data, size_t size)
     }
 }
 
-void netplay_new_initiate_execution_plugin(void)
-{
-    const void* data = NULL;
-    uint32_t size = 0;
-
-    execution_netplay_start(l_callbacks.is_host);
-
-    /* frame 0 (whether this machine is the speaker matters before the plugin
-     * starts) */
-    execution_netplay_frame(0, 0, netplay_new_speaker() ? NETPLAY_FRAME_SPEAKER : 0);
-
-    if (l_callbacks.is_host)
-    {
-        /* the host's plugin starts with its own settings and state, then shares them */
-        initiate_execution_plugin();
-        execution_netplay_export(&data, &size);
-        netplay_new_sync_data(M64P_NETPLAY_NEW_SYNC_EXECUTION_SIZE, &size, sizeof(size));
-        netplay_new_sync_data(M64P_NETPLAY_NEW_SYNC_EXECUTION, (void*)data, size);
-    }
-    else
-    {
-        /* the guests' plugins start with the host's */
-        void* buffer;
-        netplay_new_sync_data(M64P_NETPLAY_NEW_SYNC_EXECUTION_SIZE, &size, sizeof(size));
-        buffer = malloc(size > 0 ? size : 1);
-        if (buffer != NULL)
-        {
-            netplay_new_sync_data(M64P_NETPLAY_NEW_SYNC_EXECUTION, buffer, size);
-            if (!l_ended)
-                execution_netplay_import(buffer, size);
-            free(buffer);
-        }
-        initiate_execution_plugin();
-    }
-}
-
 void netplay_new_configure_ports(int control_ids[4])
 {
     int i;
@@ -1015,10 +968,10 @@ int netplay_new_get_input(int port, uint32_t* input, int* pak)
  * registers back, at the same point on every machine. That's the CPU's
  * registers (the FPU's too), CP0 (with the timers, and EPC, where the frame's
  * interrupt found the CPU), the event queue (when every pending interrupt
- * comes), the input path (SI and the PIF's RAM) and the execution plugin's
- * state (from its NetplayStateHash), which can differ before the game does:
- * a plugin that draws different random numbers splits the games only once it
- * uses them.
+ * comes), the input path (SI and the PIF's RAM) and the game mods' state
+ * (from their netplay_state_hash), which can differ before the game does:
+ * mods that draw different random numbers split the games only once they
+ * use them.
  * A real difference in the game spreads to these: different values make the
  * game take other branches, which moves where the CPU is and when everything
  * it starts finishes. Pixels a video plugin copied from the GPU, which differ
@@ -1084,8 +1037,8 @@ static void hash_parts(struct frame_parts* out)
     out->core[CORE_QUEUE] = hash32(queue, sizeof(queue));
     out->core[CORE_SI] = hash32(g_dev.si.regs, sizeof(g_dev.si.regs));
     out->core[CORE_PIF] = hash32(g_dev.pif.ram, PIF_RAM_SIZE);
-    /* the execution plugin's state (its random numbers, the input it saw,
-     * its hooks), which changes the game later if it differs (0 for plugins
+    /* the game mods' state (their random numbers, the input they saw,
+     * their hooks), which changes the game later if it differs (0 for mods
      * that can't tell) */
     {
         uint64_t exec = execution_netplay_state_hash();
@@ -1240,7 +1193,7 @@ int netplay_new_frame_end(void)
         take_event(port, &value);
     }
 
-    /* the execution plugins' messages for this frame, and the host's speed */
+    /* the game mods' messages for this frame, and the host's speed */
     deliver_messages();
     apply_pacing();
 
@@ -1471,7 +1424,6 @@ static void free_snapshots(void)
             free(l_snapshots[i].tracked[k]);
         free(l_snapshots[i].rdp_state);
         free(l_snapshots[i].rsp_state);
-        free(l_snapshots[i].exec_state);
         free(l_snapshots[i].check);
     }
     memset(l_snapshots, 0, sizeof(l_snapshots));
@@ -1551,16 +1503,9 @@ static int take_snapshot(void)
     {
         l_rdp_state_size = plugin_rdp_state_size();
         l_rsp_state_size = plugin_rsp_state_size();
-        l_exec_state_size = execution_netplay_state_size();
         l_rdp_state_known = 1;
-        DebugMessage(M64MSG_VERBOSE, "Netplay: rollback saves %u bytes of the video plugin's RDP state, %u of the RSP plugin's and %u of the execution plugin's",
-                     l_rdp_state_size, l_rsp_state_size, l_exec_state_size);
-    }
-    if (l_exec_state_size > 0 && s->exec_state == NULL)
-    {
-        s->exec_state = malloc(l_exec_state_size);
-        if (s->exec_state == NULL)
-            return 0;
+        DebugMessage(M64MSG_VERBOSE, "Netplay: rollback saves %u bytes of the video plugin's RDP state and %u of the RSP plugin's",
+                     l_rdp_state_size, l_rsp_state_size);
     }
     if (l_rsp_state_size > 0 && s->rsp_state == NULL)
     {
@@ -1582,7 +1527,7 @@ static int take_snapshot(void)
         plugin_save_rdp_state(s->rdp_state);
     if (l_rsp_state_size > 0)
         plugin_save_rsp_state(s->rsp_state);
-    execution_netplay_save_state(l_frame, s->exec_state);
+    execution_netplay_save_state(l_frame);
 
     for (k = 0; k < STORAGE_COUNT; ++k)
     {
@@ -1630,8 +1575,8 @@ static void restore_snapshot(struct snapshot* s, int tell)
         plugin_load_rdp_state(s->rdp_state);
     if (l_rsp_state_size > 0 && s->rsp_state != NULL)
         plugin_load_rsp_state(s->rsp_state);
-    /* (after the machine's own state: the plugin sets its hooks again) */
-    execution_netplay_load_state(s->frame, s->exec_state);
+    /* (after the machine's own state: the mods set their hooks again) */
+    execution_netplay_load_state(s->frame);
 
     for (k = 0; k < STORAGE_COUNT; ++k)
     {
@@ -1681,8 +1626,8 @@ static void restore_snapshot(struct snapshot* s, int tell)
     }
 
     /* The frames after it are gone (the session forgot them already, unless
-     * the self-test went back). This drops the execution plugin's saves of
-     * them too, so its NetplayLoadState needn't. */
+     * the self-test went back). This drops the game mods' saves of them
+     * too, so their netplay_load_state needn't. */
     for (i = 0; i < MAX_SNAPSHOTS; ++i)
     {
         if (l_snapshots[i].kept && l_snapshots[i].frame > s->frame)
@@ -1690,8 +1635,8 @@ static void restore_snapshot(struct snapshot* s, int tell)
     }
 
     /* The frame starts again. Its boundary went to the rollback instead
-     * (rollback_boundary tells the plugin about the frames after it), so
-     * this is its only NetplayFrame; the final frames are the ones of that
+     * (rollback_boundary tells the mods about the frames after it), so
+     * this is its only netplay_frame; the final frames are the ones of that
      * last boundary. */
     execution_netplay_frame(s->frame, l_confirmed,
                             (netplay_new_rerunning() ? NETPLAY_FRAME_RERUN : 0) |
@@ -1769,7 +1714,7 @@ static void selftest_frame_end(int rerun)
     }
 
     /* A re-run must end the same, in its core state (as the desync check
-     * sees it, see hash_parts) and in the execution plugin's state. Memory
+     * sees it, see hash_parts) and in the game mods' state. Memory
      * alone can differ by the pixels a video plugin copied from its buffers
      * on the GPU, which a rollback doesn't restore (GLideN64's color copy);
      * that's counted apart, as the desync check doesn't hash memory. */
@@ -1918,10 +1863,11 @@ static void rollback_boundary(void)
                             (netplay_new_speaker() ? NETPLAY_FRAME_SPEAKER : 0));
 }
 
-/* Loads the host's savestate (see netplay_new_interrupt_end). What the state
- * leaves out (the save files, the plugins' own state, the paks, the cheats'
- * counter, this file's frame state) is the same on every machine already:
- * every frame up to here is final. */
+/* Loads the host's savestate (see netplay_new_interrupt_end), with the
+ * game mods' section if it has one. What the state leaves out (the
+ * save files, the other plugins' own state, the paks, the cheats' counter,
+ * this file's frame state) is the same on every machine already: every frame
+ * up to here is final. */
 static void load_state_now(void)
 {
     const void* data = l_load_data;
@@ -1933,8 +1879,6 @@ static void load_state_now(void)
     /* a GPU plugin may still be writing RDRAM for commands the RDP was given */
     plugin_wait_rdp_idle();
     ok = savestates_load_m64p_memory(data, l_load_size);
-    if (ok)
-        execution_state_loaded();
 
     /* the snapshots are of the game before it (nothing goes back to them:
      * the frames up to here are final) */
@@ -1973,9 +1917,9 @@ void netplay_new_interrupt_end(void)
         /* Not from inside an instruction or a memory access (an MTC0, an
          * ERET, an MI register write): the recompiled code that called it
          * writes the guest registers it still holds back afterwards, over
-         * the restored ones. Nor between the execution plugin's Execute and
-         * ExecuteDone for a hooked instruction (a hooked branch takes
-         * interrupts): its ExecuteDone would come after its restored state.
+         * the restored ones. Nor between a hook's Execute and ExecuteDone for
+         * a hooked instruction (a hooked branch takes interrupts): its
+         * ExecuteDone would come after its restored state.
          * Restore at the next interrupt check instead, which this asks for
          * right away, again whenever the check it asked for came at another
          * such point (the event only exists in the abandoned timeline:
@@ -1997,7 +1941,7 @@ void netplay_new_interrupt_end(void)
      * snapshot would be safe (see below), which comes at the same point of
      * the game on every machine. Saving it changes nothing in the machine. */
     if (l_dump_path != NULL && !g_dev.r4300.cp0.interrupt_unsafe_state &&
-        (g_dev.sp.regs[SP_STATUS_REG] & SP_STATUS_HALT) && !l_rdp_busy)
+        (g_dev.sp.regs[SP_STATUS_REG] & SP_STATUS_HALT) && !l_rdp_busy && mods_state_ready())
     {
         plugin_wait_rdp_idle();
         if (savestates_save_m64p_file(l_dump_path))
@@ -2016,7 +1960,7 @@ void netplay_new_interrupt_end(void)
     {
         if (g_dev.r4300.cp0.interrupt_unsafe_state ||
             !(g_dev.sp.regs[SP_STATUS_REG] & SP_STATUS_HALT) ||
-            l_rdp_busy)
+            l_rdp_busy || !mods_state_ready())
             return;
         load_state_now();
         if (l_ended)
@@ -2036,11 +1980,12 @@ void netplay_new_interrupt_end(void)
         /* An RSP task is running (its plugin holds state of its own), the
          * RDP is in the middle of a command list (the video plugin holds
          * its state, which restoring RDRAM can't put back), or the CPU is
-         * somewhere savestates can't be taken (also between the execution
-         * plugin's Execute and ExecuteDone): wait for the next interrupt */
+         * somewhere savestates can't be taken (also between a hook's
+         * Execute and ExecuteDone), or a game mod's script waits
+         * for the game: wait for the next interrupt */
         if (g_dev.r4300.cp0.interrupt_unsafe_state ||
             !(g_dev.sp.regs[SP_STATUS_REG] & SP_STATUS_HALT) ||
-            l_rdp_busy)
+            l_rdp_busy || !mods_state_ready())
             return;
 
         if (take_snapshot())

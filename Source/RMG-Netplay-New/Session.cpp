@@ -21,6 +21,7 @@
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <random>
 
 using namespace NetplayNew;
 
@@ -32,7 +33,7 @@ namespace
 {
 enum MessageType : uint8_t
 {
-    // guest -> host: u32 protocol, string name, version, rsp, gfx, execution plugin, rollback problem
+    // guest -> host: u32 protocol, string name, version, rsp, gfx, rollback problem
     MsgHello = 1,
     // host -> guest: u8 your player id
     MsgWelcome,
@@ -40,9 +41,10 @@ enum MessageType : uint8_t
     MsgReject,
     // host -> all: the session (see BuildStateLocked)
     MsgState,
-    // guest -> host: u8 has game, string rsp, gfx, execution plugin, rollback problem (for that game)
+    // guest -> host: u8 has game, string rsp, gfx, rollback problem (for that game)
     MsgStatus,
-    // host -> all: bytes cheats, u8 mode, u8 owner[4], u8 streams, streams * (u8 player, u8 authority)
+    // host -> all: bytes cheats, u8 mode, u8 owner[4], u8 streams, streams * (u8 player, u8 authority), u32 seed's
+    // low half, u32 its high half
     MsgStart,
     // host -> all: u8 kind, bytes data
     MsgSync,
@@ -78,17 +80,17 @@ enum MessageType : uint8_t
     // guest -> host: u32 how long the guest's frames take to emulate (the 90th
     // percentile of recent frames) in microseconds, for the automatic lag
     MsgBusy,
-    // any -> host -> authority: u8 stream, u32 number; an execution plugin's
+    // any -> host -> authority: u8 stream, u32 number; a Game Mods
     // message, for the stream's authority to put into the next frame it
     // writes (an authority that just handed the stream over sends it back,
     // and the host sends it again when a player who wrote the stream leaves)
     MsgMessage,
-    // guest -> host: bytes data; the guest's execution plugin sent a message,
+    // guest -> host: bytes data; the guest's Game Mods sent a message,
     // which the host numbers
     MsgNewMessage,
     // host -> all: u32 number, u8 kind, bytes data; a message's bytes, sent
     // once to everyone (frames carry only its number), before the number goes
-    // anywhere. kind is a MessageKind: an execution plugin's message, the
+    // anywhere. kind is a MessageKind: a Game Mods message, the
     // host's speed factor and speed limiter (see SendPacingLocked), or the
     // u32 number of a state everyone loads (see CheckStateUploadLocked).
     MsgMessageBody,
@@ -111,7 +113,19 @@ enum MessageType : uint8_t
     // guest -> host: u32 state, u32 parts that arrived (all of them at once
     // from a guest whose game isn't running)
     MsgStateAck,
+    // host -> guest, game channel: u32 sending, u32 size, string MD5; the
+    // host's Game Mods package (none if size is 0), which it sends in parts
+    // of GamePartBytes (a new one replaces an earlier one)
+    MsgModsInfo,
+    // host -> guest, game channel: u32 sending, u32 part, u8 compressed,
+    // bytes data; the package's parts, in order
+    MsgModsPart,
+    // guest -> host: u32 sending, u32 parts that arrived (ModsFailed if the
+    // guest couldn't take them)
+    MsgModsAck,
 };
+
+constexpr uint32_t ModsFailed = 0xFFFFFFFF;
 
 // The top bit of a frame's event on the stream's first port: the host asks
 // every machine to save its state at the end of this frame, after the game's
@@ -120,7 +134,7 @@ enum MessageType : uint8_t
 // the mark), so every machine sees it on the same frame, and the dumps can
 // be compared. The bits below it are a pak switch (pak values are small).
 // It goes to a stream's authority like a pak switch (MsgEvent), in the
-// stream execution plugin messages use (see MessageStreamLocked).
+// stream Game Mods messages use (see MessageStreamLocked).
 constexpr uint8_t DumpMark = 0x80;
 
 // the most message bytes an authority puts into one frame (more wait for the
@@ -371,7 +385,6 @@ bool Session::Host(uint16_t port, const LocalInfo& local, const std::string& gam
         host.version         = local.version;
         host.rspPlugin       = local.rspPlugin;
         host.gfxPlugin       = local.gfxPlugin;
-        host.executionPlugin = local.executionPlugin;
         host.rollbackProblem = local.rollbackProblem;
         this->info.players.push_back(host);
 
@@ -440,6 +453,10 @@ void Session::Leave(void)
         this->stateUpload   = StateUpload();
         this->stateDownload = StateDownload();
         this->states.clear();
+        // (and the Game Mods package)
+        this->modsUpload   = ModsUpload();
+        this->modsDownload = StateDownload();
+        std::vector<uint8_t>().swap(this->modsData);
     }
 
     // the router stops forwarding the port, in the background: a thread that's
@@ -583,6 +600,49 @@ std::vector<uint8_t> Session::TakeReceivedGame(void)
     return std::move(this->receivedGame);
 }
 
+void Session::SetModsData(std::vector<uint8_t> data)
+{
+    // (an MD5 of a big package takes a moment; it's worked out before taking the lock)
+    if (data.size() > MaxModsBytes)
+    {
+        data.clear();
+    }
+    Md5 md5;
+    md5.Update(data.data(), data.size());
+    std::string hash = md5.Final();
+
+    {
+        std::lock_guard<std::mutex> lock(this->mutex);
+        if (!this->info.isHost || this->ended || this->info.playing)
+        {
+            return;
+        }
+        this->modsUpload      = ModsUpload();
+        this->modsUpload.id   = ++this->modsSeq;
+        this->modsUpload.data = std::move(data);
+        this->modsUpload.md5  = hash;
+        this->modsUpload.parts.assign(game_parts(this->modsUpload.data.size()), GamePart());
+        for (auto& [player, peer] : this->playerPeers)
+        {
+            this->StartModsUploadLocked(player);
+        }
+        this->SendModsPartsLocked();
+    }
+    this->Emit(EventType::StateChanged);
+}
+
+std::vector<uint8_t> Session::ModsData(void)
+{
+    std::lock_guard<std::mutex> lock(this->mutex);
+    return this->info.isHost ? this->modsUpload.data : this->modsData;
+}
+
+uint64_t Session::GameSeed(void)
+{
+    std::lock_guard<std::mutex> lock(this->mutex);
+    return this->gameSeed;
+}
+
 void Session::SetHasGame(bool hasGame, const LocalInfo& plugins)
 {
     std::lock_guard<std::mutex> lock(this->mutex);
@@ -602,7 +662,6 @@ void Session::SetHasGame(bool hasGame, const LocalInfo& plugins)
         .U8(hasGame ? 1 : 0)
         .String(plugins.rspPlugin)
         .String(plugins.gfxPlugin)
-        .String(plugins.executionPlugin)
         .String(plugins.rollbackProblem);
     this->transport.Send(this->hostPeer, Channel::Control, message.Data());
 }
@@ -801,7 +860,6 @@ bool Session::CanRollbackLocked(std::string& reason)
 {
     for (const PlayerInfo& player : this->info.players)
     {
-        // (this includes an execution plugin that can't save its state)
         if (!player.rollbackProblem.empty())
         {
             reason = "Rollback isn't available: " + player.name + "'s " + player.rollbackProblem;
@@ -911,11 +969,11 @@ bool Session::CanStart(std::string& reason)
             reason = player.name + " runs a different version of RMG (" + player.version + ")";
             return false;
         }
-        // execution plugins change the game, so everyone needs the same one
-        if (player.executionPlugin != host->executionPlugin)
+        // everyone runs the host's Game Mods
+        if (this->modsUpload.id != 0 && player.id != HostPlayer && this->modsUpload.done.count(player.id) == 0)
         {
-            reason = player.name + " uses a different execution plugin (" +
-                     (player.executionPlugin.empty() ? std::string("none") : player.executionPlugin) + ")";
+            reason = player.name + (this->modsUpload.failed.count(player.id) != 0 ? " couldn't receive the game's Game Mods"
+                                                                                    : " is still receiving the game's Game Mods");
             return false;
         }
     }
@@ -980,6 +1038,8 @@ bool Session::Start(const std::vector<uint8_t>& cheats, std::string& error)
 
         this->info.paused = false;
         this->StartGameLocked(this->info.mode, owners, authorities);
+        std::random_device device;
+        this->gameSeed = (static_cast<uint64_t>(device()) << 32) ^ device();
 
         PacketWriter message;
         message.U8(MsgStart).Bytes(cheats).U8(static_cast<uint8_t>(this->info.mode));
@@ -992,6 +1052,7 @@ bool Session::Start(const std::vector<uint8_t>& cheats, std::string& error)
         {
             message.U8(player).U8(authority);
         }
+        message.U32(static_cast<uint32_t>(this->gameSeed)).U32(static_cast<uint32_t>(this->gameSeed >> 32));
         this->BroadcastLocked(message.Data());
         this->BroadcastLocked(this->BuildStateLocked());
     }
@@ -1106,7 +1167,6 @@ void Session::OnConnected(PeerId peer)
         .String(this->local.version)
         .String(this->local.rspPlugin)
         .String(this->local.gfxPlugin)
-        .String(this->local.executionPlugin)
         .String(this->local.rollbackProblem);
     this->transport.Send(peer, Channel::Control, message.Data());
 }
@@ -1172,6 +1232,9 @@ void Session::OnDisconnected(PeerId peer)
                                      this->info.players.end());
             // a state on its way doesn't wait for them anymore
             this->stateUpload.to.erase(player);
+            this->modsUpload.to.erase(player);
+            this->modsUpload.done.erase(player);
+            this->modsUpload.failed.erase(player);
             this->CheckStateUploadLocked(events);
             this->BroadcastLocked(this->BuildStateLocked());
             if (this->gameRunning)
@@ -1269,7 +1332,6 @@ void Session::HandleHostMessage(PeerId peer, uint8_t type, PacketReader& reader,
         player.version         = reader.String();
         player.rspPlugin       = reader.String();
         player.gfxPlugin       = reader.String();
-        player.executionPlugin = reader.String();
         player.rollbackProblem = reader.String();
 
         if (this->info.playing)
@@ -1315,6 +1377,12 @@ void Session::HandleHostMessage(PeerId peer, uint8_t type, PacketReader& reader,
         PacketWriter welcome;
         welcome.U8(MsgWelcome).U8(player.id);
         this->transport.Send(peer, Channel::Control, welcome.Data());
+        // everyone gets the host's Game Mods
+        if (this->modsUpload.id != 0)
+        {
+            this->StartModsUploadLocked(player.id);
+            this->SendModsPartsLocked();
+        }
 
         this->BroadcastLocked(this->BuildStateLocked());
         events.push_back({EventType::Message, player.name + " joined", {}});
@@ -1339,7 +1407,6 @@ void Session::HandleHostMessage(PeerId peer, uint8_t type, PacketReader& reader,
         player->hasGame         = reader.U8() != 0;
         player->rspPlugin       = reader.String();
         player->gfxPlugin       = reader.String();
-        player->executionPlugin = reader.String();
         player->rollbackProblem = reader.String();
         // a guest who doesn't have the game gets it now (once)
         if (player->hasGame)
@@ -1373,6 +1440,39 @@ void Session::HandleHostMessage(PeerId peer, uint8_t type, PacketReader& reader,
             events.push_back({EventType::Message, "Sent the game to " + player->name, {}});
         }
         this->SendGamePartsLocked();
+        break;
+    }
+
+    case MsgModsAck:
+    {
+        uint32_t id    = reader.U32();
+        uint32_t count = reader.U32();
+        auto it = this->modsUpload.to.find(playerId);
+        uint32_t parts = static_cast<uint32_t>(this->modsUpload.parts.size());
+        if (id != this->modsUpload.id || it == this->modsUpload.to.end())
+        {
+            break;
+        }
+        if (count == ModsFailed)
+        {
+            this->modsUpload.to.erase(it);
+            this->modsUpload.failed.insert(playerId);
+            events.push_back({EventType::Message, player->name + " couldn't receive the game's Game Mods", {}});
+            events.push_back({EventType::StateChanged, "", {}});
+            break;
+        }
+        if (count > it->second.sent || count < it->second.acked)
+        {
+            break;
+        }
+        it->second.acked = count;
+        if (count == parts)
+        {
+            this->modsUpload.to.erase(it);
+            this->modsUpload.done.insert(playerId);
+            events.push_back({EventType::StateChanged, "", {}});
+        }
+        this->SendModsPartsLocked();
         break;
     }
 
@@ -1561,7 +1661,6 @@ void Session::HandleGuestMessage(uint8_t type, PacketReader& reader, std::vector
             player.version         = reader.String();
             player.rspPlugin       = reader.String();
             player.gfxPlugin       = reader.String();
-            player.executionPlugin = reader.String();
             player.rollbackProblem = reader.String();
             state.players.push_back(player);
         }
@@ -1607,6 +1706,8 @@ void Session::HandleGuestMessage(uint8_t type, PacketReader& reader, std::vector
             uint8_t player = reader.U8();
             authorities[player] = reader.U8();
         }
+        uint64_t seed  = reader.U32();
+        this->gameSeed = seed | static_cast<uint64_t>(reader.U32()) << 32;
         this->info.paused = false;
         this->StartGameLocked(mode, owners, authorities);
         events.push_back({EventType::GameStarting, "", cheats});
@@ -1775,6 +1876,14 @@ void Session::HandleGuestMessage(uint8_t type, PacketReader& reader, std::vector
 
     case MsgStatePart:
         this->HandleStatePart(reader, events);
+        break;
+
+    case MsgModsInfo:
+        this->HandleModsInfo(reader, events);
+        break;
+
+    case MsgModsPart:
+        this->HandleModsPart(reader, events);
         break;
 
     case MsgDesync:
@@ -2067,7 +2176,7 @@ void Session::CompareHashLocked(uint8_t player, uint32_t frame, uint32_t hash, s
     // The host compares everyone's game with its own, frame after frame, by
     // the hash of the core state at the end of the frame (see frame_hash in
     // m64p_types.h: the CPU's registers, CP0 with where the frame's interrupt
-    // found the CPU, the event queue, the input path, the execution plugin's
+    // found the CPU, the event queue, the input path, the Game Mods'
     // state). Memory isn't hashed.
     //
     // A real split in the game spreads to the core state and stays: other
@@ -2227,6 +2336,7 @@ void Session::OnTick(void)
 
         this->SendGamePartsLocked();
         this->SendStatePartsLocked();
+        this->SendModsPartsLocked();
         if (this->stateUpload.id != 0 && !this->stateUpload.noticed && now - this->stateUpload.started >= StateNoticeMs)
         {
             this->stateUpload.noticed = true;
@@ -2408,6 +2518,135 @@ void Session::DropDownloadLocked(const std::string& why, std::vector<Event>& eve
     this->download = Download();
     events.push_back({EventType::Message, "Couldn't use the game the host sent: " + why, {}});
     events.push_back({EventType::StateChanged, "", {}});
+}
+
+//
+// Sending the host's Game Mods package to everyone
+//
+
+void Session::StartModsUploadLocked(uint8_t player)
+{
+    if (this->modsUpload.id == 0 || this->playerPeers.count(player) == 0)
+    {
+        return;
+    }
+    this->modsUpload.to[player] = Upload();
+    this->modsUpload.done.erase(player);
+    this->modsUpload.failed.erase(player);
+    PacketWriter message;
+    message.U8(MsgModsInfo)
+        .U32(this->modsUpload.id)
+        .U32(static_cast<uint32_t>(this->modsUpload.data.size()))
+        .String(this->modsUpload.md5);
+    this->SendToPlayerLocked(player, Channel::Game, message.Data());
+}
+
+void Session::SendModsPartsLocked(void)
+{
+    // like the game's parts (see SendGamePartsLocked)
+    const std::vector<uint8_t>& data = this->modsUpload.data;
+    const uint32_t parts = static_cast<uint32_t>(this->modsUpload.parts.size());
+    for (auto& [player, upload] : this->modsUpload.to)
+    {
+        auto peer = this->playerPeers.find(player);
+        if (peer == this->playerPeers.end())
+        {
+            continue;
+        }
+        while (upload.sent < parts && this->transport.GetUnsentReliableBytes(peer->second) < GameQueuedBytes)
+        {
+            GamePart& part = this->modsUpload.parts[upload.sent];
+            if (!part.ready)
+            {
+                size_t offset   = static_cast<size_t>(upload.sent) * GamePartBytes;
+                size_t size     = std::min<size_t>(GamePartBytes, data.size() - offset);
+                part.compressed = pack_part(data.data() + offset, size, part.bytes);
+                part.ready      = true;
+            }
+
+            PacketWriter message;
+            message.U8(MsgModsPart).U32(this->modsUpload.id).U32(upload.sent).U8(part.compressed ? 1 : 0).Bytes(part.bytes);
+            this->transport.Send(peer->second, Channel::Game, message.Data());
+            upload.sent++;
+        }
+    }
+}
+
+void Session::HandleModsInfo(PacketReader& reader, std::vector<Event>& events)
+{
+    uint32_t id     = reader.U32();
+    uint32_t size   = reader.U32();
+    std::string md5 = reader.String();
+
+    // (this one replaces the one there was, or one still arriving)
+    this->modsDownload = StateDownload();
+    std::vector<uint8_t>().swap(this->modsData);
+
+    PacketWriter ack;
+    if (size == 0 || size > MaxModsBytes)
+    {
+        if (size != 0)
+        {
+            events.push_back({EventType::Message, "Couldn't receive the game's Game Mods: they're too big", {}});
+        }
+        ack.U8(MsgModsAck).U32(id).U32(size == 0 ? 0 : ModsFailed);
+        this->transport.Send(this->hostPeer, Channel::Control, ack.Data());
+        return;
+    }
+
+    StateDownload& download = this->modsDownload;
+    download.active = true;
+    download.id     = id;
+    download.size   = size;
+    download.parts  = game_parts(size);
+    download.md5    = md5;
+    download.hash   = std::make_unique<Md5>();
+    download.data.resize(size);
+}
+
+void Session::HandleModsPart(PacketReader& reader, std::vector<Event>& events)
+{
+    uint32_t id     = reader.U32();
+    uint32_t index  = reader.U32();
+    bool compressed = reader.U8() != 0;
+    std::vector<uint8_t> bytes = reader.Bytes();
+
+    StateDownload& download = this->modsDownload;
+    if (!download.active || id != download.id)
+    {
+        return;
+    }
+
+    // (the channel is reliable and ordered, so nothing is missing or out of order)
+    size_t offset   = static_cast<size_t>(index) * GamePartBytes;
+    size_t expected = index < download.parts ? std::min<size_t>(GamePartBytes, download.size - offset) : 0;
+    bool ok         = index == download.received && index < download.parts &&
+              unpack_part(bytes, compressed, download.data.data() + offset, expected);
+    if (ok)
+    {
+        download.hash->Update(download.data.data() + offset, expected);
+        download.received++;
+        ok = download.received < download.parts || same_md5(download.hash->Final(), download.md5);
+    }
+
+    PacketWriter ack;
+    ack.U8(MsgModsAck).U32(id).U32(ok ? download.received : ModsFailed);
+    this->transport.Send(this->hostPeer, Channel::Control, ack.Data());
+
+    if (!ok)
+    {
+        this->modsDownload = StateDownload();
+        events.push_back({EventType::Message, "Couldn't receive the game's Game Mods: they arrived damaged", {}});
+        return;
+    }
+    if (download.received == download.parts)
+    {
+        // only in memory: they're never written to disk
+        size_t size    = download.size;
+        this->modsData = std::move(download.data);
+        this->modsDownload = StateDownload();
+        events.push_back({EventType::Log, "Received the game's Game Mods from the host (" + megabytes(size) + ")", {}});
+    }
 }
 
 //
@@ -2802,7 +3041,6 @@ std::vector<uint8_t> Session::BuildStateLocked(void)
             .String(player.version)
             .String(player.rspPlugin)
             .String(player.gfxPlugin)
-            .String(player.executionPlugin)
             .String(player.rollbackProblem);
     }
     return message.Data();
@@ -2955,7 +3193,7 @@ std::vector<uint8_t> Session::BuildFramesLocked(uint8_t recipient)
     // have yet, for every stream, and acknowledge everything they have. That
     // way it doesn't matter who wrote a frame or where it came from.
     //
-    // Frames carry only the numbers of the execution plugin messages in
+    // Frames carry only the numbers of the Game Mods messages in
     // them; their bytes went to everyone once, on the reliable channel (see
     // AddMessageLocked). A receiver doesn't count a frame as arrived until it
     // has the bytes of all its messages, so it doesn't acknowledge it either,
@@ -4450,7 +4688,7 @@ void Session::Snapshot(unsigned int frame, int kept)
 }
 
 //
-// Execution plugin messages
+// Game Mods messages
 //
 
 int Session::SendPluginMessage(const void* data, unsigned int size)
@@ -4607,7 +4845,7 @@ int Session::RequestPacing(int speedFactor, int limiter)
 
 void Session::SendPacingLocked(void)
 {
-    // (host) a message like an execution plugin's, so it applies at the same
+    // (host) a message like the Game Mods', so it applies at the same
     // frame on every machine, MessageDelayFrames after the frame carrying it
     Stream* stream = this->MessageStreamLocked();
     if (stream == nullptr)

@@ -130,7 +130,7 @@ static void configure_peer(ENetPeer* peer)
 {
     // never throttle (drop) unreliable packets: input frames are small (a
     // Frames message stays under the MTU and carries only the numbers of
-    // execution plugin messages, whose bytes go on the reliable channel) and
+    // Game Mods messages, whose bytes go on the reliable channel) and
     // carry their own redundancy, so dropping them only adds delay
     enet_peer_throttle_configure(peer, ENET_PEER_PACKET_THROTTLE_INTERVAL, 0, 0);
     // notice a lost connection within a few seconds

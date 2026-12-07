@@ -384,17 +384,17 @@ void update_pif_ram(struct pif* pif)
 
     netplay_update_input(pif);
 
-    /* hand the execution plugin only the controller reads the game got an
+    /* hand the frontend's game mods only the controller reads the game got an
      * answer to: a channel without a response (0x80) or with an error (0x40)
      * returned nothing, whatever Controls[i].Present says now. In the new
-     * netplay these are exactly the session's ports, so the plugin sees the
+     * netplay these are exactly the session's ports, so the mods see the
      * same input on every machine even if a settings dialog plugs in more */
     for (int i = 0; i < 4; i++) {
         if (!pif->channels[i].tx) continue;
         if (pif->channels[i].tx_buf[0] != JCMD_CONTROLLER_READ) continue;
         if (*pif->channels[i].rx & 0xc0) continue;
 
-        execution.input(i, (BUTTONS*)pif->channels[i].rx_buf);
+        mods_input(i, (unsigned int*)pif->channels[i].rx_buf);
     }
 
     /* and the frontend (RMG's Lua scripts: joypad.get/set, event.oninputpoll) */

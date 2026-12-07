@@ -98,7 +98,6 @@ SettingsDialog::SettingsDialog(QWidget *parent, QString file) : QDialog(parent)
     {
         this->gameSection = CoreGetRomSettingsSection(this->currentGameSettings);
         this->gameCropSection = CoreGetRomCropSettingsSection(this->currentGameHeader, this->currentGameSettings);
-        this->gameExecutionSection = CoreGetRomExecutionPluginSection(this->currentGameHeader, this->currentGameSettings);
 
         // whether the game's ROMs share their saves and settings: a setting of
         // the internal name, so it reaches every ROM with that name
@@ -109,13 +108,13 @@ SettingsDialog::SettingsDialog(QWidget *parent, QString file) : QDialog(parent)
         const QString shareVersionsToolTip = (internalName.isEmpty() ?
             QString("This ROM has no internal name,\n"
                     "so it keeps its saves and settings by its ROM MD5 hash.") :
-            "ROM MD5 Hash: this ROM keeps its own battery saves,\n"
-            "cheat choices and execution plugin. Other game settings\n"
+            "ROM MD5 Hash: this ROM keeps its own battery saves\n"
+            "and cheat choices. Other game settings\n"
             "come from " + quotedName + " unless set here.\n"
             "\n"
             "ROM Internal Name: every ROM named " + quotedName + "\n"
             "shares game settings and cheat choices. ROMs of the\n"
-            "same region also share battery saves and the execution plugin.\n"
+            "same region also share battery saves.\n"
             "\n"
             "Save states are always kept per ROM.");
         this->gameShareVersionsLabel->setToolTip(shareVersionsToolTip);
@@ -370,12 +369,6 @@ CoreRomSettings SettingsDialog::gameRomSettingsIn(std::string section)
     return settings;
 }
 
-std::string SettingsDialog::gamePluginSection(SettingsID id)
-{
-    // the execution plugin is kept per region (or per ROM), apart from the others
-    return id == SettingsID::Game_EXECUTION_Plugin ? this->gameExecutionSection : this->gameSection;
-}
-
 std::string SettingsDialog::gameInheritedSection(void)
 {
     // a ROM that doesn't share its settings gets what it doesn't set itself
@@ -399,7 +392,6 @@ void SettingsDialog::changeGameShareVersions(bool checked)
     {
         this->gameCropSection = this->gameSection;
     }
-    this->gameExecutionSection = CoreGetRomExecutionPluginSection(this->currentGameHeader, this->currentGameSettings, checked ? 1 : 0);
 
     // show what the ROM gets from the section it'll use
     this->loadGameSettings();
@@ -435,22 +427,20 @@ void SettingsDialog::loadGameCoreSettings(void)
 void SettingsDialog::loadGamePluginSettings(void)
 {
     QComboBox *comboBoxArray[] = {this->gameRspPluginsComboBox, this->gameVideoPluginsComboBox,
-                                   this->gameAudioPluginsComboBox, this->gameInputPluginsComboBox,
-                                   this->gameExecutionPluginsComboBox};
+                                   this->gameAudioPluginsComboBox, this->gameInputPluginsComboBox};
     SettingsID settingsId[] = {SettingsID::Game_RSP_Plugin, SettingsID::Game_GFX_Plugin, 
-                                    SettingsID::Game_AUDIO_Plugin, SettingsID::Game_INPUT_Plugin,
-                                    SettingsID::Game_EXECUTION_Plugin};
-    bool pluginFound[] = {false, false, false, false, false};
-    QString pluginFileNames[5];
+                                    SettingsID::Game_AUDIO_Plugin, SettingsID::Game_INPUT_Plugin};
+    bool pluginFound[] = {false, false, false, false};
+    QString pluginFileNames[4];
     QString pluginFileName;
     QString pluginName;
 
     QComboBox *comboBox;
     int index = 0;
 
-    for (int i = 0; i < 5; i++)
+    for (int i = 0; i < 4; i++)
     {
-        pluginFileName = QString::fromStdString(CoreSettingsGetStringValue(settingsId[i], this->gamePluginSection(settingsId[i])));
+        pluginFileName = QString::fromStdString(CoreSettingsGetStringValue(settingsId[i], this->gameSection));
 
         if (!pluginFileName.isEmpty())
         {
@@ -480,11 +470,11 @@ void SettingsDialog::loadGamePluginSettings(void)
         }
     }
 
-    for (int i = 0; i < 5; i++)
+    for (int i = 0; i < 4; i++)
     {
         comboBox = comboBoxArray[i];
 
-        if (CoreSettingsGetStringValue(settingsId[i], this->gamePluginSection(settingsId[i])).empty())
+        if (CoreSettingsGetStringValue(settingsId[i], this->gameSection).empty())
         { // skip empty values
             continue;
         }
@@ -682,8 +672,7 @@ void SettingsDialog::loadDefaultGameCoreSettings(void)
 void SettingsDialog::loadDefaultGamePluginSettings(void)
 {
     QComboBox *comboBoxArray[] = {this->gameVideoPluginsComboBox, this->gameAudioPluginsComboBox,
-                                   this->gameInputPluginsComboBox, this->gameRspPluginsComboBox,
-                                   this->gameExecutionPluginsComboBox};
+                                   this->gameInputPluginsComboBox, this->gameRspPluginsComboBox};
 
     for (QComboBox *comboBox : comboBoxArray)
     {
@@ -918,16 +907,14 @@ void SettingsDialog::saveGameCoreSettings(void)
 void SettingsDialog::saveGamePluginSettings(void)
 {
     QComboBox *comboBoxArray[] = {this->gameVideoPluginsComboBox, this->gameAudioPluginsComboBox,
-                                   this->gameInputPluginsComboBox, this->gameRspPluginsComboBox,
-                                   this->gameExecutionPluginsComboBox};
+                                   this->gameInputPluginsComboBox, this->gameRspPluginsComboBox};
     SettingsID settingsIdArray[] = {SettingsID::Game_GFX_Plugin, SettingsID::Game_AUDIO_Plugin,
-                                     SettingsID::Game_INPUT_Plugin, SettingsID::Game_RSP_Plugin,
-                                     SettingsID::Game_EXECUTION_Plugin};
+                                     SettingsID::Game_INPUT_Plugin, SettingsID::Game_RSP_Plugin};
     QComboBox *comboBox;
     SettingsID id;
     const std::string inheritedSection = this->gameInheritedSection();
 
-    for (int i = 0; i < 5; i++)
+    for (int i = 0; i < 4; i++)
     {
         comboBox = comboBoxArray[i];
         id = settingsIdArray[i];
@@ -935,14 +922,6 @@ void SettingsDialog::saveGamePluginSettings(void)
         // an empty value is the core plugin setting; only store what differs
         // from what the ROM would get without it (which can be an empty value)
         const std::string value = comboBox->currentIndex() != 0 ? comboBox->currentData().toString().toStdString() : std::string();
-        if (id == SettingsID::Game_EXECUTION_Plugin)
-        { // the execution plugin has its own section and inherits nothing
-            if (!value.empty() || !CoreSettingsGetStringValue(id, this->gameExecutionSection).empty())
-            {
-                CoreSettingsSetValue(id, this->gameExecutionSection, value);
-            }
-            continue;
-        }
         const std::string inherited = inheritedSection.empty() ? std::string() : CoreSettingsGetStringValue(id, inheritedSection);
         if (value != inherited)
         {
@@ -954,14 +933,13 @@ void SettingsDialog::saveGamePluginSettings(void)
 void SettingsDialog::savePluginSettings(void)
 {
     QComboBox *comboBoxArray[] = {this->videoPluginsComboBox, this->audioPluginsComboBox, this->inputPluginsComboBox,
-                                   this->rspPluginsComboBox, this->executionPluginsComboBox};
+                                   this->rspPluginsComboBox};
     SettingsID settings[] = {SettingsID::Core_GFX_Plugin, SettingsID::Core_AUDIO_Plugin, 
-                                SettingsID::Core_INPUT_Plugin, SettingsID::Core_RSP_Plugin,
-                                SettingsID::Core_EXECUTION_Plugin};
+                                SettingsID::Core_INPUT_Plugin, SettingsID::Core_RSP_Plugin};
     QComboBox *comboBox;
     SettingsID settingId;
 
-    for (int i = 0; i < 5; i++)
+    for (int i = 0; i < 4; i++)
     {
         comboBox = comboBoxArray[i];
         settingId = settings[i];
@@ -1209,13 +1187,11 @@ void SettingsDialog::commonHotkeySettings(SettingsDialogAction action)
 void SettingsDialog::commonPluginSettings(SettingsDialogAction action)
 {
     QComboBox *comboBoxArray[] = {this->rspPluginsComboBox, this->videoPluginsComboBox, 
-                                    this->audioPluginsComboBox, this->inputPluginsComboBox,
-                                    this->executionPluginsComboBox};
+                                    this->audioPluginsComboBox, this->inputPluginsComboBox};
     SettingsID settingsIdArray[] = {SettingsID::Core_RSP_Plugin, SettingsID::Core_GFX_Plugin, 
-                                    SettingsID::Core_AUDIO_Plugin, SettingsID::Core_INPUT_Plugin,
-                                    SettingsID::Core_EXECUTION_Plugin};
-    bool pluginFound[] = {false, false, false, false, false};
-    QString pluginFileNames[5];
+                                    SettingsID::Core_AUDIO_Plugin, SettingsID::Core_INPUT_Plugin};
+    bool pluginFound[] = {false, false, false, false};
+    QString pluginFileNames[4];
 
     QComboBox *comboBox;
     QString pluginName;
@@ -1228,7 +1204,7 @@ void SettingsDialog::commonPluginSettings(SettingsDialogAction action)
         c->clear();
     }
 
-    for (int i = 0; i < 5; i++)
+    for (int i = 0; i < 4; i++)
     {
         pluginFileName = action == SettingsDialogAction::LoadSettings ? 
                             QString::fromStdString(CoreSettingsGetStringValue(settingsIdArray[i])) :
@@ -1256,7 +1232,7 @@ void SettingsDialog::commonPluginSettings(SettingsDialogAction action)
         }
     }
 
-    for (int i = 0; i < 5; i++)
+    for (int i = 0; i < 4; i++)
     {
         comboBox = comboBoxArray[i];
         if (!pluginFound[i])

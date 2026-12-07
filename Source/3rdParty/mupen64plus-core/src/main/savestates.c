@@ -203,6 +203,70 @@ static void savestates_clear_job(void)
 #define M64P_QUEUE_SIZE 1024
 #define M64P_EXTRA_SIZE 4096
 #define ROLLBACK_MAIN_SIZE (M64P_MAIN_SIZE - M64P_LUT_SIZE)
+#define M64P_STATE_SIZE (M64P_HEADER_SIZE + M64P_MAIN_SIZE + M64P_QUEUE_SIZE + 4 + M64P_EXTRA_SIZE)
+
+/* After that, a state can have sections, which older versions of the core
+ * don't read: a 4-byte tag, a 4-byte big-endian size and that many bytes,
+ * each. "EXEC" is the game mods' own data (see m64p_mod_callbacks.state_save;
+ * states from before the mods can have an execution plugin's data there). */
+#define M64P_SECTION_HEADER 8
+#define M64P_SECTION_MAX (64 * 1024 * 1024)
+static const char m64p_section_exec[4] = {'E', 'X', 'E', 'C'};
+
+/* The mods' section of the state being loaded (NULL: none),
+ * for execution_state_loaded once the core's part is loaded */
+static unsigned char* l_loaded_exec = NULL;
+static uint32_t l_loaded_exec_size = 0;
+
+static void clear_loaded_exec(void)
+{
+    free(l_loaded_exec);
+    l_loaded_exec = NULL;
+    l_loaded_exec_size = 0;
+}
+
+static uint32_t section_size(const unsigned char* header)
+{
+    return ((uint32_t)header[4] << 24) | ((uint32_t)header[5] << 16) | ((uint32_t)header[6] << 8) | header[7];
+}
+
+/* Reads the sections at the end of a state file: the mods'
+ * (a buffer to free(), or NULL if there's none). A damaged or cut-off section
+ * ends them (the core's part is whole, and loads). */
+static void read_sections(gzFile f, unsigned char** exec, uint32_t* exec_size)
+{
+    unsigned char header[M64P_SECTION_HEADER];
+    unsigned char skip[4096];
+
+    *exec = NULL;
+    *exec_size = 0;
+    while (gzread(f, header, sizeof(header)) == (int)sizeof(header))
+    {
+        uint32_t size = section_size(header);
+        if (size > M64P_SECTION_MAX)
+            break;
+        if (memcmp(header, m64p_section_exec, 4) == 0 && *exec == NULL)
+        {
+            *exec = (unsigned char*)malloc(size > 0 ? size : 1);
+            if (*exec == NULL || gzread(f, *exec, size) != (int)size)
+            {
+                DebugMessage(M64MSG_WARNING, "The state's Game Mods section is damaged");
+                free(*exec);
+                *exec = NULL;
+                break;
+            }
+            *exec_size = size;
+            continue;
+        }
+        while (size > 0)
+        {
+            uint32_t n = size < sizeof(skip) ? size : (uint32_t)sizeof(skip);
+            if (gzread(f, skip, n) != (int)n)
+                return;
+            size -= n;
+        }
+    }
+}
 
 /* For the new netplay's rollback: restoring a state the core saved a moment
  * ago in memory. Only the parts of RDRAM that changed are copied and
@@ -326,6 +390,8 @@ static int savestates_load_m64p(struct device* dev, char *filepath)
             SDL_UnlockMutex(savestates_lock);
             return 0;
         }
+        clear_loaded_exec();
+        read_sections(f, &l_loaded_exec, &l_loaded_exec_size);
     }
 
     gzclose(f);
@@ -1602,9 +1668,11 @@ int savestates_load(void)
         filepath = NULL;
     }
 
-    // let the execution plugin know (it may have been in the middle of something in the state before)
+    // let the mods know (they may have been in the middle of something in the state before), with their
+    // section of the state
     if (ret)
-        execution_state_loaded();
+        execution_state_loaded(l_loaded_exec, l_loaded_exec_size);
+    clear_loaded_exec();
 
     // deliver callback to indicate completion of state loading operation
     StateChanged(M64CORE_STATE_LOADCOMPLETE, ret);
@@ -1668,6 +1736,8 @@ static int savestates_save_m64p(const struct device* dev, const char *filepath, 
 
     struct savestate_work *save;
     char *curr;
+    const void* exec_data;
+    uint32_t exec_size;
 
     save = malloc(sizeof(*save));
     if (!save) {
@@ -1685,8 +1755,17 @@ static int savestates_save_m64p(const struct device* dev, const char *filepath, 
     memset(queue, 0, sizeof(queue));
     save_eventqueue_infos(&dev->r4300.cp0, queue);
 
+    // the mods' section, if they have one
+    if (!execution_state_save(&exec_data, &exec_size) || exec_size > M64P_SECTION_MAX)
+    {
+        exec_data = NULL;
+        exec_size = 0;
+    }
+
     // Allocate memory for the save state data
     save->size = 16788288 + sizeof(queue) + 4 + 4096;
+    if (exec_size > 0)
+        save->size += M64P_SECTION_HEADER + exec_size;
     save->data = curr = malloc(save->size);
     if (save->data == NULL)
     {
@@ -1700,6 +1779,16 @@ static int savestates_save_m64p(const struct device* dev, const char *filepath, 
     memset(save->data, 0, save->size);
 
     savestates_write_m64p(dev, curr, queue, 0);
+    if (exec_size > 0)
+    {
+        unsigned char* section = (unsigned char*)save->data + M64P_STATE_SIZE;
+        memcpy(section, m64p_section_exec, 4);
+        section[4] = (unsigned char)(exec_size >> 24);
+        section[5] = (unsigned char)(exec_size >> 16);
+        section[6] = (unsigned char)(exec_size >> 8);
+        section[7] = (unsigned char)exec_size;
+        memcpy(section + M64P_SECTION_HEADER, exec_data, exec_size);
+    }
 
     init_work(&save->work, savestates_save_m64p_work);
     queue_work(&save->work);
@@ -2116,8 +2205,7 @@ int savestates_save_m64p_file(const char* filepath)
     return savestates_save_m64p(&g_dev, filepath, 0);
 }
 
-/* the new netplay's savestates in memory: a whole m64p savestate, uncompressed */
-#define M64P_STATE_SIZE (M64P_HEADER_SIZE + M64P_MAIN_SIZE + M64P_QUEUE_SIZE + 4 + M64P_EXTRA_SIZE)
+/* the new netplay's savestates in memory: a whole m64p savestate, uncompressed, with its sections */
 
 /* the checks savestates_load_m64p makes of a state's header: NULL if it can
  * be loaded, otherwise why not */
@@ -2141,6 +2229,9 @@ unsigned char* savestates_read_m64p(const char* filepath, size_t* size)
     unsigned char* data;
     const char* problem = NULL;
     unsigned int version = 0;
+    unsigned char* exec = NULL;
+    uint32_t exec_size = 0;
+    size_t state_size = M64P_STATE_SIZE;
 
     if (filepath != NULL)
     {
@@ -2184,8 +2275,32 @@ unsigned char* savestates_read_m64p(const char* filepath, size_t* size)
         problem = savestates_m64p_problem(data, &version);
     if (problem == NULL && gzread(f, data + M64P_HEADER_SIZE, M64P_STATE_SIZE - M64P_HEADER_SIZE) != M64P_STATE_SIZE - M64P_HEADER_SIZE)
         problem = "is damaged";
+    if (problem == NULL)
+        read_sections(f, &exec, &exec_size);
     gzclose(f);
     SDL_UnlockMutex(savestates_lock);
+
+    /* the mods' section goes with it */
+    if (problem == NULL && exec != NULL)
+    {
+        unsigned char* bigger = (unsigned char*)realloc(data, M64P_STATE_SIZE + M64P_SECTION_HEADER + exec_size);
+        if (bigger == NULL)
+        {
+            problem = "is too big to load";
+        }
+        else
+        {
+            data = bigger;
+            memcpy(data + M64P_STATE_SIZE, m64p_section_exec, 4);
+            data[M64P_STATE_SIZE + 4] = (unsigned char)(exec_size >> 24);
+            data[M64P_STATE_SIZE + 5] = (unsigned char)(exec_size >> 16);
+            data[M64P_STATE_SIZE + 6] = (unsigned char)(exec_size >> 8);
+            data[M64P_STATE_SIZE + 7] = (unsigned char)exec_size;
+            memcpy(data + M64P_STATE_SIZE + M64P_SECTION_HEADER, exec, exec_size);
+            state_size += M64P_SECTION_HEADER + exec_size;
+        }
+    }
+    free(exec);
 
     if (problem != NULL)
     {
@@ -2195,7 +2310,7 @@ unsigned char* savestates_read_m64p(const char* filepath, size_t* size)
         return NULL;
     }
     free(path);
-    *size = M64P_STATE_SIZE;
+    *size = state_size;
     return data;
 }
 
@@ -2206,7 +2321,11 @@ int savestates_load_m64p_memory(const void* data, size_t size)
     unsigned int version = 0;
     const char* problem;
 
-    if (data == NULL || size != M64P_STATE_SIZE)
+    const unsigned char* exec = NULL;
+    uint32_t exec_size = 0;
+    size_t at;
+
+    if (data == NULL || size < M64P_STATE_SIZE)
     {
         DebugMessage(M64MSG_ERROR, "A savestate in memory has the wrong size (%u bytes)", (unsigned int)size);
         return 0;
@@ -2217,16 +2336,34 @@ int savestates_load_m64p_memory(const void* data, size_t size)
         DebugMessage(M64MSG_ERROR, "A savestate in memory %s", problem);
         return 0;
     }
+    /* its sections */
+    for (at = M64P_STATE_SIZE; at + M64P_SECTION_HEADER <= size;)
+    {
+        const unsigned char* header = (const unsigned char*)data + at;
+        uint32_t section = section_size(header);
+        if (section > size - at - M64P_SECTION_HEADER)
+        {
+            DebugMessage(M64MSG_ERROR, "A savestate in memory has a damaged section");
+            return 0;
+        }
+        if (memcmp(header, m64p_section_exec, 4) == 0 && exec == NULL)
+        {
+            exec = header + M64P_SECTION_HEADER;
+            exec_size = section;
+        }
+        at += M64P_SECTION_HEADER + section;
+    }
 
     /* (parsing converts it to the machine's byte order in place) */
-    copy = (unsigned char*)malloc(size - M64P_HEADER_SIZE);
+    copy = (unsigned char*)malloc(M64P_STATE_SIZE - M64P_HEADER_SIZE);
     if (copy == NULL)
         return 0;
-    memcpy(copy, (const unsigned char*)data + M64P_HEADER_SIZE, size - M64P_HEADER_SIZE);
+    memcpy(copy, (const unsigned char*)data + M64P_HEADER_SIZE, M64P_STATE_SIZE - M64P_HEADER_SIZE);
     queue = copy + M64P_MAIN_SIZE;
     savestates_parse_m64p(&g_dev, version, copy, (char*)queue, queue + M64P_QUEUE_SIZE,
                           queue + M64P_QUEUE_SIZE + 4, NULL);
     free(copy);
+    execution_state_loaded(exec, exec_size);
     return 1;
 }
 
@@ -2482,7 +2619,7 @@ int savestates_save(void)
         get_next_event_type(&dev->r4300.cp0.q) > COMPARE_INT)
         return 0;
 
-    /* Nor while the execution plugin is in the middle of something a save state can't hold */
+    /* Nor while the mods are in the middle of something a save state can't hold */
     if (!execution_state_saving())
         return 0;
 

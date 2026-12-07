@@ -3417,7 +3417,7 @@ static void loadlr_assemble_x64(int i,struct regstat *i_regs)
       jaddr=(intptr_t)out;
       emit_jno(0);
     }
-    // Execution plugin: to the load function when the page has a read hook (LDL/LDR always go there if not constant)
+    // Execution hooks: to the load function when the page has a read hook (LDL/LDR always go there if not constant)
     if(exec_hooks_read&&((!c&&!ldlr)||memtarget)&&!dummy)
       jaddr_hook=emit_execution_hook_check(addr,M64HOOK_READ);
     #ifdef RAM_OFFSET

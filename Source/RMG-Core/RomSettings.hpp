@@ -74,12 +74,6 @@ bool CoreGetRomSharesVersions(const CoreRomSettings& settings);
 // read from the internal name's section)
 std::string CoreGetRomSettingsSection(const CoreRomSettings& settings);
 
-// returns the section that holds the ROM's execution plugin: its internal name and
-// region when it shares its versions ("<name>-<region in hex>"), else its MD5 (with
-// no fallback to the internal name's section); shareVersions overrides the game's
-// setting when it's 0 or 1
-std::string CoreGetRomExecutionPluginSection(const CoreRomHeader& header, const CoreRomSettings& settings, int shareVersions = -1);
-
 // returns the section that holds the ROM's crop override: one for its game ID, which
 // ROM hacks of the game share, or its game settings' section when it has none
 std::string CoreGetRomCropSettingsSection(const CoreRomHeader& header, const CoreRomSettings& settings);

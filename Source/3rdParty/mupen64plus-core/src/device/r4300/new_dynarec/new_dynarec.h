@@ -94,8 +94,8 @@ void new_dynarec_init(void);
 void new_dyna_start(void);
 void new_dynarec_cleanup(void);
 
-/* The execution plugin (see plugin.h): whether this dynamic recompiler can call it, a change to whether the word at
- * an address has an M64HOOK_EXECUTE hook, the first page getting a hook of a memory kind, and a change the plugin
+/* The execution hooks (see plugin.h): whether this dynamic recompiler can call them, a change to whether the word at
+ * an address has an M64HOOK_EXECUTE hook, the first page getting a hook of a memory kind, and a change a hook
  * made to code. Each recompiles what's affected and leaves the current block where that's safe. */
 int new_dynarec_execution_supported(void);
 void new_dynarec_execution_hook_changed(uint32_t addr);

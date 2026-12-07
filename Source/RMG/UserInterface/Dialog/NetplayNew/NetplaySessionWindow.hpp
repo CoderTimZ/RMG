@@ -101,6 +101,10 @@ class NetplaySessionWindow : public QDialog
     bool autoStarted = false;
 #endif // NETPLAY_NEW_TESTS
     bool sentHasGame = false;
+    // (host) Start was clicked while changed Game Mods settings were on their way: the game starts once everyone has them
+    bool startWhenReady = false;
+    // (host) whether it sent the Game Mods package yet
+    bool sentGameMods = false;
     bool updatingTable = false;
 
     QLabel* gameLabel;
@@ -108,6 +112,7 @@ class NetplaySessionWindow : public QDialog
     QTableWidget* playerTable;
     QLabel* startReasonLabel;
     QComboBox* modeComboBox;
+    QPushButton* gameModsButton;
     QPushButton* pauseButton;
     QPushButton* startButton;
     QPushButton* leaveButton;
@@ -115,11 +120,14 @@ class NetplaySessionWindow : public QDialog
 
     // this machine's info; the plugins are the ones it would play romFile with
     NetplayNew::LocalInfo localInfo(QString nickname, QString romFile);
-    // the same for a game with these settings and header (either may be null)
-    NetplayNew::LocalInfo localInfo(QString nickname, const CoreRomSettings* romSettingsOrNull, const CoreRomHeader* romHeaderOrNull);
+    // the same for a game with these settings (or null)
+    NetplayNew::LocalInfo localInfo(QString nickname, const CoreRomSettings* romSettingsOrNull);
     // (guest) the game the host sent arrived: the core gets it, and the host
     // hears that this machine has the game now
     void useReceivedGame(QString size);
+    // (host) sends everyone the game's Game Mods package as it is now (its files and settings), if it changed;
+    // returns whether it did
+    bool sendGameMods(void);
     void handleEvent(const NetplayNew::Event& event);
     void refresh(void);
     void lookUpPublicIPv4(void);
@@ -129,6 +137,7 @@ class NetplaySessionWindow : public QDialog
 
   private slots:
     void on_modeComboBox_activated(int index);
+    void on_gameModsButton_clicked(void);
     void on_pauseButton_clicked(void);
     void on_startButton_clicked(void);
     void on_leaveButton_clicked(void);

@@ -29,7 +29,6 @@ struct NetplaySessionData
     QString CpuEmulator;
     QString RspPlugin;
     QString GfxPlugin;
-    QString ExecutionPlugin;
     QUrl Address;
 };
 
@@ -50,8 +49,7 @@ class NetplaySessionBrowserWidget : public QStackedWidget
     void StartRefresh(void);
 
     void AddSessionData(QString name, QString game, QString md5, bool password, int port, 
-                        QString cpuEmulator, QString rspPlugin, QString gfxPlugin,
-                        QString executionPlugin, QUrl address);
+                        QString cpuEmulator, QString rspPlugin, QString gfxPlugin, QUrl address);
 
     void RefreshDone(void);
 

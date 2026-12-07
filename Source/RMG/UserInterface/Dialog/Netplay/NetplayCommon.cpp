@@ -54,26 +54,23 @@ QString NetplayCommon::GetGameSettingsSection(QString md5, QString file)
 
 QList<QString> NetplayCommon::GetPluginNames(QString sectionQString)
 {
+    QList<QString> pluginNames(2);
     const std::string section = sectionQString.toStdString();
     const std::vector<CorePlugin> pluginList = CoreGetAllPlugins();
-    const CorePluginType pluginTypes[] =
-    {
-        CorePluginType::Rsp, CorePluginType::Gfx, CorePluginType::Execution
-    };
     const SettingsID settingsId[] =
     {
-        SettingsID::Core_RSP_Plugin, SettingsID::Core_GFX_Plugin, SettingsID::Core_EXECUTION_Plugin
+        SettingsID::Core_RSP_Plugin, SettingsID::Core_GFX_Plugin, 
     };
     const SettingsID gameSettingsId[] =
     {
-        SettingsID::Game_RSP_Plugin, SettingsID::Game_GFX_Plugin, SettingsID::Game_EXECUTION_Plugin
+        SettingsID::Game_RSP_Plugin, SettingsID::Game_GFX_Plugin, 
     };
-    constexpr int count = sizeof(pluginTypes) / sizeof(pluginTypes[0]);
-    QList<QString> pluginNames(count);
-    QString pluginFileNames[count];
+    QString pluginFileNames[4];
     QString pluginFileName;
 
-    for (int i = 0; i < count; i++)
+    int index = 0;
+
+    for (int i = 0; i < 2; i++)
     {
         pluginFileName = QString::fromStdString(CoreSettingsGetStringValue(gameSettingsId[i], section));
         if (pluginFileName.isEmpty())
@@ -91,21 +88,12 @@ QList<QString> NetplayCommon::GetPluginNames(QString sectionQString)
 
     for (const auto &p : pluginList)
     {
-        for (int i = 0; i < count; i++)
-        {
-            if (p.Type == pluginTypes[i] &&
-                pluginFileNames[i] == QString::fromStdString(p.File))
-            {
-                pluginNames[i] = QString::fromStdString(p.Name);
-            }
-        }
-    }
+        index = ((int)p.Type - 1);
 
-    // no execution plugin (sessions from RMG versions without
-    // execution plugins don't say, which means the same)
-    if (pluginNames[2].isEmpty())
-    {
-        pluginNames[2] = "(None)";
+        if (pluginFileNames[index] == QString::fromStdString(p.File))
+        {
+            pluginNames[index] = QString::fromStdString(p.Name);
+        }
     }
 
     return pluginNames;

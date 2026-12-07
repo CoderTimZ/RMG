@@ -32,11 +32,6 @@ bool CoreIsNetplayNewGuest(void);
 // empty string
 std::string CoreGetNetplayNewRollbackProblem(std::string rspPlugin, std::string gfxPlugin);
 
-// returns whether an execution plugin (the value of a setting like
-// Core_EXECUTION_Plugin) can save its state for the new netplay's Rollback
-// mode: the core uses its state functions only when it has all of them
-bool CoreNetplayNewExecutionPluginSavesState(std::string executionPlugin);
-
 #ifdef CORE_INTERNAL
 // hands the callbacks to the core, right before a game starts
 bool CoreAttachNetplayNew(void);
