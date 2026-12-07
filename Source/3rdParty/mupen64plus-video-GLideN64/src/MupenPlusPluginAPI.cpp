@@ -142,8 +142,10 @@ EXPORT void CALL LoadRdpState(const void *data)
 	}
 	memcpy(&VI, bytes, sizeof(VI));
 
-	// what the GPU was set up with came from other settings
-	gDP.changed = ~0U;
+	// what the GPU was set up with came from other settings (but whether the CPU wrote the frame buffer is a fact
+	// about the restored frame: set, it makes every VI until the next display list load RDRAM into the shown buffer,
+	// and a game that stops drawing for a while would show what RDRAM still holds, an older frame, instead of its last)
+	gDP.changed = ~CHANGED_CPU_FB_WRITE | (gDP.changed & CHANGED_CPU_FB_WRITE);
 	gSP.changed = ~0U;
 
 	// the frame buffers the abandoned frames drew have the restored RDRAM again (see resyncWithRdram)
