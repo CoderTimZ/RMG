@@ -6,7 +6,7 @@
 [subrepo]
 	remote = git@github.com:/gonetz/GLideN64.git
 	branch = master
-	commit = 89617ddc015d75adb760dbc1a8ce4c40ad1b7b6a
-	parent = 43a44e4d01af47d36b2b6c8c671460d88ae64ef4
+	commit = a04081ad6a966a9413bea63a55f502e0dc98bb18
+	parent = 4c7f31306bf0a6aa13a56b30b261020d4344ffe2
 	method = merge
-	cmdver = 0.4.9
+	cmdver = 0.4.6

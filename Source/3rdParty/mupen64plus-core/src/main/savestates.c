@@ -63,7 +63,7 @@ enum { GB_CART_FINGERPRINT_OFFSET = 0x134 };
 enum { DD_DISK_ID_OFFSET = 0x43670 };
 
 static const char* savestate_magic = "M64+SAVE";
-static const int savestate_latest_version = 0x00020000;  /* 2.0 */
+static const int savestate_latest_version = 0x00010900;  /* 1.9 */
 static const unsigned char pj64_magic[4] = { 0xC8, 0xA6, 0xD8, 0x23 };
 
 static savestates_job job = savestates_job_nothing;
@@ -194,6 +194,19 @@ static void savestates_clear_job(void)
 #define PUTDATA(buff, type, value) \
     do { type x = value; PUTARRAY(&x, buff, type, 1); } while(0)
 
+static int savestates_queue_has_terminator(const char* queue, size_t size)
+{
+    static const char terminator[4] = { -1, -1, -1, -1 };
+
+    for (size_t offset = 0; offset + sizeof(terminator) <= size; offset += 8)
+    {
+        if (memcmp(queue + offset, terminator, sizeof(terminator)) == 0)
+            return 1;
+    }
+
+    return 0;
+}
+
 /* The m64p format: a header, the main block (whose TLB lookup tables
  * rollback buffers leave out), the event queue, the using_tlb flag and a
  * block of extra state. */
@@ -285,6 +298,7 @@ static int savestates_load_m64p(struct device* dev, char *filepath)
     unsigned char header[44];
     gzFile f;
     unsigned int version;
+    int queue_bytes;
 
     size_t savestateSize;
     unsigned char *savestateData, *curr;
@@ -355,7 +369,8 @@ static int savestates_load_m64p(struct device* dev, char *filepath)
     if (version == 0x00010000) /* original savestate version */
     {
         if (gzread(f, savestateData, savestateSize) != (int)savestateSize ||
-            (gzread(f, queue, sizeof(queue)) % 4) != 0)
+            (queue_bytes = gzread(f, queue, sizeof(queue))) < 0 ||
+            (queue_bytes % 4) != 0)
         {
             main_message(M64MSG_STATUS, OSD_BOTTOM_LEFT, "Could not read Mupen64Plus savestate 1.0 data from %s", filepath);
             free(savestateData);
@@ -376,6 +391,7 @@ static int savestates_load_m64p(struct device* dev, char *filepath)
             SDL_UnlockMutex(savestates_lock);
             return 0;
         }
+        queue_bytes = sizeof(queue);
     }
     else // version >= 0x00010200  saves entire eventqueue, 4-byte using_tlb flags and extra state
     {
@@ -390,12 +406,21 @@ static int savestates_load_m64p(struct device* dev, char *filepath)
             SDL_UnlockMutex(savestates_lock);
             return 0;
         }
+        queue_bytes = sizeof(queue);
         clear_loaded_exec();
         read_sections(f, &l_loaded_exec, &l_loaded_exec_size);
     }
 
     gzclose(f);
     SDL_UnlockMutex(savestates_lock);
+
+    if (!savestates_queue_has_terminator(queue, queue_bytes))
+    {
+        main_message(M64MSG_STATUS, OSD_BOTTOM_LEFT, "Invalid event queue in savestate: %s", filepath);
+        clear_loaded_exec();
+        free(savestateData);
+        return 0;
+    }
 
     savestates_parse_m64p(dev, version, curr, queue, using_tlb_data, data_0001_0200, NULL);
 
@@ -786,8 +811,9 @@ static void savestates_parse_m64p(struct device* dev, unsigned int version, unsi
         /* extra pif channels state */
         for (i = 0; i < PIF_CHANNELS_COUNT; ++i) {
             int offset = GETDATA(curr, int8_t);
-            if (offset >= 0) {
-                setup_pif_channel(&dev->pif.channels[i], dev->pif.ram + offset);
+            if (offset >= 0 && offset < PIF_RAM_SIZE) {
+                setup_pif_channel(&dev->pif.channels[i], dev->pif.ram + offset,
+                    PIF_RAM_SIZE - offset);
             }
             else {
                 disable_pif_channel(&dev->pif.channels[i]);
@@ -931,8 +957,9 @@ static void savestates_parse_m64p(struct device* dev, unsigned int version, unsi
         /* extra pif channels state */
         for (i = 0; i < PIF_CHANNELS_COUNT; ++i) {
             int offset = GETDATA(curr, int8_t);
-            if (offset >= 0) {
-                setup_pif_channel(&dev->pif.channels[i], dev->pif.ram + offset);
+            if (offset >= 0 && offset < PIF_RAM_SIZE) {
+                setup_pif_channel(&dev->pif.channels[i], dev->pif.ram + offset,
+                    PIF_RAM_SIZE - offset);
             }
             else {
                 disable_pif_channel(&dev->pif.channels[i]);
@@ -1049,14 +1076,6 @@ static void savestates_parse_m64p(struct device* dev, unsigned int version, unsi
             *r4300_cp0_latch(&dev->r4300.cp0) = GETDATA(curr, uint64_t);
             *r4300_cp2_latch(&dev->r4300.cp2) = GETDATA(curr, uint64_t);
         }
-
-        if (version >= 0x00020000)
-        {
-            /* extra rsp state */
-            dev->sp.rsp_status = GETDATA(curr, uint32_t);
-            dev->sp.first_run = GETDATA(curr, uint32_t);
-            dev->sp.rsp_wait = GETDATA(curr, uint32_t);
-        }
     }
     else
     {
@@ -1152,6 +1171,7 @@ static void savestates_parse_m64p(struct device* dev, unsigned int version, unsi
         poweron_fb(&dev->dp.fb);
     }
 
+    dev->sp.rsp_task_locked = 0;
     dev->r4300.cp0.interrupt_unsafe_state = 0;
 
     *r4300_cp0_last_addr(&dev->r4300.cp0) = *r4300_pc(&dev->r4300);
@@ -1190,6 +1210,12 @@ static int savestates_load_pj64(struct device* dev,
     curr += 4;
 
     SaveRDRAMSize = GETDATA(curr, uint32_t);
+    if (SaveRDRAMSize != 0x400000 && SaveRDRAMSize != RDRAM_MAX_SIZE)
+    {
+        main_message(M64MSG_STATUS, OSD_BOTTOM_LEFT,
+            "Invalid Project64 state RDRAM size.");
+        return 0;
+    }
 
     /* Read the rest of the savestate into memory. */
     savestateSize = SaveRDRAMSize + 0x2754;
@@ -1451,6 +1477,7 @@ static int savestates_load_pj64(struct device* dev,
     // No flashram info in pj64 savestate.
     poweron_flashram(&dev->cart.flashram);
 
+    dev->sp.rsp_task_locked = 0;
     dev->r4300.cp0.interrupt_unsafe_state = 0;
 
     /* extra fb state */
@@ -2169,10 +2196,6 @@ static void savestates_write_m64p(const struct device* dev, char* curr, const ch
     PUTDATA(curr, uint64_t, *r4300_cp0_latch((struct cp0*)&dev->r4300.cp0));
     PUTDATA(curr, uint64_t, *r4300_cp2_latch((struct cp2*)&dev->r4300.cp2));
 
-    /* rsp state (since 2.0) */
-    PUTDATA(curr, uint32_t, dev->sp.rsp_status);
-    PUTDATA(curr, uint32_t, dev->sp.first_run);
-    PUTDATA(curr, uint32_t, dev->sp.rsp_wait);
 }
 
 size_t savestates_rollback_size(void)
@@ -2360,6 +2383,12 @@ int savestates_load_m64p_memory(const void* data, size_t size)
         return 0;
     memcpy(copy, (const unsigned char*)data + M64P_HEADER_SIZE, M64P_STATE_SIZE - M64P_HEADER_SIZE);
     queue = copy + M64P_MAIN_SIZE;
+    if (!savestates_queue_has_terminator((const char*)queue, M64P_QUEUE_SIZE))
+    {
+        DebugMessage(M64MSG_ERROR, "A savestate in memory has an invalid event queue");
+        free(copy);
+        return 0;
+    }
     savestates_parse_m64p(&g_dev, version, copy, (char*)queue, queue + M64P_QUEUE_SIZE,
                           queue + M64P_QUEUE_SIZE + 4, NULL);
     free(copy);

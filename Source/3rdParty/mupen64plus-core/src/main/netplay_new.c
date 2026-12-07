@@ -1053,7 +1053,7 @@ static void hash_parts(struct frame_parts* out)
     out->regs[REG_VI] = hash32(g_dev.vi.regs, sizeof(g_dev.vi.regs));
     out->regs[REG_SP] = hash32(g_dev.sp.regs, sizeof(g_dev.sp.regs));
     out->regs[REG_SP2] = hash32(g_dev.sp.regs2, sizeof(g_dev.sp.regs2));
-    out->regs[REG_SP_STATE] = (uint32_t)(g_dev.sp.rsp_status ^ (g_dev.sp.rsp_wait << 16) ^ (g_dev.sp.first_run << 31));
+    out->regs[REG_SP_STATE] = (uint32_t)g_dev.sp.rsp_task_locked;
     out->regs[REG_DP] = hash32(g_dev.dp.dpc_regs, sizeof(g_dev.dp.dpc_regs));
 }
 

@@ -52,24 +52,15 @@ else()
     set(MAKE_DEBUG "0")
 endif()
 
-# TODO: when SDL3_net has made a release,
-# remove the vendored SDL3_net
-set(SDL3NET_DIR ${CMAKE_CURRENT_SOURCE_DIR}/SDL_net)
-set(SDL3NET_SOURCES
-    ${SDL3NET_DIR}/src/SDL_net.c
-)
-find_package(PkgConfig REQUIRED)
-pkg_check_modules(SDL3 REQUIRED sdl3)
-add_library(SDL3_net STATIC ${SDL3NET_SOURCES})
-target_include_directories(SDL3_net PRIVATE ${SDL3NET_DIR}/include)
-set(SDL3NET_CFLAGS "-DUSE_SDL3NET -I${SDL3NET_DIR}/include")
-# for some reason MingW needs SDL3 to be linked after SDL3_net,
-# else we get a lot of missing symbol errors, should be harmless
-# on other platforms
-set(SDL3NET_LDLIBS "$<TARGET_FILE:SDL3_net> -l${SDL3_LIBRARIES}")
-if (WIN32)
-    set(SDL3NET_LDLIBS "${SDL3NET_LDLIBS} -liphlpapi -lws2_32")
-endif (WIN32)
+if (NETPLAY)
+    find_package(PkgConfig REQUIRED)
+    pkg_check_modules(SDL3_net REQUIRED sdl3-net)
+    set(SDL3NET_LDLIBS ${SDL3_net_LDFLAGS})
+    set(SDL3NET_CFLAGS "-DUSE_SDL3NET ${SDL3_net_CFLAGS}")
+    # list -> string
+    string (REPLACE ";" " " SDL3NET_LDLIBS "${SDL3NET_LDLIBS}")
+    string (REPLACE ";" " " SDL3NET_CFLAGS "${SDL3NET_CFLAGS}")
+endif(NETPLAY)
 
 ExternalProject_Add(mupen64plus-core
     SOURCE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/mupen64plus-core/
@@ -86,15 +77,12 @@ ExternalProject_Add(mupen64plus-core
         TARGET=${CORE_FILE} DEBUG=${MAKE_DEBUG}
         CC=${MAKE_CC_COMPILER} CXX=${MAKE_CXX_COMPILER}
         OPTFLAGS=${MAKE_OPTFLAGS}
-        # TODO: when SDL3_net has made a release,
-        # remove the vendored SDL3_net
         SDLNET_CFLAGS=${SDL3NET_CFLAGS} SDLNET_LDLIBS=${SDL3NET_LDLIBS}
     BUILD_IN_SOURCE False
     BUILD_ALWAYS True
     BINARY_DIR ${CMAKE_CURRENT_BINARY_DIR}/mupen64plus-core
 
     BUILD_BYPRODUCTS ${CMAKE_CURRENT_BINARY_DIR}/mupen64plus-core/${CORE_FILE}
-    DEPENDS SDL3_net
 )
 
 set(APIDIR "${CMAKE_SOURCE_DIR}/Source/3rdParty/mupen64plus-core/src/api")
@@ -221,6 +209,25 @@ ExternalProject_Add(mupen64plus-video-parallel
     BUILD_BYPRODUCTS ${CMAKE_CURRENT_BINARY_DIR}/mupen64plus-video-parallel/mupen64plus-video-parallel.${SO_EXT}
 )
 
+set(SOFTRDP_MAKE_OPTFLAGS "-fPIC ${MAKE_OPTFLAGS}")
+ExternalProject_Add(mupen64plus-video-softrdp
+    SOURCE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/mupen64plus-video-softrdp/
+
+    CONFIGURE_COMMAND ""
+    INSTALL_COMMAND ""
+
+    BUILD_COMMAND ${MAKE_CMD} mupen64plus -f ${CMAKE_CURRENT_SOURCE_DIR}/mupen64plus-video-softrdp/Makefile
+        CC=${MAKE_CC_COMPILER} CXX=${MAKE_CXX_COMPILER}
+        CFLAGS=${SOFTRDP_MAKE_OPTFLAGS} LDFLAGS=${SOFTRDP_MAKE_OPTFLAGS}
+        BUILD_DIR=${CMAKE_CURRENT_BINARY_DIR}/mupen64plus-video-softrdp
+        OBJ_DIR=${CMAKE_CURRENT_BINARY_DIR}/mupen64plus-video-softrdp
+        WINDOWS=0
+    BUILD_IN_SOURCE True
+    BUILD_ALWAYS True
+
+    BUILD_BYPRODUCTS ${CMAKE_CURRENT_BINARY_DIR}/mupen64plus-video-softrdp/mupen64plus-video-softrdp.${SO_EXT}
+)
+
 set(IMGUI_DIR ${CMAKE_CURRENT_SOURCE_DIR}/imgui)
 set(IMGUI_SOURCES
     ${IMGUI_DIR}/imgui_draw.cpp
@@ -323,6 +330,9 @@ set(MUPEN64PLUS_PLUGIN_GFX_GLIDEN64_DATA ${GLIDEN64_CUSTOM_INI} PARENT_SCOPE)
 
 ExternalProject_Get_property(mupen64plus-video-parallel BUILD_BYPRODUCTS)
 set(MUPEN64PLUS_PLUGIN_GFX_PARALLEL ${BUILD_BYPRODUCTS} PARENT_SCOPE)
+
+ExternalProject_Get_property(mupen64plus-video-softrdp BUILD_BYPRODUCTS)
+set(MUPEN64PLUS_PLUGIN_GFX_SOFTRDP ${BUILD_BYPRODUCTS} PARENT_SCOPE)
 
 set(IMGUI_DIR ${CMAKE_CURRENT_SOURCE_DIR}/imgui PARENT_SCOPE)
 set(LUA_DIR ${LUA_DIR} PARENT_SCOPE)

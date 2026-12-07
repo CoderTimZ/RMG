@@ -17,6 +17,7 @@
 #include "Thread/SDLThread.hpp"
 #include "common.hpp"
 #include "main.hpp"
+#include "Utilities/Sdl3GuidWithIndex.hpp"
 #ifdef VRU
 #include "VRU.hpp"
 #endif // VRU
@@ -90,6 +91,7 @@ struct InputProfile
     std::string DeviceName;
     std::string DevicePath;
     std::string DeviceSerial;
+    std::string DeviceGuid;
     InputDeviceType DeviceType = InputDeviceType::Invalid;
     std::chrono::time_point<std::chrono::high_resolution_clock> LastDeviceCheckTime = std::chrono::high_resolution_clock::now();
 
@@ -316,6 +318,7 @@ static void load_settings(void)
         profile->DeviceName = CoreSettingsGetStringValue(SettingsID::Input_DeviceName, section);
         profile->DevicePath = CoreSettingsGetStringValue(SettingsID::Input_DevicePath, section);
         profile->DeviceSerial = CoreSettingsGetStringValue(SettingsID::Input_DeviceSerial, section);
+        profile->DeviceGuid = CoreSettingsGetStringValue(SettingsID::Input_DeviceGuid, section);
         profile->DeviceType = static_cast<InputDeviceType>(CoreSettingsGetIntValue(SettingsID::Input_DeviceType, section));
         profile->GameboyRom = CoreSettingsGetStringValue(SettingsID::Input_GameboyRom, section);
         profile->GameboySave = CoreSettingsGetStringValue(SettingsID::Input_GameboySave, section);
@@ -610,6 +613,8 @@ static void open_controller(InputProfile* profile, SDL_JoystickID* joysticks, in
     std::string deviceName;
     std::string devicePath;
     std::string deviceSerial;
+    std::string deviceGuid;
+    std::vector<std::string> deviceGuidsWithoutIndex;
 
     // XInput devices are matched by their slot only,
     // which is part of the path, so any controller
@@ -620,11 +625,16 @@ static void open_controller(InputProfile* profile, SDL_JoystickID* joysticks, in
     {
         joystickId = joysticks[i];
 
-        // skip devices with a different path before opening them,
+        // the GUID (with its index among devices with the same GUID) is
+        // read for every device, in order, so the index is the same as the
+        // one the configuration dialog saved
+        deviceGuid = Utilities::Sdl3GuidWithIndex(deviceGuidsWithoutIndex, joystickId);
+
+        // skip devices with a different path and GUID before opening them,
         // because opening a device can re-initialize it (i.e reset its LEDs),
         // SDL_GetGamepadPathForID() returns the same path for gamepads
         devicePath = string_from_const_char(SDL_GetJoystickPathForID(joystickId));
-        if (devicePath != profile->DevicePath)
+        if (devicePath != profile->DevicePath && deviceGuid != profile->DeviceGuid)
         {
             continue;
         }
@@ -639,7 +649,7 @@ static void open_controller(InputProfile* profile, SDL_JoystickID* joysticks, in
                 PluginDebugMessage(M64MSG_ERROR, errorMessage);
                 continue;
             }
-            
+
             joystick = SDL_GetGamepadJoystick(gamepad);
             if (joystick == nullptr)
             {
@@ -669,7 +679,8 @@ static void open_controller(InputProfile* profile, SDL_JoystickID* joysticks, in
             deviceSerial = string_from_const_char(SDL_GetJoystickSerial(joystick));
         }
 
-        if (isXInputDevice ||
+        if ((isXInputDevice && devicePath == profile->DevicePath) ||
+            (!isXInputDevice && deviceGuid == profile->DeviceGuid) ||
             (deviceName   == profile->DeviceName &&
              devicePath   == profile->DevicePath &&
              deviceSerial == profile->DeviceSerial))
