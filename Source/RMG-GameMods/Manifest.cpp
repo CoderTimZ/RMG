@@ -291,6 +291,10 @@ bool ReadManifest(const std::string& text, Manifest& manifest, std::string& erro
         Table m = tableAt(L, -1, "the manifest (what it returns)");
         m.where = "manifest";
         manifest.name = m.text("name", true);
+        double api = 0;
+        if (!m.number("api", api) || api < 1 || api != std::floor(api) || api > 1000000)
+            throw Error("manifest.api: the Game Mods API it needs (a whole number, 1 or more)");
+        manifest.api = static_cast<int>(api);
         m.list("games", [&](int i, const std::string& w) {
             Table g = tableAt(L, i, w);
             GameMatch match{upper(g.text("md5")), upper(g.text("crc")), g.text("name")};
@@ -366,7 +370,7 @@ namespace
 {
 using GameMods::Setting;
 
-const char* const PACKAGE_MAGIC = "RMG Game Mods package 2";
+const char* const PACKAGE_MAGIC = "RMG Game Mods package 3";
 
 void putSetting(std::vector<uint8_t>& out, const Setting& s)
 {
@@ -463,6 +467,7 @@ std::vector<uint8_t> WritePackage(const Package& package)
 {
     std::vector<uint8_t> out;
     Serializer::PutBytes(out, PACKAGE_MAGIC);
+    Serializer::PutU32(out, static_cast<uint32_t>(package.api));
     Serializer::PutBytes(out, package.manifest);
     putFiles(out, package.modules);
     putFiles(out, package.assets);
@@ -486,6 +491,20 @@ bool ReadPackage(const uint8_t* data, size_t size, Package& package, std::string
         error = "it isn't a Game Mods package";
         return false;
     }
+    uint32_t api = 0;
+    if (!in.U32(api))
+    {
+        error = "the package is damaged";
+        return false;
+    }
+    if (api > static_cast<uint32_t>(GAME_MODS_API))
+    {
+        package.api = static_cast<int>(api);
+        error = "it needs a newer RMG (Game Mods API " + std::to_string(api) + "; this RMG has " +
+                std::to_string(GAME_MODS_API) + ")";
+        return false;
+    }
+    package.api = static_cast<int>(api);
     uint64_t n = 0;
     bool ok = in.Bytes(package.manifest) && getFiles(in, package.modules) && getFiles(in, package.assets) &&
               getFiles(in, package.packages) && in.Length(n) && n <= static_cast<uint64_t>(in.end - in.at);

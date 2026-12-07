@@ -152,6 +152,7 @@ static void on_event(Machine& m, const Event& event)
         std::printf("  [%s] back in sync: %s\n", m.label, event.text.c_str());
         break;
     case EventType::Log:
+    case EventType::ModsReceived:
         m.logEvents++;
         std::printf("  [%s] log: %s\n", m.label, event.text.c_str());
         break;

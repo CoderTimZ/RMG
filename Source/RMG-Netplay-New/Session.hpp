@@ -235,6 +235,9 @@ enum class EventType
     // (guest) the game the host sent arrived, and its MD5 is the session's
     // game's; TakeReceivedGame has it
     GameReceived,
+    // (guest) the host's Game Mods package arrived (ModsData has it); text
+    // says so, for the log
+    ModsReceived,
     // the session is over; text says why
     Ended,
 };

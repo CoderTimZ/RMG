@@ -38,13 +38,14 @@
 #include "Runtime.hpp"
 #include "Sandbox.hpp"
 #include "Serializer.hpp"
+#include "Updates.hpp"
 #include "core_math.h"
 
 using namespace GameMods;
 
 namespace
 {
-int g_Checks = 0, g_Failures = 0;
+int g_Checks = 0, g_Failures = 0, g_Skipped = 0;
 std::string g_Section;
 
 #define CHECK(condition) check((condition), #condition, __LINE__)
@@ -1949,7 +1950,23 @@ return M
         printMessages();
 }
 
-// --- Mario Golf's scripts (Data/GameMods/mariogolf64), as the D plugin's mariogolf.d did it ---
+// --- The real mods (a checkout of CoderTimZ/N64-Game-Mods: GAME_MODS_REPO, which CMake passes as GAME_MODS_DATA) ---
+
+#ifndef GAME_MODS_DATA
+#define GAME_MODS_DATA ""
+#endif
+
+// whether the tests that read the real mods can run; if not, says they're skipped
+bool realMods(const char* tests)
+{
+    if (*GAME_MODS_DATA != 0)
+        return true;
+    std::printf("SKIPPED %s: no GAME_MODS_REPO (a checkout of CoderTimZ/N64-Game-Mods)\n", tests);
+    ++g_Skipped;
+    return false;
+}
+
+// --- Mario Golf's scripts (mariogolf64), as the D plugin's mariogolf.d did it ---
 
 std::map<std::string, std::string> scriptsOf(const std::string& game, const std::string& config)
 {
@@ -2154,6 +2171,8 @@ void timeSnapshots(const char* what)
 
 void testMarioGolf()
 {
+    if (!realMods("Mario Golf's scripts"))
+        return;
     section("Mario Golf: the original US ROM");
     startGame("MARIOGOLF64", scriptsOf("mariogolf64", MG_ALL), true, MG_MD5);
     CHECK(messagesWith("E:").empty());
@@ -2273,7 +2292,7 @@ std::string manifestError(const std::string& text)
 void testManifestServer()
 {
     section("manifest: a server");
-    const std::string base = "return {name = 'S', games = {{name = 'X'}}, settings = {"
+    const std::string base = "return {api = 1, name = 'S', games = {{name = 'X'}}, settings = {"
                              "{id = 'url', type = 'text', default = 'ws://a/'}, {id = 'n', type = 'number', min = 0, max = 1}}";
     Manifest manifest;
     std::string error;
@@ -2306,6 +2325,7 @@ void testManifest()
     std::string error;
     CHECK(ReadManifest(R"(
 return {
+  api = 1,
   name = "Test",
   games = {{md5 = "00112233445566778899aabbccddeeff"}, {crc = "0123abcd-4567ef89"}, {name = "TESTGAME"}},
   requires = {"Common"},
@@ -2353,25 +2373,33 @@ return {
     // what isn't a manifest
     CHECK(contains(manifestError("return 5"), "not a table"));
     CHECK(contains(manifestError("return {games = {{md5 = \"a\"}}}"), "manifest.name"));
+    // the Game Mods API it needs: a whole number, 1 or more
+    CHECK(contains(manifestError("return {name = \"x\"}"), "manifest.api"));
+    CHECK(contains(manifestError("return {api = 0, name = \"x\"}"), "manifest.api"));
+    CHECK(contains(manifestError("return {api = 1.5, name = \"x\"}"), "manifest.api"));
+    CHECK(contains(manifestError("return {api = '1', name = \"x\"}"), "manifest.api"));
+    CHECK(ReadManifest("return {api = 7, name = \"x\"}", m, error) && m.api == 7);
     // (no games: a library, which matches no game)
-    CHECK(ReadManifest("return {name = \"lib\"}", m, error));
+    CHECK(ReadManifest("return {api = 1, name = \"lib\"}", m, error));
     CHECK(m.games.empty() && !ManifestMatches(m, "00112233445566778899AABBCCDDEEFF", "0123ABCD-4567EF89", "TESTGAME"));
-    CHECK(contains(manifestError("return {name = \"x\", games = {{md5 = \"a\", crc = \"b\"}}}"), "one of md5"));
-    CHECK(contains(manifestError("return {name = \"x\", games = {{name = \"G\"}}, features = {{id = \"A\"}, {id = \"A\"}}}"),
+    CHECK(contains(manifestError("return {api = 1, name = \"x\", games = {{md5 = \"a\", crc = \"b\"}}}"), "one of md5"));
+    CHECK(contains(manifestError("return {api = 1, name = \"x\", games = {{name = \"G\"}}, features = {{id = \"A\"}, {id = \"A\"}}}"),
                    "used twice"));
-    CHECK(contains(manifestError("return {name = \"x\", games = {{name = \"G\"}}, settings = {{id = \"n\", type = \"number\"}}}"),
+    CHECK(contains(manifestError("return {api = 1, name = \"x\", games = {{name = \"G\"}}, settings = {{id = \"n\", type = \"number\"}}}"),
                    "min and max"));
-    CHECK(contains(manifestError("return {name = \"x\", games = {{name = \"G\"}}, settings = {{id = \"c\", type = \"choice\", "
+    CHECK(contains(manifestError("return {api = 1, name = \"x\", games = {{name = \"G\"}}, settings = {{id = \"c\", type = \"choice\", "
                                  "options = {\"a\"}, default = \"b\"}}}"),
                    "not one of the options"));
-    CHECK(contains(manifestError("return {name = \"x\", games = {{name = \"G\"}}, settings = {{id = \"t\", type = \"slider\"}}}"),
+    CHECK(contains(manifestError("return {api = 1, name = \"x\", games = {{name = \"G\"}}, settings = {{id = \"t\", type = \"slider\"}}}"),
                    "isn't a type"));
     CHECK(contains(manifestError("while true do end"), "too long"));
     CHECK(!manifestError("local t = {} for i = 1, 1e8 do t[i] = i end return t").empty()); // (memory or time)
-    CHECK(!manifestError("return {name = string.rep('x', 3), games = {{name = 'G'}}}").empty()); // (no libraries)
-    CHECK(!manifestError("return {name = \"x\", games = {{name = \"G\"}}, features = {{id = \"9a\"}}}").empty());
+    CHECK(!manifestError("return {api = 1, name = string.rep('x', 3), games = {{name = 'G'}}}").empty()); // (no libraries)
+    CHECK(!manifestError("return {api = 1, name = \"x\", games = {{name = \"G\"}}, features = {{id = \"9a\"}}}").empty());
 
     // Mario Golf's
+    if (!realMods("Mario Golf's manifest"))
+        return;
     CHECK(ReadManifest(readText(std::filesystem::path(GAME_MODS_DATA) / "mariogolf64" / "manifest.lua"), m, error));
     CHECK_EQ(error, std::string());
     CHECK(ManifestMatches(m, "903e6929666531d72d05d1e4c522e305", "", ""));
@@ -2501,7 +2529,7 @@ void testStateMerge()
 
 } // namespace
 
-// --- The standard library (Data/GameMods/lib): rmg.random and rmg.json ---
+// --- The standard library (the mods repository's lib): rmg.random and rmg.json ---
 
 const char* const LIB_MODULE = R"(
 local rr = require "rmg.random"
@@ -2637,6 +2665,8 @@ return M
 
 void testLibrary()
 {
+    if (!realMods("the standard library"))
+        return;
     section("the standard library: rmg.random, rmg.json");
     std::map<std::string, std::string> files = {{"config.txt", "Lib = true\n"}, {"Lib.lua", LIB_MODULE}};
     for (auto& entry : std::filesystem::directory_iterator(std::filesystem::path(GAME_MODS_DATA) / "lib"))
@@ -2697,6 +2727,8 @@ return M
 // Test mode: a package's tests run on a coroutine of their own, across frames, with hooks that aren't saved
 void testTestMode()
 {
+    if (!realMods("test mode (rmg.test)"))
+        return;
     section("test mode");
     std::map<std::string, std::string> files = {{"t_tests.lua", TESTS_MODULE}};
     for (auto& entry : std::filesystem::directory_iterator(std::filesystem::path(GAME_MODS_DATA) / "lib"))
@@ -2777,6 +2809,8 @@ void testTestMode()
 
 void testPackage()
 {
+    if (!realMods("packages as bytes (Mario Golf's)"))
+        return;
     section("packages as bytes");
     Package p;
     p.manifest = readText(std::filesystem::path(GAME_MODS_DATA) / "mariogolf64" / "manifest.lua");
@@ -2882,6 +2916,7 @@ void testPackage()
     error.clear();
     CHECK(ReadManifest(R"(
 return {
+  api = 1,
   name = "S", games = {{name = "G"}},
   features = {{id = "F", on = true, settings = {{id = "n", type = "number", integer = true, min = 0, max = 10, default = 5}}}},
   settings = {
@@ -2924,7 +2959,7 @@ return {
 
     // the host's settings, then this computer's own ones (only those)
     Package host;
-    host.manifest = R"(return {name = "S", games = {{name = "G"}}, features = {{id = "F", on = true}},
+    host.manifest = R"(return {api = 1, name = "S", games = {{name = "G"}}, features = {{id = "F", on = true}},
       settings = {{id = "h", type = "toggle"}, {id = "url", type = "text", host = false, default = "default"}}})";
     host.modules["F"] = "return {}";
     Setting yes;
@@ -2947,14 +2982,117 @@ return {
     CHECK_EQ(game.config["url"].text, std::string("the host's"));
 
     // options go into one line of mupen64plus.cfg, separated by ;
-    CHECK(contains(manifestError("return {name = \"x\", games = {{name = \"G\"}}, settings = {{id = \"c\", type = \"choice\", "
+    CHECK(contains(manifestError("return {api = 1, name = \"x\", games = {{name = \"G\"}}, settings = {{id = \"c\", type = \"choice\", "
                                  "options = {\"a;b\"}}}}"),
                    "has a ;"));
-    CHECK(contains(manifestError("return {name = \"x\", games = {{name = \"G\"}}, settings = {{id = \"c\", type = \"choices\", "
+    CHECK(contains(manifestError("return {api = 1, name = \"x\", games = {{name = \"G\"}}, settings = {{id = \"c\", type = \"choices\", "
                                  "options = {\"a\", \"a\"}}}}"),
                    "twice"));
     if (g_Failures)
         printMessages();
+}
+
+// --- The Game Mods API, and installing downloaded mods ---
+
+void writeText(const std::filesystem::path& path, const std::string& text)
+{
+    std::filesystem::create_directories(path.parent_path());
+    std::ofstream(path, std::ios::binary) << text;
+}
+
+void testApi()
+{
+    section("the Game Mods API: packages that need a newer RMG");
+    Package p;
+    p.api = GAME_MODS_API;
+    p.manifest = "return {api = 1, name = 'S', games = {{name = 'G'}}}";
+    p.modules["S"] = "return {}";
+    std::vector<uint8_t> bytes = WritePackage(p);
+    Package q;
+    std::string error;
+    CHECK(ReadPackage(bytes.data(), bytes.size(), q, error) && q.api == GAME_MODS_API);
+    // a later API: refused, saying so (whatever follows it, which this RMG might not read)
+    p.api = GAME_MODS_API + 1;
+    bytes = WritePackage(p);
+    CHECK(!ReadPackage(bytes.data(), bytes.size(), q, error));
+    CHECK(contains(error, "newer RMG") && q.api == GAME_MODS_API + 1);
+    bytes.resize(1 + std::strlen("RMG Game Mods package 3") + 4); // (the magic, after its length, and the API)
+    CHECK(!ReadPackage(bytes.data(), bytes.size(), q, error) && contains(error, "newer RMG"));
+}
+
+void testUpdates()
+{
+    section("downloaded mods: versions and installing");
+    CHECK_EQ(ReleaseNumber("r142"), 142LL);
+    CHECK_EQ(ReleaseNumber("r1"), 1LL);
+    CHECK_EQ(ReleaseNumber("3d7aab85"), -1LL);
+    CHECK_EQ(ReleaseNumber("r"), -1LL);
+    CHECK_EQ(ReleaseNumber("r12x"), -1LL);
+    CHECK_EQ(ReleaseNumber(""), -1LL);
+    // a release, as GitHub's API has it (trimmed): its tag and its zip's URL
+    const std::string latest = R"({
+  "url": "https://api.github.com/repos/CoderTimZ/N64-Game-Mods/releases/1",
+  "tag_name": "r142",
+  "name": "r142 · 2026-12-07 · 3d7aab85",
+  "author": {"login": "github-actions[bot]"},
+  "assets": [
+    {"name": "mods.json", "browser_download_url": "https://github.com/CoderTimZ/N64-Game-Mods/releases/download/r142/mods.json"},
+    {"name": "N64-Game-Mods.zip", "size": 123,
+     "browser_download_url": "https://github.com/CoderTimZ/N64-Game-Mods/releases/download/r142/N64-Game-Mods.zip"}
+  ],
+  "body": ""
+})";
+    std::string tag, url;
+    CHECK(ReadRelease(latest, "N64-Game-Mods.zip", tag, url));
+    CHECK_EQ(tag, std::string("r142"));
+    CHECK_EQ(url, std::string("https://github.com/CoderTimZ/N64-Game-Mods/releases/download/r142/N64-Game-Mods.zip"));
+    CHECK(!ReadRelease(latest, "N64-Game-Mods.7z", tag, url));
+    CHECK(!ReadRelease(latest, "Game-Mods.zip", tag, url)); // (the whole name)
+    CHECK(!ReadRelease("{\"message\": \"Not Found\"}", "N64-Game-Mods.zip", tag, url));
+
+    std::filesystem::path root = std::filesystem::temp_directory_path() / "rmg-game-mods-tests";
+    std::filesystem::remove_all(root);
+    std::filesystem::path target = root / "DownloadedGameMods";
+    auto release = [&](const std::string& name, const std::string& json, bool lib = true) {
+        std::filesystem::path folder = root / name;
+        writeText(folder / "game" / "manifest.lua", "return {api = 1, name = 'game'}");
+        if (!json.empty())
+            writeText(folder / "mods.json", json);
+        if (lib)
+            writeText(folder / "lib" / "json.lua", "return {}");
+        return folder;
+    };
+    ModsInfo info;
+    std::string error;
+    // the first install: no folder before it
+    CHECK(InstallMods(release("a", R"({"version": "r5", "commit": "abc", "api": 1})"), target, info, error));
+    CHECK_EQ(error, std::string());
+    CHECK(info.version == "r5" && info.commit == "abc" && info.api == 1);
+    CHECK(ReadModsInfo(target, info, error) && info.version == "r5");
+    CHECK(!std::filesystem::exists(root / "a"));
+    // a newer one replaces it whole (the old one's files are gone)
+    writeText(target / "stale.lua", "");
+    CHECK(InstallMods(release("b", "{\n  \"version\": \"r7\",\n  \"commit\": \"def\",\n  \"api\": 1\n}\n"), target, info,
+                      error));
+    CHECK(ReadModsInfo(target, info, error) && info.version == "r7" && info.commit == "def");
+    CHECK(!std::filesystem::exists(target / "stale.lua") && !std::filesystem::exists(root / "DownloadedGameMods.old"));
+    // one that needs a newer RMG, or isn't a release: not installed, and the installed one stays
+    std::string later = "{\"version\": \"r9\", \"commit\": \"x\", \"api\": " + std::to_string(GAME_MODS_API + 1) + "}";
+    CHECK(!InstallMods(release("c", later), target, info, error));
+    CHECK(contains(error, "newer RMG") && contains(error, "update RMG"));
+    CHECK(!InstallMods(release("d", ""), target, info, error) && contains(error, "mods.json"));
+    CHECK(!InstallMods(release("e", R"({"version": "3d7aab85", "commit": "x", "api": 1})"), target, info, error));
+    CHECK(!InstallMods(release("f", R"({"version": "r9", "commit": "x", "api": 1})", false), target, info, error));
+    CHECK(contains(error, "lib"));
+    CHECK(ReadModsInfo(target, info, error) && info.version == "r7");
+    for (const char* name : {"c", "d", "e", "f"})
+        CHECK(!std::filesystem::exists(root / name));
+    // an install stopped between its renames: the old one is put back
+    std::filesystem::rename(target, root / "DownloadedGameMods.old");
+    RecoverMods(target);
+    CHECK(ReadModsInfo(target, info, error) && info.version == "r7");
+    CHECK(!ReadModsInfo(root / "none", info, error));
+    std::filesystem::remove_all(root);
 }
 
 int main()
@@ -2987,7 +3125,12 @@ int main()
     testStateMerge();
     testPackage();
     testLibrary();
+    testApi();
+    testUpdates();
     Stop();
-    std::printf("%d checks, %d failed\n", g_Checks, g_Failures);
+    std::printf("%d checks, %d failed", g_Checks, g_Failures);
+    if (g_Skipped)
+        std::printf(", %d skipped (no GAME_MODS_REPO)", g_Skipped);
+    std::printf("\n");
     return g_Failures;
 }

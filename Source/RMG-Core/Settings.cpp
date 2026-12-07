@@ -159,6 +159,12 @@ static l_Setting get_setting(SettingsID settingId)
     case SettingsID::GUI_LastUpdateCheck:
         setting = {SETTING_SECTION_GUI, "LastUpdateCheck", std::string("")};
         break;
+    case SettingsID::GUI_CheckForGameModsUpdates:
+        setting = {SETTING_SECTION_GUI, "CheckForGameModsUpdates", true};
+        break;
+    case SettingsID::GUI_LastGameModsUpdateCheck:
+        setting = {SETTING_SECTION_GUI, "LastGameModsUpdateCheck", std::string("")};
+        break;
     case SettingsID::GUI_ConfirmExitWhileInGame:
         setting = {SETTING_SECTION_GUI, "ConfirmExitWhileInGame", true};
         break;

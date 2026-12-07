@@ -49,7 +49,13 @@ jobs:
             libegl1-mesa-dev libdbus-1-dev libibus-1.0-dev libudev-dev
       - name: Prepare Environment
         run: |
-          echo "GIT_REVISION=$(git describe --tags --always)" >> $GITHUB_ENV
+          # (a push to the fork's master is a release, r<run number>: see the release job)
+          if [[ "${{ github.repository }}" == "CoderTimZ/RMG" && "${{ github.event_name }}" == "push" && "${{ github.ref }}" == "refs/heads/master" ]]; then
+            echo "RMG_RELEASE_VERSION=r${{ github.run_number }}" >> $GITHUB_ENV
+            echo "GIT_REVISION=r${{ github.run_number }}" >> $GITHUB_ENV
+          else
+            echo "GIT_REVISION=$(git describe --tags --always)" >> $GITHUB_ENV
+          fi
       - name: Build SDL3
         run: |
           export sdl_dir="$(pwd)/../SDL3"
@@ -79,6 +85,7 @@ jobs:
                 -DUSE_ANGRYLION=${{ matrix.features }} \
                 -DUPDATER=${{ matrix.features }} \
                 -DAPPIMAGE_UPDATER=${{ matrix.features }} \
+                -DRMG_RELEASE_VERSION="$RMG_RELEASE_VERSION" \
                 -DPORTABLE_INSTALL=OFF \
                 -DCMAKE_INSTALL_PREFIX="/usr" \
                 -DCMAKE_INSTALL_LIBDIR="lib"  \
@@ -138,7 +145,13 @@ jobs:
             git
       - name: Prepare Environment
         run: |
-          $env:revision = git describe --tags --always
+          # (a push to the fork's master is a release, r<run number>: see the release job)
+          if ("${{ github.repository }}" -eq "CoderTimZ/RMG" -and "${{ github.event_name }}" -eq "push" -and "${{ github.ref }}" -eq "refs/heads/master") {
+            $env:revision = "r${{ github.run_number }}"
+            echo "RMG_RELEASE_VERSION=$env:revision" >> $env:GITHUB_ENV
+          } else {
+            $env:revision = git describe --tags --always
+          }
           echo "GIT_REVISION=$env:revision" >> $env:GITHUB_ENV
         shell: pwsh
       - name: Build RMG (Portable)
@@ -151,6 +164,7 @@ jobs:
                 -DVRU=${{ matrix.features }} \
                 -DUSE_ANGRYLION=${{ matrix.features }} \
                 -DUPDATER=${{ matrix.features }} \
+                -DRMG_RELEASE_VERSION="$RMG_RELEASE_VERSION" \
                 -DPORTABLE_INSTALL=ON \
                 -G "MSYS Makefiles"
 
@@ -177,3 +191,30 @@ jobs:
         with:
           name: RMG-Setup-Windows64-${{ env.GIT_REVISION }}
           path: Bin/*.exe
+
+  # A push to master is a release, r<run number>, with the features-ON Release
+  # builds: the portable Windows build (zipped), its installer and the AppImage
+  release:
+    if: ${{ github.repository == 'CoderTimZ/RMG' && github.event_name == 'push' && github.ref == 'refs/heads/master' }}
+    needs: [build-linux, build-windows]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: artifacts
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: r${{ github.run_number }}
+        run: |
+          mkdir release
+          (cd "artifacts/RMG-Portable-Windows64-$VERSION" && zip -q -r "../../release/RMG-Portable-Windows64-$VERSION.zip" .)
+          cp "artifacts/RMG-Setup-Windows64-$VERSION/"*.exe release/
+          cp "artifacts/RMG-Portable-Linux64-$VERSION/"*.AppImage release/
+          ls -l release
+          gh release create "$VERSION" release/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "$VERSION · $(date -u +%Y-%m-%d) · ${GITHUB_SHA::8}" \
+            --notes "Built from ${GITHUB_SHA::8}. RMG updates itself from the latest release (Help > Check for Updates)."
+        shell: bash

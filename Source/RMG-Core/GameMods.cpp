@@ -21,8 +21,12 @@
 #include "m64p/Api.hpp"
 #include "m64p/api/m64p_debugger.h"
 
+#include "Archive.hpp"
+#include "Error.hpp"
+
 #include "Manifest.hpp"
 #include "Runtime.hpp"
+#include "Updates.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -95,16 +99,22 @@ struct l_Package
     GameMods::Manifest Manifest;
 };
 
-// the Game Mods folders: the user's (which needs no admin rights to change), then the one RMG installs (once if
-// they're the same, as in a portable install)
+// the Game Mods folders, in priority order: the user's (their own mods, or a clone of the mods' repository), the
+// downloaded mods (see CoreGetDownloadedGameModsDirectory), then the install's (once each if two are the same, as the
+// user's and the install's are in a portable RMG)
 static std::vector<std::filesystem::path> game_mods_folders(void)
 {
-    std::vector<std::filesystem::path> folders = {CoreGetUserDataDirectory() / "GameMods"};
-    std::filesystem::path installed = CoreGetSharedDataDirectory() / "GameMods";
-    std::error_code error;
-    if (!std::filesystem::equivalent(folders[0], installed, error))
+    std::vector<std::filesystem::path> folders;
+    for (const std::filesystem::path& folder : {CoreGetUserDataDirectory() / "GameMods", CoreGetDownloadedGameModsDirectory(),
+                                                CoreGetSharedDataDirectory() / "GameMods"})
     {
-        folders.push_back(installed);
+        std::error_code error;
+        if (std::none_of(folders.begin(), folders.end(), [&](const std::filesystem::path& f) {
+                return f == folder || std::filesystem::equivalent(f, folder, error);
+            }))
+        {
+            folders.push_back(folder);
+        }
     }
     return folders;
 }
@@ -210,10 +220,12 @@ static bool add_assets(const std::filesystem::path& folder, GameMods::Package& g
     return true;
 }
 
-// the game's package from the GameMods folder, with the packages it requires and the standard library; false if the
-// game has none, or it can't be read (found says which)
+// the game's package from the Game Mods folders, with the packages it requires and the standard library; false if
+// the game has none, or it can't be read or needs a newer RMG (found says whether it has one; newer, if not null, says
+// it needs a newer RMG)
 static bool load_package(const CoreRomHeader& header, const CoreRomSettings& settings, GameMods::Package& game,
-                         bool& found, GameMods::Manifest* manifest = nullptr, std::filesystem::path* folder = nullptr)
+                         bool& found, GameMods::Manifest* manifest = nullptr, std::filesystem::path* folder = nullptr,
+                         std::string* newer = nullptr)
 {
     found = false;
     // (the header's name without the spaces after it)
@@ -260,6 +272,27 @@ static bool load_package(const CoreRomHeader& header, const CoreRomSettings& set
             }
         }
     }
+    // (the API the package needs: its packages' highest)
+    game.api = 0;
+    for (const l_Package* p : order)
+    {
+        game.api = std::max(game.api, p->Manifest.api);
+    }
+    if (game.api > GameMods::GAME_MODS_API)
+    {
+        std::string why = package->Manifest.name + " needs a newer RMG (Game Mods API " + std::to_string(game.api) +
+                          "; this RMG has " + std::to_string(GameMods::GAME_MODS_API) + ")";
+        log_message(CoreDebugMessageType::Warning, why + ": it's off");
+        if (manifest != nullptr)
+        {
+            *manifest = package->Manifest;
+        }
+        if (newer != nullptr)
+        {
+            *newer = why;
+        }
+        return false;
+    }
     uintmax_t assets = 0;
     for (const l_Package* p : order)
     {
@@ -268,8 +301,22 @@ static bool load_package(const CoreRomHeader& header, const CoreRomSettings& set
             return false;
         }
     }
-    // (the standard library ships with RMG: only RMG's folder has it)
-    if (!add_modules(CoreGetSharedDataDirectory() / "GameMods" / "lib", "rmg.", game))
+    // the standard library: the one next to the game's package, else the first Game Mods folder's that has one
+    std::vector<std::filesystem::path> libraries = {package->Folder.parent_path() / "lib"};
+    for (const std::filesystem::path& f : game_mods_folders())
+    {
+        libraries.push_back(f / "lib");
+    }
+    auto library = std::find_if(libraries.begin(), libraries.end(), [](const std::filesystem::path& l) {
+        std::error_code error;
+        return std::filesystem::is_directory(l, error);
+    });
+    if (library == libraries.end())
+    {
+        log_message(CoreDebugMessageType::Error, "no Game Mods folder has the standard library (lib)");
+        return false;
+    }
+    if (!add_modules(*library, "rmg.", game))
     {
         return false;
     }
@@ -851,12 +898,32 @@ CORE_EXPORT bool CoreGetGameModsPackage(const CoreRomHeader& header, const CoreR
 }
 
 CORE_EXPORT bool CoreGetGameModsManifest(const CoreRomHeader& header, const CoreRomSettings& settings,
-                                         GameMods::Manifest& manifest)
+                                         GameMods::Manifest& manifest, std::string* newer)
 {
-    // (the package's files are read too, so a package that can't be run isn't shown)
+    // (the package's files are read too, so a package that can't be run isn't shown, unless it only needs a newer RMG)
     GameMods::Package files;
     bool found = false;
-    return load_package(header, settings, files, found, &manifest);
+    std::string why;
+    if (newer != nullptr)
+    {
+        newer->clear();
+    }
+    if (load_package(header, settings, files, found, &manifest, nullptr, &why))
+    {
+        return true;
+    }
+    if (!why.empty() && newer != nullptr)
+    {
+        *newer = why;
+        return true;
+    }
+    return false;
+}
+
+CORE_EXPORT bool CoreCheckGameModsPackage(const std::vector<uint8_t>& package, std::string& error)
+{
+    GameMods::Package files;
+    return GameMods::ReadPackage(package.data(), package.size(), files, error);
 }
 
 CORE_EXPORT std::map<std::string, GameMods::Setting> CoreGetGameModsSettings(const GameMods::Manifest& manifest)
@@ -966,4 +1033,41 @@ CORE_EXPORT void CoreGameModsServerStatus(int generation, bool connected, const 
         log_message(CoreDebugMessageType::Warning, std::string(was ? "the connection to the server closed" : "can't connect to the server") +
                     " (" + why + "): trying again every 5 seconds");
     }
+}
+
+CORE_EXPORT std::filesystem::path CoreGetDownloadedGameModsDirectory(void)
+{
+    return CoreGetUserDataDirectory() / "DownloadedGameMods";
+}
+
+CORE_EXPORT std::string CoreGetDownloadedGameModsVersion(void)
+{
+    const std::filesystem::path folder = CoreGetDownloadedGameModsDirectory();
+    GameMods::RecoverMods(folder);
+    GameMods::ModsInfo info;
+    std::string error;
+    return GameMods::ReadModsInfo(folder, info, error) ? info.version : std::string();
+}
+
+CORE_EXPORT bool CoreInstallGameModsZip(const std::filesystem::path& zip, std::string& version, std::string& error)
+{
+    const std::filesystem::path target = CoreGetDownloadedGameModsDirectory();
+    std::filesystem::path unpacked = target;
+    unpacked += ".new";
+    std::error_code e;
+    std::filesystem::remove_all(unpacked, e);
+    if (!std::filesystem::create_directories(unpacked, e) || !CoreUnzip(zip, unpacked))
+    {
+        error = "the download can't be unpacked (" + (e ? e.message() : CoreGetError()) + ")";
+        std::filesystem::remove_all(unpacked, e);
+        return false;
+    }
+    GameMods::ModsInfo info;
+    if (!GameMods::InstallMods(unpacked, target, info, error))
+    {
+        return false;
+    }
+    version = info.version;
+    log_message(CoreDebugMessageType::Info, "installed the Game Mods " + info.version + " (" + to_string(target) + ")");
+    return true;
 }

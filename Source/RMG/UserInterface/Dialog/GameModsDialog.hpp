@@ -34,9 +34,11 @@ class GameModsDialog : public QDialog
 
   public:
     // hostReadOnly: in a netplay session as a guest, where the host's settings are the host's (shown, not changed)
-    // and only each player's own can change
+    // and only each player's own can change. newer: why the package is off because it needs a newer RMG (empty if it
+    // doesn't). checkForUpdates (if set): a button for it (the downloaded Game Mods)
     GameModsDialog(QWidget* parent, const GameMods::Manifest& manifest,
-                   const std::map<std::string, GameMods::Setting>& values, bool hostReadOnly = false);
+                   const std::map<std::string, GameMods::Setting>& values, bool hostReadOnly = false,
+                   const std::string& newer = "", std::function<void(void)> checkForUpdates = nullptr);
 
     // the settings as the dialog has them
     std::map<std::string, GameMods::Setting> GetValues(void);

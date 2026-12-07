@@ -551,6 +551,18 @@ void NetplaySessionWindow::handleEvent(const NetplayNew::Event& event)
             break;
         }
 
+        // (a guest whose RMG is too old for the host's Game Mods can't play the host's game)
+        std::string modsError;
+        if (!info.isHost && !this->session->ModsData().empty() &&
+            !CoreCheckGameModsPackage(this->session->ModsData(), modsError))
+        {
+            this->log("Can't play with the host's Game Mods: " + QString::fromStdString(modsError) +
+                      (modsError.find("newer RMG") != std::string::npos ? ". Update RMG to play this session." : ""));
+            this->session->GameStopped();
+            QApplication::alert(this);
+            break;
+        }
+
         CoreSetNetplayCheats(cheats);
         // everyone runs the host's Game Mods, with the host's seed
         CoreSetNetplayGameMods(this->session->ModsData(), this->session->GameSeed(), info.isHost);
@@ -617,6 +629,20 @@ void NetplaySessionWindow::handleEvent(const NetplayNew::Event& event)
     case NetplayNew::EventType::GameReceived:
         this->useReceivedGame(text);
         break;
+
+    case NetplayNew::EventType::ModsReceived:
+    {
+        this->log(text);
+        std::string modsError;
+        if (!CoreCheckGameModsPackage(this->session->ModsData(), modsError) &&
+            modsError.find("newer RMG") != std::string::npos)
+        {
+            this->log("The host's Game Mods need a newer RMG (" + QString::fromStdString(modsError) +
+                      "): update RMG to play this session");
+            QApplication::alert(this);
+        }
+        break;
+    }
 
     case NetplayNew::EventType::Ended:
         this->ended = true;
@@ -1162,6 +1188,13 @@ void NetplaySessionWindow::on_gameModsButton_clicked(void)
     {
         // the host's settings, and this computer's own where they're each player's own
         std::vector<uint8_t> mods = this->session->ModsData();
+        std::string modsError;
+        if (!mods.empty() && !CoreCheckGameModsPackage(mods, modsError))
+        {
+            QtMessageBox::Info(this, "The host's Game Mods need a newer RMG",
+                               "Update RMG to play this session (" + QString::fromStdString(modsError) + ").");
+            return;
+        }
         if (mods.empty() || !CoreReadGameModsPackage(mods, manifest, values))
         {
             QtMessageBox::Info(this, "The host plays this game without Game Mods");

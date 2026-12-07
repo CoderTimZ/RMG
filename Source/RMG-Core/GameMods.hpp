@@ -23,6 +23,7 @@
 #include <RMG-GameMods/Manifest.hpp>
 
 #include <cstdint>
+#include <filesystem>
 #include <map>
 #include <string>
 #include <vector>
@@ -32,8 +33,24 @@
 // the game has no package; false if it has one that can't be read (the log says why).
 bool CoreGetGameModsPackage(const CoreRomHeader& header, const CoreRomSettings& settings, std::vector<uint8_t>& package);
 
-// the game's package's manifest (from the GameMods folder); false if the game has none (or it can't be read)
-bool CoreGetGameModsManifest(const CoreRomHeader& header, const CoreRomSettings& settings, GameMods::Manifest& manifest);
+// the game's package's manifest (from the Game Mods folders); false if the game has none (or it can't be read). newer
+// (if not null): why the package is off because it needs a newer RMG (empty if it doesn't; without newer, such a
+// package is none)
+bool CoreGetGameModsManifest(const CoreRomHeader& header, const CoreRomSettings& settings, GameMods::Manifest& manifest,
+                             std::string* newer = nullptr);
+
+// whether a netplay host's package can run here; false, with why (it needs a newer RMG, say), if it can't
+bool CoreCheckGameModsPackage(const std::vector<uint8_t>& package, std::string& error);
+
+// the folder RMG installs the downloaded Game Mods in (DownloadedGameMods in the user data folder; in a portable RMG,
+// its Data folder), and their version (mods.json's: "r<number>"; empty if none are installed)
+std::filesystem::path CoreGetDownloadedGameModsDirectory(void);
+std::string CoreGetDownloadedGameModsVersion(void);
+
+// installs the Game Mods of a release (its N64-Game-Mods.zip) as the downloaded ones: unpacked next to them, checked
+// (mods.json, the API), then swapped in whole; false, with why, if it can't (the installed ones stay then). version: the
+// release's
+bool CoreInstallGameModsZip(const std::filesystem::path& zip, std::string& version, std::string& error);
 
 // a package's settings as this computer has them (its section of mupen64plus.cfg, "Game Mods - <name>"; the
 // manifest's defaults where it has none), by id: each feature's switch and each setting. They apply from the next

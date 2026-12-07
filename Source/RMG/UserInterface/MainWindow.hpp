@@ -40,6 +40,11 @@
 
 #include "ui_MainWindow.h"
 
+namespace Utilities
+{
+class GameModsUpdater;
+}
+
 namespace UserInterface
 {
 class MainWindow : public QMainWindow, private Ui::MainWindow
@@ -111,6 +116,8 @@ class MainWindow : public QMainWindow, private Ui::MainWindow
     QAction* action_Audio_ToggleVolumeMute = nullptr;
 
     bool ui_SilentUpdateCheck = false;
+
+    Utilities::GameModsUpdater* gameModsUpdater = nullptr;
 
     int ui_ResetStatusBarTimerId = 0;
     int ui_StatusBarTimerTimeout = 0;

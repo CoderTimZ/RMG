@@ -2645,7 +2645,7 @@ void Session::HandleModsPart(PacketReader& reader, std::vector<Event>& events)
         size_t size    = download.size;
         this->modsData = std::move(download.data);
         this->modsDownload = StateDownload();
-        events.push_back({EventType::Log, "Received the game's Game Mods from the host (" + megabytes(size) + ")", {}});
+        events.push_back({EventType::ModsReceived, "Received the game's Game Mods from the host (" + megabytes(size) + ")", {}});
     }
 }
 

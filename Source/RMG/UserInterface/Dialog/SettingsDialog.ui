@@ -124,6 +124,13 @@
                 </widget>
                </item>
                <item>
+                <widget class="QCheckBox" name="checkForGameModsUpdatesCheckBox">
+                 <property name="text">
+                  <string>Check for Game Mods updates</string>
+                 </property>
+                </widget>
+               </item>
+               <item>
                 <spacer name="verticalSpacer_6">
                  <property name="orientation">
                   <enum>Qt::Orientation::Vertical</enum>

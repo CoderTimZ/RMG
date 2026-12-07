@@ -4,7 +4,7 @@
 cmake_minimum_required(VERSION 3.15)
 
 option(PORTABLE_INSTALL "Portable Installation" ON)
-option(UPDATER          "Enables updater (it checks for releases of upstream RMG, not this fork)" OFF)
+option(UPDATER          "Enables updater (it checks for releases of this fork, CoderTimZ/RMG)" OFF)
 option(APPIMAGE_UPDATER "Enables AppImage updater" OFF)
 option(KCA_DRAG_DROP    "Enables drag and drop using KCoreAddons" OFF) # https://bugreports.qt.io/browse/QTBUG-91357
 option(NETPLAY          "Enables the legacy netplay (server based)" OFF)
@@ -40,6 +40,12 @@ if (NOT GIT_FOUND OR NOT ${GIT_RESULT} EQUAL 0)
         message(WARNING "git failed to retrieve the current revision, falling back to VERSION file!")
     endif()
     file(STRINGS "VERSION" GIT_VERSION)
+endif()
+# a release's version instead (CI passes r<run number> on pushes to master),
+# which RMG's updater compares with the latest release's
+set(RMG_RELEASE_VERSION "" CACHE STRING "A release's version (r<number>); empty: the commit")
+if (RMG_RELEASE_VERSION)
+    set(GIT_VERSION "${RMG_RELEASE_VERSION}")
 endif()
 
 if (USE_CCACHE)

@@ -39,6 +39,8 @@ enum class SettingsID
     GUI_IconTheme,
     GUI_CheckForUpdates,
     GUI_LastUpdateCheck,
+    GUI_CheckForGameModsUpdates,
+    GUI_LastGameModsUpdateCheck,
     GUI_ConfirmExitWhileInGame,
     GUI_Version,
     GUI_LuaRecentScripts,

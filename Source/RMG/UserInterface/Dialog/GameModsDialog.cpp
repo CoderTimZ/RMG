@@ -67,7 +67,8 @@ static QString tooltip_of(const std::string& text)
 //
 
 GameModsDialog::GameModsDialog(QWidget* parent, const GameMods::Manifest& manifest,
-                               const std::map<std::string, GameMods::Setting>& values, bool hostReadOnly)
+                               const std::map<std::string, GameMods::Setting>& values, bool hostReadOnly,
+                               const std::string& newer, std::function<void(void)> checkForUpdates)
     : QDialog(parent), manifest(manifest), hostReadOnly(hostReadOnly), values(values)
 {
     this->setWindowTitle("Game Mods: " + qstring(manifest.name));
@@ -80,6 +81,13 @@ GameModsDialog::GameModsDialog(QWidget* parent, const GameMods::Manifest& manife
         QLabel* note = new QLabel("Netplay: the host's settings (only yours can change)");
         note->setToolTip(tooltip_of("In this netplay session everyone plays with the host's Game Mods and settings; "
                                     "only the settings that are each player's own can change here."));
+        layout->addWidget(note);
+    }
+    if (!newer.empty())
+    {
+        QLabel* note = new QLabel("<b>These Game Mods need a newer RMG, so they're off.</b> Update RMG to use them.");
+        note->setWordWrap(true);
+        note->setToolTip(tooltip_of(newer));
         layout->addWidget(note);
     }
 
@@ -152,6 +160,12 @@ GameModsDialog::GameModsDialog(QWidget* parent, const GameMods::Manifest& manife
         }
         this->showValues(defaults);
     });
+    if (checkForUpdates)
+    {
+        QPushButton* check = buttons->addButton("Check for updates", QDialogButtonBox::ActionRole);
+        check->setToolTip("Checks for a new release of the Game Mods (and asks before installing it).");
+        connect(check, &QPushButton::clicked, this, [checkForUpdates]() { checkForUpdates(); });
+    }
     layout->addWidget(buttons);
 
     this->showValues(values);

@@ -31,6 +31,7 @@
 #include "Utilities/QtKeyToSdl3Key.hpp"
 #include "Utilities/QtMessageBox.hpp"
 #include "Utilities/GameModsServer.hpp"
+#include "Utilities/GameModsUpdater.hpp"
 #include "OnScreenDisplay.hpp"
 #include "Callbacks.hpp"
 #include "VidExt.hpp"
@@ -78,6 +79,7 @@
 #include <RMG-Core/Emulation.hpp>
 #include <RMG-Core/SaveState.hpp>
 #include <RMG-Core/Settings.hpp>
+#include <RMG-GameMods/Updates.hpp>
 #include <RMG-Core/Netplay.hpp>
 #include <RMG-Core/NetplayNew.hpp>
 #include <RMG-Core/Version.hpp>
@@ -118,6 +120,7 @@ bool MainWindow::Init(QApplication* app, bool showUI, bool launchROM)
 
     // (the connection Game Mods use to talk to their games' servers)
     new Utilities::GameModsServer(this);
+    this->gameModsUpdater = new Utilities::GameModsUpdater(this);
 
     this->initializeUI(launchROM);
     this->initializeActions();
@@ -133,6 +136,7 @@ bool MainWindow::Init(QApplication* app, bool showUI, bool launchROM)
 #else
     this->action_Help_Update->setVisible(false);
 #endif // UPDATER
+    this->gameModsUpdater->Check(true, false);
 
 #ifdef NETPLAY_NEW
     this->setupNetplayNew();
@@ -1422,9 +1426,8 @@ void MainWindow::checkForUpdates(bool silent, bool force)
         return;
     }
 
-    // only check for updates on the stable versions unless forced
-    QString currentVersion = QString::fromStdString(CoreGetVersion());
-    if (!force && currentVersion.size() != 6)
+    // only check for updates on releases (r<number>; a local build's version is its commit) unless forced
+    if (!force && GameMods::ReleaseNumber(CoreGetVersion()) < 0)
     {
         return;
     }
@@ -1452,7 +1455,7 @@ void MainWindow::checkForUpdates(bool silent, bool force)
     QNetworkAccessManager* networkAccessManager = new QNetworkAccessManager(this);
     connect(networkAccessManager, &QNetworkAccessManager::finished, this, &MainWindow::on_networkAccessManager_Finished);
     networkAccessManager->setTransferTimeout(15000);
-    networkAccessManager->get(QNetworkRequest(QUrl("https://api.github.com/repos/Rosalie241/RMG/releases/latest")));
+    networkAccessManager->get(QNetworkRequest(QUrl("https://api.github.com/repos/CoderTimZ/RMG/releases/latest")));
 }
 #endif // UPDATER
 
@@ -1709,13 +1712,13 @@ void MainWindow::on_networkAccessManager_Finished(QNetworkReply* reply)
     QJsonDocument jsonDocument = QJsonDocument::fromJson(reply->readAll());
     QJsonObject jsonObject = jsonDocument.object();
 
-    QString currentVersion = QString::fromStdString(CoreGetVersion());
-    QString latestVersion = jsonObject.value("tag_name").toString();
+    std::string currentVersion = CoreGetVersion();
+    std::string latestVersion = jsonObject.value("tag_name").toString().toStdString();
 
     reply->deleteLater();
 
-    // do nothing when versions match
-    if (currentVersion == latestVersion)
+    // do nothing unless the latest release is a later one (r<number>)
+    if (GameMods::ReleaseNumber(latestVersion) <= GameMods::ReleaseNumber(currentVersion))
     {
         if (!this->ui_SilentUpdateCheck)
         {
@@ -2256,7 +2259,7 @@ void MainWindow::on_Action_Netplay_ViewSession(void)
 
 void MainWindow::on_Action_Help_Github(void)
 {
-    QDesktopServices::openUrl(QUrl("https://github.com/Rosalie241/RMG"));
+    QDesktopServices::openUrl(QUrl("https://github.com/CoderTimZ/RMG"));
 }
 
 void MainWindow::on_Action_Help_About(void)
@@ -2484,16 +2487,21 @@ void MainWindow::on_RomBrowser_EditGameMods(QString file)
     CoreRomHeader romHeader;
     CoreRomSettings romSettings;
     GameMods::Manifest manifest;
+    std::string newer;
     if (!CoreGetCachedRomHeaderAndSettings(file.toStdU32String(), nullptr, &romHeader, nullptr, &romSettings) ||
-        !CoreGetGameModsManifest(romHeader, romSettings, manifest))
+        !CoreGetGameModsManifest(romHeader, romSettings, manifest, &newer))
     {
-        QtMessageBox::Info(this, "This game has no Game Mods",
-                           "Game Mods are packages in the GameMods folder of RMG's data folder. If this game has one, "
-                           "the log says why it couldn't be read.");
+        if (QMessageBox::question(this, "Game Mods",
+                                  "This game has no Game Mods. If it has one, but it couldn't be read, the log says "
+                                  "why.\n\nCheck for Game Mods updates now?") == QMessageBox::Yes)
+        {
+            this->gameModsUpdater->Check(false, true);
+        }
         return;
     }
 
-    Dialog::GameModsDialog dialog(this, manifest, CoreGetGameModsSettings(manifest));
+    Dialog::GameModsDialog dialog(this, manifest, CoreGetGameModsSettings(manifest), false, newer,
+                                  [this]() { this->gameModsUpdater->Check(false, true); });
     if (dialog.exec() == QDialog::Accepted && !CoreSetGameModsSettings(manifest, dialog.GetValues()))
     {
         this->showErrorMessage("CoreSetGameModsSettings() Failed", QString::fromStdString(CoreGetError()));
