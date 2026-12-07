@@ -14,13 +14,11 @@
  * (Serializer.hpp):
  *
  * - The scripts keep what they change in `state`, a table only the host holds: state.<module> for each module. A
- *   module declares its part at its top, local S = saved{field = default, ...}, and reads and writes it through S
+ *   module declares its part at its top, local S = state{field = default, ...}, and reads and writes it through S
  *   (a table whose metatable points at the module's part of `state`, again each time `state` is replaced: loading a
- *   save state, a rollback). saved_of(module) is another module's S (nil if it isn't loaded or saves nothing).
- *   What a module keeps for the session (the live bingo session's data, say) it declares the same way, local
- *   SESSION = session{field = default, ...}: rollback brings it back like the rest, but loading a save state leaves
- *   it as it is (it's in state[""], module -> its table; session_of(module) is another module's). Everything else is
- *   read-only once the game starts (Sandbox::Freeze).
+ *   save state, a rollback). state_of(module) is another module's S (nil if it isn't loaded or declares none).
+ *   Loading a save state brings back all of it: what came from elsewhere since (a server's, say) a module puts back
+ *   itself, if it needs to, in on_state_loaded. Everything else is read-only once the game starts (Sandbox::Freeze).
  * - Hooks are data: a module's function by name (the module's and the function's) and plain arguments. There are no
  *   coroutines or closures to save: what waits for the game for frames is a hook (on_exec_once, on_frame) or a game
  *   call's handler (start_call), which runs when the game gets there.
@@ -126,8 +124,7 @@ Phase l_Phase = Phase::Off;
 
 // The Lua state's registry keeps these (by these refs)
 int R_STATE = LUA_NOREF;   // `state`
-int R_SAVED = LUA_NOREF;   // Module name -> its saved table (saved{...})
-int R_SESSION = LUA_NOREF; // Module name -> its session table (session{...})
+int R_SAVED = LUA_NOREF;   // Module name -> its S (state{...})
 int R_HOST = LUA_NOREF;    // The host's dynamic data (see newHostData)
 int R_STATIC = LUA_NOREF;  // The static hooks: exec, done, read, write (address -> list), frame, input (lists)
 int R_MODULES = LUA_NOREF; // Module name -> its table
@@ -747,14 +744,13 @@ void newHostData()
     lua_rawseti(L, LUA_REGISTRYINDEX, R_HOST);
 }
 
-// --- The modules' saved data (saved{...}) and session data (session{...}) ---
+// --- The modules' state (state{...}) ---
 
-std::map<std::string, std::vector<uint8_t>> l_SavedDefaults;   // Module -> its saved{...} defaults, as bytes
-std::map<std::string, std::vector<uint8_t>> l_SessionDefaults; // Module -> its session{...} defaults, as bytes
+std::map<std::string, std::vector<uint8_t>> l_SavedDefaults; // Module -> its state{...} defaults, as bytes
 
 int savedNotYet(lua_State* T)
 {
-    return luaL_error(T, "a module's saved data can't be used while the modules load (use it in setup and handlers)");
+    return luaL_error(T, "a module's state can't be used while the modules load (use it in setup and handlers)");
 }
 
 int savedLength(lua_State* T)
@@ -765,12 +761,14 @@ int savedLength(lua_State* T)
     return 1;
 }
 
-// Points each table of a registry (module -> its saved or session table) at the module's data in the table at index
-// from (module -> its data; none if it isn't a table): its metatable's __index and __newindex are that data (so S.x
-// reads and writes it with no call to the host), and __frozen too (so pairs, empty and # go through it)
-void bindTables(int registry, int from)
+// Points each module's S at its part of `state` (once it's made, and each time it's replaced): its metatable's
+// __index and __newindex are that part (so S.x reads and writes it with no call to the host), and __frozen too (so
+// pairs, empty and # go through it)
+void bindSaved()
 {
-    pushRef(registry);
+    pushRef(R_STATE);
+    int from = lua_gettop(L);
+    pushRef(R_SAVED);
     int tables = lua_gettop(L);
     lua_pushnil(L);
     while (lua_next(L, tables) != 0)
@@ -805,35 +803,24 @@ void bindTables(int registry, int from)
         }
         lua_settop(L, mt - 2);
     }
-    lua_settop(L, tables - 1);
+    lua_settop(L, from - 1);
 }
 
-// Points the saved and session tables at `state` (once it's made, and each time it's replaced)
-void bindSaved()
-{
-    pushRef(R_STATE);
-    int state = lua_gettop(L);
-    lua_getfield(L, state, "");
-    bindTables(R_SAVED, state);
-    bindTables(R_SESSION, state + 1);
-    lua_settop(L, state - 1);
-}
-
-// saved{...} and session{...}: kind's table of the module that loads, whose fields start as the defaults (plain data:
-// copied)
-int declare(lua_State* T, const char* kind, std::map<std::string, std::vector<uint8_t>>& defaults, int registry)
+// state{field = default, ...}: the module's state, declared at its top: its S, whose fields start as the defaults
+// (plain data: copied). It's saved with save states and rollback snapshots, and the same on every netplay machine.
+int api_state(lua_State* T)
 {
     luaL_checktype(T, 1, LUA_TTABLE);
     if (l_Phase != Phase::Loading || l_Module.empty())
-        return luaL_error(T, "%s{...}: a module declares its %s data at its top, as it loads", kind, kind);
-    if (defaults.count(l_Module))
-        return luaL_error(T, "%s{...}: module %s declared its %s data already", kind, l_Module.c_str(), kind);
+        return luaL_error(T, "state{...}: a module declares its state at its top, as it loads");
+    if (l_SavedDefaults.count(l_Module))
+        return luaL_error(T, "state{...}: module %s declared its state already", l_Module.c_str());
     std::vector<uint8_t> bytes;
     std::string error;
-    std::string name = std::string(kind) + "{...} of " + l_Module;
+    std::string name = "state{...} of " + l_Module;
     if (!Serializer::Write(T, 1, bytes, error, name.c_str()))
         return luaL_error(T, "%s", error.c_str());
-    defaults[l_Module] = std::move(bytes);
+    l_SavedDefaults[l_Module] = std::move(bytes);
     lua_newtable(T);
     lua_createtable(T, 0, 5);
     lua_pushcfunction(T, savedNotYet);
@@ -842,44 +829,21 @@ int declare(lua_State* T, const char* kind, std::map<std::string, std::vector<ui
     lua_setfield(T, -2, "__newindex");
     lua_pushcfunction(T, savedLength);
     lua_setfield(T, -2, "__len");
-    lua_pushstring(T, kind); // (locked: the scripts can't change it, and Freeze leaves it as it is)
+    lua_pushliteral(T, "state"); // (locked: the scripts can't change it, and Freeze leaves it as it is)
     lua_setfield(T, -2, "__metatable");
     lua_setmetatable(T, -2);
-    lua_rawgeti(T, LUA_REGISTRYINDEX, registry);
+    lua_rawgeti(T, LUA_REGISTRYINDEX, R_SAVED);
     lua_pushvalue(T, -2);
     lua_setfield(T, -2, l_Module.c_str());
     lua_pop(T, 1);
     return 1;
 }
 
-// saved{field = default, ...}: the module's saved data, declared at its top: saved with save states and rollback
-// snapshots, and the same on every netplay machine
-int api_saved(lua_State* T)
-{
-    return declare(T, "saved", l_SavedDefaults, R_SAVED);
-}
-
-// session{field = default, ...}: the module's session data, declared at its top: like its saved data, but loading a
-// save state leaves it as it is
-int api_session(lua_State* T)
-{
-    return declare(T, "session", l_SessionDefaults, R_SESSION);
-}
-
-// saved_of(module) and session_of(module): another module's saved (session) table (nil if that module isn't loaded
-// or declares none)
-int api_saved_of(lua_State* T)
+// state_of(module): another module's S (nil if that module isn't loaded or declares none)
+int api_state_of(lua_State* T)
 {
     const char* name = luaL_checkstring(T, 1);
     lua_rawgeti(T, LUA_REGISTRYINDEX, R_SAVED);
-    lua_getfield(T, -1, name);
-    return 1;
-}
-
-int api_session_of(lua_State* T)
-{
-    const char* name = luaL_checkstring(T, 1);
-    lua_rawgeti(T, LUA_REGISTRYINDEX, R_SESSION);
     lua_getfield(T, -1, name);
     return 1;
 }
@@ -2774,7 +2738,7 @@ void setFunctions(const char* global, const luaL_Reg* functions)
     lua_setglobal(L, global);
 }
 
-// A copy of a module's saved{...} (session{...}) defaults, or an empty table, pushed
+// A copy of a module's state{...} defaults, or an empty table, pushed
 void pushDefaults(const std::map<std::string, std::vector<uint8_t>>& all, const char* kind, const std::string& module)
 {
     auto defaults = all.find(module);
@@ -2796,26 +2760,7 @@ void pushDefaults(const std::map<std::string, std::vector<uint8_t>>& all, const 
 
 void pushNewState(const std::string& module)
 {
-    pushDefaults(l_SavedDefaults, "saved", module);
-}
-
-// The modules' session data, pushed (module -> its table): the one in the table at index kept (module -> the data it
-// had; none if it's 0 or that isn't a table), else a copy of its session{...} defaults
-void pushSessions(int kept)
-{
-    // (0 isn't a stack index: lua_istable(L, 0) would read whatever was last above the top)
-    bool hasKept = kept != 0 && lua_istable(L, kept);
-    lua_newtable(L);
-    for (const auto& [module, bytes] : l_SessionDefaults)
-    {
-        if (!hasKept || lua_getfield(L, kept, module.c_str()) != LUA_TTABLE)
-        {
-            if (hasKept)
-                lua_pop(L, 1);
-            pushDefaults(l_SessionDefaults, "session", module);
-        }
-        lua_setfield(L, -2, module.c_str());
-    }
+    pushDefaults(l_SavedDefaults, "state", module);
 }
 
 std::vector<std::string> moduleOrder()
@@ -2869,7 +2814,7 @@ bool startScripts()
     Entry entry;
     lua_sethook(L, countHook, LUA_MASKCOUNT, STEP);
 
-    for (int* ref : {&R_STATE, &R_SAVED, &R_SESSION, &R_HOST, &R_STATIC, &R_MODULES, &R_ORDER, &R_NAMES})
+    for (int* ref : {&R_STATE, &R_SAVED, &R_HOST, &R_STATIC, &R_MODULES, &R_ORDER, &R_NAMES})
     {
         lua_newtable(L);
         *ref = luaL_ref(L, LUA_REGISTRYINDEX);
@@ -2898,7 +2843,6 @@ bool startScripts()
     l_ProfileStart = profileClock();
     l_Streams.clear();
     l_SavedDefaults.clear();
-    l_SessionDefaults.clear();
     l_StaticIds = 0;
     l_Module.clear();
     l_Executing = 0;
@@ -2911,8 +2855,7 @@ bool startScripts()
         {"on_read", api_on_read}, {"on_write", api_on_write}, {"on_frame", api_on_frame}, {"on_input", api_on_input},
         {"on_message", api_on_message}, {"remove_hook", api_remove_hook},
         {"call_game", api_call_game}, {"start_call", api_start_call},
-        {"asset", api_asset}, {"saved", api_saved}, {"saved_of", api_saved_of},
-        {"session", api_session}, {"session_of", api_session_of}, {nullptr, nullptr}};
+        {"asset", api_asset}, {"state", api_state}, {"state_of", api_state_of}, {nullptr, nullptr}};
     setFunctions(nullptr, globals);
     static const luaL_Reg memFunctions[] = {
         {"u8", mem_u8}, {"s8", mem_s8}, {"u16", mem_u16}, {"s16", mem_s16}, {"u32", mem_u32}, {"s32", mem_s32},
@@ -3068,8 +3011,6 @@ bool startScripts()
         pushNewState(module);
         lua_setfield(L, -2, module.c_str());
     }
-    pushSessions(0);
-    lua_setfield(L, -2, "");
     lua_pop(L, 1);
     bindSaved();
 
@@ -3312,7 +3253,7 @@ void runMemoryHooks(const char* name, int size, uint64_t* value, uint32_t addr, 
     }
 }
 
-// Puts a saved state (at index saved) into a module's new one (at index fresh, from its saved{...}), so a save state
+// Puts a saved state (at index saved) into a module's new one (at index fresh, from its state{...}), so a save state
 // made with an earlier version of the scripts carries on (as the D plugins' state.d did): each saved field the new
 // state has with the same type (a table: merged the same way, a list: the saved one), and each saved field it doesn't
 // have (a field that starts as nil isn't in the new state). A field whose type changed keeps the new state's value.
@@ -3346,9 +3287,8 @@ void mergeState(int fresh, int saved)
 
 // After a save state was loaded: hooks whose handler is gone are dropped, each module's state is put into a new one
 // (mergeState: the save can be from an earlier version of the scripts), the state of modules these scripts don't have
-// is dropped, the session data is the one the scripts had (kept: module -> its session table, at that index), and
-// each module's on_state_loaded(restored) runs
-void stateLoaded(bool hadData, int kept)
+// is dropped, and each module's on_state_loaded(restored) runs
+void stateLoaded(bool hadData)
 {
     std::vector<std::string> modules = moduleOrder();
     if (!hadData)
@@ -3462,8 +3402,6 @@ void stateLoaded(bool hadData, int kept)
         restored.push_back(has);
         lua_setfield(L, state, module.c_str());
     }
-    pushSessions(kept);
-    lua_setfield(L, state, "");
     lua_pushvalue(L, state);
     lua_rawseti(L, LUA_REGISTRYINDEX, R_STATE);
     lua_settop(L, saved - 1);
@@ -3807,11 +3745,6 @@ void StateLoad(const void* data, uint32_t size)
         Entry entry;
         std::string error;
         bool hadData = false;
-        // (the session data stays as it is)
-        pushRef(R_STATE);
-        lua_getfield(L, -1, "");
-        lua_remove(L, -2);
-        int kept = lua_gettop(L);
         if (data != nullptr && size > 0)
         {
             hadData = readState(static_cast<const uint8_t*>(data), size, error);
@@ -3823,7 +3756,7 @@ void StateLoad(const void* data, uint32_t size)
         {
             message(M64MSG_INFO, "Game Mods: the save state has no scripts' state: the scripts start over from there");
         }
-        stateLoaded(hadData, kept);
+        stateLoaded(hadData);
     }
     catch (const std::exception& e)
     {

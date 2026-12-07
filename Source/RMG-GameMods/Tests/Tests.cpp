@@ -714,7 +714,7 @@ const char* const HOOKS_CONFIG = "Test = true\nOff = false\n";
 const char* const HOOKS_MODULE = R"(
 local M = {}
 local RESULTS = 0x80100000
-local S = saved {exec = 0, done = 0, frames = 0, once = 0, dynamic = 0, input = 0, randoms = {}, a = 0.1, b = 0.2}
+local S = state {exec = 0, done = 0, frames = 0, once = 0, dynamic = 0, input = 0, randoms = {}, a = 0.1, b = 0.2}
 function M.setup()
   on_exec(0x80001000, M.on_exec, "x", 2)
   on_exec_done(0x80001000, M.on_done)
@@ -903,7 +903,7 @@ void testHostRollback()
     CHECK_EQ(ram32(R + 32), 1u);
     CHECK(hookOn(M64HOOK_EXECUTE, 0x80001400));
 
-    // a save state without it: the scripts start over (their saved{...} defaults), and on_state_loaded(false)
+    // a save state without it: the scripts start over (their state{...} defaults), and on_state_loaded(false)
     StateLoad(nullptr, 0);
     CHECK_EQ(ram32(R + 32), 2u);
     CHECK(!hookOn(M64HOOK_EXECUTE, 0x80001400));
@@ -1064,7 +1064,7 @@ void testHostGameCalls()
 
 const char* const WAITS_MODULE = R"(
 local M = {}
-local S = saved {}
+local S = state {}
 local R = 0x80100000
 function M.setup()
   on_exec(0x80001000, M.calls)
@@ -1108,8 +1108,7 @@ return M
 const char* const MORE_MODULE = R"(
 local M = {}
 local R = 0x80100000
-local S = saved {n = 0}
-local SESSION = session {x = 0}
+local S = state {n = 0}
 function M.setup()
   on_exec(0x80001000, M.jumper)
   on_exec_done(0x80002000, M.doneCall)
@@ -1143,13 +1142,9 @@ function M.bytes()
 end
 function M.bump()
   S.n = S.n + 1
-  SESSION.x = SESSION.x + 1
   M.show()
 end
-function M.show()
-  mem.set_u32(R + 24, S.n)
-  mem.set_u32(R + 28, SESSION.x)
-end
+function M.show() mem.set_u32(R + 24, S.n) end
 function M.on_state_loaded() M.show() end
 function M.frame()
   if mem.u32(R + 32) == 1 then
@@ -1162,10 +1157,10 @@ end
 return M
 )";
 
-// Jumps, game calls from on_exec_done hooks, the pc of memory accesses, bytes, save states, and the session's state
+// Jumps, game calls from on_exec_done hooks, the pc of memory accesses, bytes, save states, and the state
 void testHostMore()
 {
-    section("host: jumps, on_exec_done calls, access pcs, bytes, save states, session");
+    section("host: jumps, on_exec_done calls, access pcs, bytes, save states, state");
     const std::map<std::string, std::string> files = {{"config.txt", "More = true\n"}, {"More.lua", MORE_MODULE}};
     startGame("T_MORE", files);
     const uint32_t R = 0x80100000;
@@ -1236,31 +1231,26 @@ void testHostMore()
     execute(0x80004000);
     CHECK(g_SavedSlots == std::vector<int>{3});
 
-    // the session's state: rollback brings it back, loading a save state doesn't
+    // the state: rollback brings it back, and so does loading a save state, also in a new run of the game
     execute(0x80008000);
     CHECK_EQ(ram32(R + 24), 1u);
-    CHECK_EQ(ram32(R + 28), 1u);
     const void* data = nullptr;
     uint32_t size = 0;
     StateSave(&data, &size);
     std::vector<uint8_t> saved(static_cast<const uint8_t*>(data), static_cast<const uint8_t*>(data) + size);
     NetplaySaveState(1);
     execute(0x80008000);
-    CHECK_EQ(ram32(R + 28), 2u);
+    CHECK_EQ(ram32(R + 24), 2u);
     NetplayLoadState(1);
     execute(0x80008000);
-    CHECK_EQ(ram32(R + 24), 2u);
-    CHECK_EQ(ram32(R + 28), 2u); // (back to 1, then 2 again)
+    CHECK_EQ(ram32(R + 24), 2u); // (back to 1, then 2 again)
     execute(0x80008000);
-    CHECK_EQ(ram32(R + 28), 3u);
+    CHECK_EQ(ram32(R + 24), 3u);
     StateLoad(saved.data(), static_cast<uint32_t>(saved.size()));
-    CHECK_EQ(ram32(R + 24), 1u); // (the state's)
-    CHECK_EQ(ram32(R + 28), 3u); // (the session's, as it was)
-    // in a new run of the game, the new run's session
+    CHECK_EQ(ram32(R + 24), 1u);
     startGame("T_MORE", files);
     StateLoad(saved.data(), static_cast<uint32_t>(saved.size()));
     CHECK_EQ(ram32(R + 24), 1u);
-    CHECK_EQ(ram32(R + 28), 0u);
 
     // netplay: the host saves once the frame is final (once, also when rollback runs the frame again); a guest never
     for (bool host : {true, false})
@@ -1298,7 +1288,7 @@ void testHostMore()
 const char* const SERVER_MODULE = R"(
 local M = {}
 local R = 0x80100000
-local S = saved {got = {}, n = 0}
+local S = state {got = {}, n = 0}
 function M.setup()
   on_message(M.got, "x")
   server.send("hello")
@@ -1408,13 +1398,13 @@ void testHostServer()
     Stop();
 }
 
-// --- saved{...} ---
+// --- state{...} ---
 
 const char* const SAVED_MODULE = R"(
 local M = {}
-local S = saved {n = 0, list = {3, 1, 2}, map = {b = 2, a = 1}}
+local S = state {n = 0, list = {3, 1, 2}, map = {b = 2, a = 1}}
 local early = pcall(function() return S.n end) -- (no data while the modules load)
-local twice = pcall(saved, {})
+local twice = pcall(state, {})
 local R = 0x80100000
 function M.setup()
   on_exec(0x80001000, M.count)
@@ -1429,20 +1419,20 @@ function M.check()
   for k in pairs(S) do top[#top + 1] = k end
   mem.set_u32(R + 4, (not early and not twice) and 1 or 0)
   mem.set_u32(R + 8, #S.list == 3 and table.concat(keys) == "ab" and table.concat(top, ",") == "list,map,n" and 1 or 0)
-  mem.set_u32(R + 12, (saved_of("Other").x == 7 and saved_of("Saved") == S and saved_of("Nobody") == nil and
-    session_of("Other").y == 8 and session_of("Saved") == nil) and 1 or 0)
+  mem.set_u32(R + 12, (state_of("Other").x == 7 and state_of("Saved") == S and state_of("Nobody") == nil and
+    session == nil and saved == nil) and 1 or 0)
   mem.set_u32(R + 16, (not empty(S) and #S == 0) and 1 or 0)
 end
-function M.late() saved {} end
+function M.late() state {} end
 return M
 )";
 
 void testSaved()
 {
-    section("saved{...}");
+    section("state{...}");
     const uint32_t R = 0x80100000;
     startGame("T_SAVED", {{"config.txt", "Saved = true\nOther = true\n"}, {"Saved.lua", SAVED_MODULE},
-                          {"Other.lua", "local S = saved {x = 7} local T = session {y = 8} return {}"}});
+                          {"Other.lua", "local S = state {x = 7} return {}"}});
     CHECK(messagesWith("E:").empty());
     execute(0x80001004);
     CHECK_EQ(ram32(R + 4), 1u);
@@ -1468,46 +1458,7 @@ void testSaved()
     // declared only as a module loads
     g_Messages.clear();
     execute(0x80001008);
-    CHECK(contains(messagesWith("E:"), "declares its saved data at its top"));
-    if (g_Failures)
-        printMessages();
-    Stop();
-}
-
-// Two modules' session{...}: each gets its own defaults (the first's aren't mistaken for the session data a save
-// state left, which made the second's one of the first's fields, or crashed)
-const char* SECOND_SESSION_MODULE = R"(
-local S = session {z = 1}
-local M = {}
-function M.setup() on_exec(0x80001000, M.check) end
-function M.check()
-  mem.set_u32(0x80100000, S.z)
-  S.z = S.z + 1
-  mem.set_u32(0x80100004, session_of("First").Second.z)
-end
-return M
-)";
-
-void testTwoSessions()
-{
-    section("two session{...}");
-    const uint32_t R = 0x80100000;
-    startGame("T_SESSIONS", {{"config.txt", "First = true\nSecond = true\n"},
-                             {"First.lua", "local S = session {Second = {z = 5}} return {}"},
-                             {"Second.lua", SECOND_SESSION_MODULE}});
-    CHECK(messagesWith("E:").empty());
-    execute(0x80001000);
-    CHECK_EQ(ram32(R), 1u);
-    CHECK_EQ(ram32(R + 4), 5u);
-    // loading a save state keeps both
-    const void* data = nullptr;
-    uint32_t size = 0;
-    StateSave(&data, &size);
-    std::vector<uint8_t> saved(static_cast<const uint8_t*>(data), static_cast<const uint8_t*>(data) + size);
-    StateLoad(saved.data(), static_cast<uint32_t>(saved.size()));
-    execute(0x80001000);
-    CHECK_EQ(ram32(R), 2u);
-    CHECK_EQ(ram32(R + 4), 5u);
+    CHECK(contains(messagesWith("E:"), "declares its state at its top"));
     if (g_Failures)
         printMessages();
     Stop();
@@ -1922,7 +1873,7 @@ void testHostRules()
     // changing something other than state is an error (and the scripts go on)
     startGame("T_RULES", {{"config.txt", config}, {"Bad.lua", R"(
 local M = {list = {}}
-local S = saved {}
+local S = state {}
 local count = 0
 function M.setup() on_exec(0x80001000, M.change) on_exec(0x80001100, M.global) on_exec(0x80001200, M.loop)
   on_exec(0x80001300, M.memory) on_exec(0x80001400, M.ok) on_exec(0x80001500, M.upvalue)
@@ -1964,12 +1915,12 @@ return M
 
     // a feature whose state can't be kept, and hooks set up while loading
     startGame("T_RULES2", {{"config.txt", "A = true\nB = true\nC = true\n"},
-                           {"A.lua", "local M = {} local S = saved {f = print} return M"},
+                           {"A.lua", "local M = {} local S = state {f = print} return M"},
                            {"B.lua", "local M = {} function M.x() end on_exec(0x80001000, M.x) return M"},
-                           {"C.lua", "local M = {} local S = saved {} function M.setup() S.ok = true end "
+                           {"C.lua", "local M = {} local S = state {} function M.setup() S.ok = true end "
                                      "function M.x() mem.set_u32(0x80100000, S.ok and 1 or 2) end "
                                      "function M.setup() on_exec(0x80001000, M.x) end return M"}});
-    CHECK(contains(messagesWith("saved{...} of A"), "function"));
+    CHECK(contains(messagesWith("state{...} of A"), "function"));
     CHECK(contains(messagesWith("B:"), "M.setup"));
     execute(0x80001000);
     CHECK_EQ(ram32(0x80100000), 2u);
@@ -2514,7 +2465,7 @@ void testAssets()
 // A save state made with an earlier version of a module (V1), loaded with a later one (V2)
 const char* const MERGE_V1 = R"(
 local M = {}
-local S = saved {count = 0, mode = "a", nested = {x = 1, y = 2}, list = {}, removed = 1, map = {}}
+local S = state {count = 0, mode = "a", nested = {x = 1, y = 2}, list = {}, removed = 1, map = {}}
 function M.setup() on_exec(0x80001000, M.tick) end
 function M.tick()
   S.count = S.count + 1
@@ -2531,13 +2482,13 @@ return M
 
 const char* const MERGE_V2 = R"(
 local M = {}
-local S = saved {count = 0, mode = 1, nested = {x = 1, z = 3}, list = {1, 2, 3}, added = "new", map = {}}
+local S = state {count = 0, mode = 1, nested = {x = 1, z = 3}, list = {1, 2, 3}, added = "new", map = {}}
 function M.setup() end
 function M.on_state_loaded(restored)
   log.info(string.format("merged %s %d %s %d %s %d %s %s %s %s %s", tostring(restored), S.count, tostring(S.mode),
     S.nested.x, tostring(S.nested.y), S.nested.z, #S.list .. ":" .. S.list[1], S.added, tostring(S.removed),
     tostring(S.map.k), tostring(S.later)))
-  log.info("gone: " .. tostring(saved_of("Gone")))
+  log.info("gone: " .. tostring(state_of("Gone")))
 end
 return M
 )";
@@ -2546,7 +2497,7 @@ void testStateMerge()
 {
     section("save states from an earlier version");
     startGame("T_MERGE", {{"config.txt", "Merge = true\nGone = true"}, {"Merge.lua", MERGE_V1},
-                          {"Gone.lua", "local S = saved {g = 1} return {}"}});
+                          {"Gone.lua", "local S = state {g = 1} return {}"}});
     execute(0x80001000);
     Frame();
     const void* data = nullptr;
@@ -2574,7 +2525,7 @@ const char* const LIB_MODULE = R"(
 local rr = require "rmg.random"
 local json = require "rmg.json"
 local M = {}
-local S = saved {}
+local S = state {}
 
 local function permutationOf(t, n)
   local seen = {}
@@ -3151,7 +3102,6 @@ int main()
     testHostMore();
     testHostServer();
     testSaved();
-    testTwoSessions();
     testImages();
     testHash();
     testFeatureOff();

@@ -8,7 +8,7 @@
  *
  *   return {
  *     name = "Mario Golf",                      -- The package's name (what other packages require)
- *     api = 1,                                  -- The Game Mods API it needs (see GAME_MODS_API)
+ *     api = 2,                                  -- The Game Mods API it needs (see GAME_MODS_API)
  *     games = {                                 -- The games it's for (none: a library, for packages that
  *                                               -- require it), by any of:
  *       {md5 = "903E6929666531D72D05D1E4C522E305"}, -- the ROM's MD5
@@ -40,6 +40,8 @@
  * The Game Mods API (GAME_MODS_API) is one number, for what the scripts can use (the host API, the standard library,
  * the manifest's fields). It only grows: functions are added, never removed or changed, so a package written for an
  * API runs on every RMG with that API or a later one. Whenever packages start using something new, the number goes up.
+ * (The one exception: API 2 replaced API 1's saved{...}, saved_of, session{...} and session_of with state{...} and
+ * state_of.)
  * RMG skips a package that needs a later API than its own (and says it needs a newer RMG).
  */
 #ifndef RMG_GAMEMODS_MANIFEST_HPP
@@ -56,7 +58,7 @@
 namespace GameMods
 {
 // The Game Mods API this RMG has (see above)
-constexpr int GAME_MODS_API = 1;
+constexpr int GAME_MODS_API = 2;
 
 struct SettingInfo
 {

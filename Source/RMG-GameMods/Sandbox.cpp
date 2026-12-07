@@ -380,7 +380,7 @@ class Freezer
     {
         if (lua_rawequal(L, index, stateIndex))
         {
-            error = "the scripts' state is kept in " + name + " (only the host keeps it: a module's saved{...} reaches its part)";
+            error = "the scripts' state is kept in " + name + " (only the host keeps it: a module's state{...} reaches its part)";
             return false;
         }
         if (!seen.insert(lua_topointer(L, index)).second)
@@ -613,7 +613,7 @@ bool CheckFrozen(lua_State* L, std::string& error)
         if (!lua_rawequal(L, -1, -2))
         {
             lua_rawgeti(L, -4, 4);
-            error = std::string(lua_tostring(L, -1)) + " changed after the game started (keep what changes in saved{...}: "
+            error = std::string(lua_tostring(L, -1)) + " changed after the game started (keep what changes in state{...}: "
                                                         "a rollback or a save state wouldn't bring it back)";
             lua_settop(L, top);
             return false;
