@@ -13,6 +13,7 @@
 #include <QComboBox>
 #include <QDialogButtonBox>
 #include <QDoubleSpinBox>
+#include <QFont>
 #include <QFormLayout>
 #include <QGroupBox>
 #include <QLabel>
@@ -21,6 +22,8 @@
 #include <QPushButton>
 #include <QScrollArea>
 #include <QSpinBox>
+#include <QTabBar>
+#include <QTabWidget>
 #include <QVBoxLayout>
 
 #include <algorithm>
@@ -91,58 +94,83 @@ GameModsDialog::GameModsDialog(QWidget* parent, const GameMods::Manifest& manife
         layout->addWidget(note);
     }
 
-    QScrollArea* scrollArea = new QScrollArea(this);
-    scrollArea->setWidgetResizable(true);
-    QWidget* content = new QWidget(scrollArea);
-    QVBoxLayout* contentLayout = new QVBoxLayout(content);
-    contentLayout->setSpacing(4);
+    // a scrolling page (its widget, and the layout to fill)
+    auto newPage = [this](QWidget*& page, QVBoxLayout*& pageLayout) {
+        QScrollArea* scrollArea = new QScrollArea(this);
+        scrollArea->setWidgetResizable(true);
+        // (only up and down: the page narrows to fit, with the vertical scroll bar)
+        scrollArea->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+        page = new QWidget(scrollArea);
+        pageLayout = new QVBoxLayout(page);
+        pageLayout->setSpacing(4);
+        scrollArea->setWidget(page);
+        return scrollArea;
+    };
 
-    // a line per feature (its switch, its description as the tooltip), its settings indented under it
-    for (const GameMods::FeatureInfo& feature : manifest.features)
+    if (manifest.sections.empty())
     {
-        QCheckBox* box = new QCheckBox(qstring(feature.name), content);
-        box->setToolTip(tooltip_of(feature.description));
-        contentLayout->addWidget(box);
-        if (!feature.settings.empty())
+        // one page: the features, then the package's own settings
+        QWidget* content;
+        QVBoxLayout* contentLayout;
+        layout->addWidget(newPage(content, contentLayout));
+        for (const GameMods::FeatureInfo& feature : manifest.features)
         {
-            QFormLayout* form = new QFormLayout();
-            form->setContentsMargins(24, 0, 0, 4);
+            this->addFeature(content, contentLayout, feature);
+        }
+        if (!manifest.settings.empty())
+        {
+            QGroupBox* box = new QGroupBox("Settings", content);
+            QFormLayout* form = new QFormLayout(box);
             form->setVerticalSpacing(2);
-            contentLayout->addLayout(form);
-            this->addSettings(content, form, feature.settings);
+            this->addSettings(box, form, manifest.settings);
+            contentLayout->addWidget(box);
         }
-
-        const std::string id = feature.id;
-        if (hostReadOnly)
-        {
-            // (a switch that can't change still lets its own settings change)
-            box->setEnabled(false);
-            this->fields.push_back({id, [box](const GameMods::Setting& value) { box->setChecked(value.on); },
-                                    [this, id]() { return this->values[id]; }});
-        }
-        else
-        {
-            this->fields.push_back({id, [box](const GameMods::Setting& value) { box->setChecked(value.on); },
-                                    [box]() {
-                                        GameMods::Setting value;
-                                        value.on = box->isChecked();
-                                        return value;
-                                    }});
-        }
+        contentLayout->addStretch(1);
     }
-
-    // the package's own settings
-    if (!manifest.settings.empty())
+    else
     {
-        QGroupBox* box = new QGroupBox("Settings", content);
-        QFormLayout* form = new QFormLayout(box);
-        form->setVerticalSpacing(2);
-        this->addSettings(box, form, manifest.settings);
-        contentLayout->addWidget(box);
+        // a tab per section, with its features and the package's settings in it, in its order
+        QTabWidget* tabs = new QTabWidget(this);
+        for (const GameMods::SectionInfo& section : manifest.sections)
+        {
+            QWidget* page;
+            QVBoxLayout* pageLayout;
+            const int index = tabs->addTab(newPage(page, pageLayout), qstring(section.name));
+            tabs->setTabToolTip(index, tooltip_of(section.description));
+            QFormLayout* form = nullptr; // (the package's settings next to each other share one)
+            for (const std::string& id : section.items)
+            {
+                auto feature = std::find_if(manifest.features.begin(), manifest.features.end(),
+                                            [&](const GameMods::FeatureInfo& f) { return f.id == id; });
+                if (feature != manifest.features.end())
+                {
+                    this->addFeature(page, pageLayout, *feature);
+                    form = nullptr;
+                    continue;
+                }
+                auto setting = std::find_if(manifest.settings.begin(), manifest.settings.end(),
+                                            [&](const GameMods::SettingInfo& s) { return s.id == id; });
+                if (setting != manifest.settings.end())
+                {
+                    if (form == nullptr)
+                    {
+                        form = new QFormLayout();
+                        form->setVerticalSpacing(2);
+                        pageLayout->addLayout(form);
+                    }
+                    this->addSettings(page, form, {*setting});
+                }
+            }
+            pageLayout->addStretch(1);
+        }
+        layout->addWidget(tabs);
+        // (wide enough for every tab's name)
+        const int width = tabs->tabBar()->sizeHint().width() + 2 * layout->contentsMargins().left() + 8;
+        if (width > this->width())
+        {
+            this->resize(width, this->height());
+        }
     }
-    contentLayout->addStretch(1);
-    scrollArea->setWidget(content);
-    layout->addWidget(scrollArea);
 
     QDialogButtonBox* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel |
                                                      QDialogButtonBox::RestoreDefaults, this);
@@ -162,7 +190,7 @@ GameModsDialog::GameModsDialog(QWidget* parent, const GameMods::Manifest& manife
     });
     if (checkForUpdates)
     {
-        QPushButton* check = buttons->addButton("Check for updates", QDialogButtonBox::ActionRole);
+        QPushButton* check = buttons->addButton("Check for Updates",QDialogButtonBox::ActionRole);
         check->setToolTip("Checks for a new release of the Game Mods (and asks before installing it).");
         connect(check, &QPushButton::clicked, this, [checkForUpdates]() { checkForUpdates(); });
     }
@@ -190,6 +218,40 @@ void GameModsDialog::showValues(const std::map<std::string, GameMods::Setting>& 
         {
             field.set(it->second);
         }
+    }
+}
+
+void GameModsDialog::addFeature(QWidget* parent, QVBoxLayout* layout, const GameMods::FeatureInfo& feature)
+{
+    // a line for the feature (its switch, its description as the tooltip), its settings indented under it
+    QCheckBox* box = new QCheckBox(qstring(feature.name), parent);
+    box->setToolTip(tooltip_of(feature.description));
+    layout->addWidget(box);
+    if (!feature.settings.empty())
+    {
+        QFormLayout* form = new QFormLayout();
+        form->setContentsMargins(24, 0, 0, 4);
+        form->setVerticalSpacing(2);
+        layout->addLayout(form);
+        this->addSettings(parent, form, feature.settings);
+    }
+
+    const std::string id = feature.id;
+    if (this->hostReadOnly)
+    {
+        // (a switch that can't change still lets its own settings change)
+        box->setEnabled(false);
+        this->fields.push_back({id, [box](const GameMods::Setting& value) { box->setChecked(value.on); },
+                                [this, id]() { return this->values[id]; }});
+    }
+    else
+    {
+        this->fields.push_back({id, [box](const GameMods::Setting& value) { box->setChecked(value.on); },
+                                [box]() {
+                                    GameMods::Setting value;
+                                    value.on = box->isChecked();
+                                    return value;
+                                }});
     }
 }
 
@@ -287,17 +349,30 @@ void GameModsDialog::addSettings(QWidget* parent, QFormLayout* form, const std::
         }
         else if (info.type == "choices")
         {
-            // a short scrolling list of check boxes (these lists can be long: every mini-game)
+            // a short scrolling list of check boxes (these lists can be long: every mini-game), with the options'
+            // headings (in bold) where they change
             QListWidget* list = new QListWidget(parent);
             std::vector<std::pair<std::string, QListWidgetItem*>> items;
-            for (const std::string& option : info.options)
+            std::string heading;
+            for (size_t i = 0; i < info.options.size(); i++)
             {
+                const std::string& option = info.options[i];
+                if (i < info.headings.size() && info.headings[i] != heading)
+                {
+                    heading = info.headings[i];
+                    QListWidgetItem* item = new QListWidgetItem(qstring(heading), list);
+                    item->setFlags(Qt::ItemIsEnabled);
+                    QFont font = item->font();
+                    font.setBold(true);
+                    item->setFont(font);
+                }
                 QListWidgetItem* item = new QListWidgetItem(qstring(option), list);
                 item->setFlags(item->flags() | Qt::ItemIsUserCheckable);
                 item->setCheckState(Qt::Unchecked);
                 items.push_back({option, item});
             }
-            const int rows = std::min<int>(6, std::max<int>(1, static_cast<int>(info.options.size())));
+            // (all of a short list's rows; a long one scrolls)
+            const int rows = list->count() <= 10 ? std::max(1, list->count()) : (heading.empty() ? 6 : 10);
             list->setFixedHeight(list->sizeHintForRow(0) * rows + 2 * list->frameWidth() + 2);
             widget = list;
             this->fields.push_back({id,
@@ -327,11 +402,7 @@ void GameModsDialog::addSettings(QWidget* parent, QFormLayout* form, const std::
             continue;
         }
 
-        QString name = qstring(info.name);
-        if (!info.host)
-        {
-            name += " (yours)";
-        }
+        const QString name = qstring(info.name);
         std::string help = info.description;
         if (!info.host)
         {
@@ -342,6 +413,13 @@ void GameModsDialog::addSettings(QWidget* parent, QFormLayout* form, const std::
         if (this->hostReadOnly && info.host)
         {
             widget->setEnabled(false);
+        }
+        if (info.type == "toggle")
+        {
+            // (a check box with its name, as a feature's)
+            static_cast<QCheckBox*>(widget)->setText(name);
+            form->addRow(widget);
+            continue;
         }
         QLabel* label = new QLabel(name, parent);
         label->setToolTip(tooltip);

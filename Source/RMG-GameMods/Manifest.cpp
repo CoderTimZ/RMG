@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <set>
 #include <stdexcept>
 
@@ -175,6 +176,10 @@ GameMods::SettingInfo readSetting(lua_State* L, int index, const std::string& wh
     s.host = t.flag("host", true);
     if (s.type == "group")
     {
+        // (an id only places it in a section)
+        s.id = t.text("id");
+        if (!s.id.empty())
+            checkId(s.id, where, ids);
         t.list("settings", [&](int i, const std::string& w) { s.settings.push_back(readSetting(L, i, w, ids)); });
         return s;
     }
@@ -185,16 +190,32 @@ GameMods::SettingInfo readSetting(lua_State* L, int index, const std::string& wh
     if (s.type == "choice" || s.type == "choices")
     {
         // (an option is kept with the others in one line of mupen64plus.cfg, separated by ;)
-        t.list("options", [&](int i, const std::string& w) {
+        auto addOption = [&](int i, const std::string& w, const std::string& heading) {
             std::string option = textAt(L, i, w);
             if (option.empty() || option.find_first_of(";\n") != std::string::npos)
                 throw Error(w + ": empty, or has a ; or a line break");
             if (std::find(s.options.begin(), s.options.end(), option) != s.options.end())
                 throw Error(w + ": \"" + option + "\" is there twice");
             s.options.push_back(option);
+            s.headings.push_back(heading);
+        };
+        t.list("options", [&](int i, const std::string& w) {
+            if (lua_type(L, i) != LUA_TTABLE)
+            {
+                addOption(i, w, "");
+                return;
+            }
+            // options under a heading (a choices setting's)
+            if (s.type != "choices")
+                throw Error(w + ": not a text (only a choices setting's options can be under headings)");
+            Table h = tableAt(L, i, w);
+            const std::string heading = h.text("name", true);
+            h.list("options", [&](int j, const std::string& hw) { addOption(j, hw, heading); });
         });
         if (s.options.empty())
             throw Error(where + ".options: missing (a list of texts)");
+        if (s.type == "choice")
+            s.headings.clear();
     }
     int type = t.get("default");
     std::string w = where + ".default";
@@ -324,6 +345,36 @@ bool ReadManifest(const std::string& text, Manifest& manifest, std::string& erro
             if (server == settings.end() || server->second.type != "text")
                 throw Error("manifest.server: " + manifest.server + " isn't one of its text settings");
         }
+        // the sections: every feature and package setting in one of them
+        std::set<std::string> unplaced;
+        for (const FeatureInfo& f : manifest.features)
+            unplaced.insert(f.id);
+        bool groupWithoutId = false;
+        for (const SettingInfo& s : manifest.settings)
+        {
+            if (s.id.empty())
+                groupWithoutId = true;
+            else
+                unplaced.insert(s.id);
+        }
+        m.list("sections", [&](int i, const std::string& w) {
+            Table s = tableAt(L, i, w);
+            SectionInfo section;
+            section.name = s.text("name", true);
+            section.description = s.text("description");
+            s.list("items", [&](int j, const std::string& iw) {
+                const std::string id = textAt(L, j, iw);
+                if (unplaced.erase(id) == 0)
+                    throw Error(iw + ": \"" + id + "\" isn't a feature or one of the package's settings, or is " +
+                                "in a section already");
+                section.items.push_back(id);
+            });
+            manifest.sections.push_back(section);
+        });
+        if (!manifest.sections.empty() && groupWithoutId)
+            throw Error("manifest.settings: a group needs an id to be placed in a section");
+        if (!manifest.sections.empty() && !unplaced.empty())
+            throw Error("manifest.sections: \"" + *unplaced.begin() + "\" isn't in a section");
     }
     catch (const Error& e)
     {
@@ -616,9 +667,20 @@ bool GameOfPackage(const Package& package, const std::map<std::string, Setting>&
             game.featuresOff.insert(f.id);
     }
     game.package = manifest.name;
+    // (a feature's address only while the feature is on)
+    std::function<bool(const std::vector<SettingInfo>&)> hasServer = [&](const std::vector<SettingInfo>& settings) {
+        return std::any_of(settings.begin(), settings.end(), [&](const SettingInfo& s) {
+            return s.id == manifest.server || hasServer(s.settings);
+        });
+    };
     game.server.clear();
-    if (!manifest.server.empty())
+    if (!manifest.server.empty() &&
+        std::none_of(manifest.features.begin(), manifest.features.end(), [&](const FeatureInfo& f) {
+            return game.featuresOff.count(f.id) && hasServer(f.settings);
+        }))
+    {
         game.server = game.config[manifest.server].text;
+    }
     game.modules = package.modules;
     game.assets  = package.assets;
     game.packages = package.packages;

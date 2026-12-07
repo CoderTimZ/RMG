@@ -2306,6 +2306,71 @@ void testManifestServer()
     package.manifest = base + "}";
     CHECK(GameOfPackage(package, {}, game, error));
     CHECK(game.server.empty());
+    // a feature's address: only while the feature is on
+    package.settings.clear();
+    package.manifest = "return {api = 1, name = 'S', games = {{name = 'X'}}, features = {{id = 'connect', settings = {"
+                       "{id = 'url', type = 'text', default = 'ws://a/'}}}}, server = 'url'}";
+    CHECK(GameOfPackage(package, {}, game, error));
+    CHECK(game.server.empty());
+    Setting on;
+    on.type = Setting::Type::Bool;
+    on.on = true;
+    package.settings["connect"] = on;
+    CHECK(GameOfPackage(package, {}, game, error));
+    CHECK_EQ(game.server, std::string("ws://a/"));
+}
+
+void testManifestSections()
+{
+    section("manifest: sections and option headings");
+    const std::string head = "return {api = 2, name = 'S', games = {{name = 'X'}}, features = {{id = 'a'}, {id = 'b', "
+                             "settings = {{id = 'b1', type = 'toggle'}}}}, settings = {{id = 'url', type = 'text'}, "
+                             "{id = 'teams', type = 'group', name = 'Teams', settings = {{id = 't1', type = 'toggle'}}}}";
+    Manifest m;
+    std::string error;
+    CHECK(ReadManifest(head + ", sections = {{name = 'One', description = 'd', items = {'url', 'b'}}, "
+                              "{name = 'Two', items = {'teams', 'a'}}}}", m, error));
+    CHECK_EQ(error, std::string());
+    CHECK_EQ(m.sections.size(), 2u);
+    CHECK_EQ(m.sections[0].name, std::string("One"));
+    CHECK_EQ(m.sections[0].description, std::string("d"));
+    CHECK(m.sections[0].items == (std::vector<std::string>{"url", "b"}));
+    CHECK(m.sections[1].items == (std::vector<std::string>{"teams", "a"}));
+    // (a group's id is only its place: it has no value)
+    Game game;
+    DefaultConfig(m, game);
+    CHECK(game.config.count("teams") == 0 && game.config.count("t1") == 1);
+    // without sections: as before
+    CHECK(ReadManifest(head + "}", m, error) && m.sections.empty());
+    // each feature and package setting in one section, and only those
+    CHECK(contains(manifestError(head + ", sections = {{name = 'One', items = {'url', 'b', 'teams'}}}}"),
+                   "\"a\" isn't in a section"));
+    CHECK(contains(manifestError(head + ", sections = {{name = 'One', items = {'url', 'b', 'teams', 'a', 'a'}}}}"),
+                   "in a section already"));
+    CHECK(contains(manifestError(head + ", sections = {{name = 'One', items = {'url', 'b', 'teams', 'a', 'b1'}}}}"),
+                   "isn't a feature or one of the package's settings"));
+    CHECK(contains(manifestError(head + ", sections = {{items = {'url', 'b', 'teams', 'a'}}}}"), ".name"));
+    // a group without an id can't be placed (but is fine without sections)
+    const std::string noId = "return {api = 2, name = 'S', games = {{name = 'X'}}, settings = {{type = 'group', "
+                             "settings = {{id = 't1', type = 'toggle'}}}}";
+    CHECK(ReadManifest(noId + "}", m, error));
+    CHECK(contains(manifestError(noId + ", sections = {{name = 'One', items = {}}}}"), "needs an id"));
+
+    // a choices setting's options under headings: one list of options, each with its heading
+    CHECK(ReadManifest("return {api = 2, name = 'S', games = {{name = 'X'}}, settings = {{id = 'c', type = 'choices', "
+                       "options = {'z', {name = 'H1', options = {'a', 'b'}}, {name = 'H2', options = {'c'}}}, "
+                       "default = {'c', 'z'}}}}",
+                       m, error));
+    CHECK_EQ(error, std::string());
+    CHECK(m.settings[0].options == (std::vector<std::string>{"z", "a", "b", "c"}));
+    CHECK(m.settings[0].headings == (std::vector<std::string>{"", "H1", "H1", "H2"}));
+    CHECK(m.settings[0].value.list == (std::vector<std::string>{"c", "z"}));
+    CHECK(contains(manifestError("return {api = 2, name = 'S', games = {{name = 'X'}}, settings = {{id = 'c', "
+                                 "type = 'choices', options = {{name = 'H1', options = {'a'}}, {name = 'H2', options = {'a'}}}}}}"),
+                   "there twice"));
+    CHECK(contains(manifestError("return {api = 2, name = 'S', games = {{name = 'X'}}, settings = {{id = 'c', "
+                                 "type = 'choice', options = {{name = 'H1', options = {'a'}}}}}}"),
+                   "only a choices setting's options"));
 }
 
 void testManifest()
@@ -2397,6 +2462,13 @@ return {
     DefaultConfig(m, game);
     CHECK(game.features == std::vector<std::string>{"percentages"});
     CHECK_EQ(m.features.size(), 5u);
+    // (every package's manifest reads: each feature and setting in one of its sections, if it has any)
+    for (const auto& entry : std::filesystem::directory_iterator(GAME_MODS_DATA))
+    {
+        const std::filesystem::path path = entry.path() / "manifest.lua";
+        if (std::filesystem::exists(path) && !ReadManifest(readText(path), m, error))
+            CHECK_EQ(entry.path().filename().string() + ": " + error, std::string());
+    }
 }
 
 const char* const ASSETS_MODULE = R"(
@@ -3111,6 +3183,7 @@ int main()
     testMarioGolf();
     testManifest();
     testManifestServer();
+    testManifestSections();
     testAssets();
     testStateMerge();
     testPackage();

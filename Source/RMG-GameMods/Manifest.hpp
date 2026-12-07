@@ -18,12 +18,18 @@
  *     requires = {"Mario Party"},               -- Packages whose modules these scripts require (optional)
  *     features = {                              -- In order: their hooks run in this order where two share an address
  *       {id = "auto_swing",                     -- Its module (auto_swing.lua), and its config.<id> (on or off)
- *        name = "Auto swing", description = "...", on = false, -- (on: whether it's on by default)
+ *        name = "Auto Swing", description = "...", on = false, -- (on: whether it's on by default)
  *        settings = {...}},                     -- Its own settings (optional)
  *     },
  *     settings = {...},                         -- The package's settings that aren't a feature's (optional)
  *     server = "bingo_url",                     -- The text setting with the address of the server the scripts talk
- *                                               -- to (a WebSocket URL, ws:// or wss://; see server.send; optional)
+ *                                               -- to (a WebSocket URL, ws:// or wss://; see server.send; optional;
+ *                                               -- a feature's setting: only while the feature is on)
+ *     sections = {                              -- How the settings window shows them: a tab each (optional; without
+ *                                               -- sections, the features in order, then the package's settings)
+ *       {name = "Mini-games", description = "...", -- (description: optional)
+ *        items = {"auto_swing", "bingo_url"}},  -- Ids of features and of the package's settings (a group needs an id
+ *     },                                        -- to be placed), in the order shown. Each is in one section.
  *   }
  *
  * A setting: {id = "ratio", name = "...", description = "...", type = ..., default = ..., host = true}, where id is
@@ -32,8 +38,9 @@
  *   "number"  (min, max, and optionally step, and integer = true for a whole number)
  *   "text"
  *   "choice"  (one of options = {"a", "b", ...}: the text)
- *   "choices" (several of options: a list of texts)
- *   "group"   (settings = {...} shown together, with a name; no value of its own)
+ *   "choices" (several of options: a list of texts; options can also be under headings:
+ *              options = {{name = "4-player", options = {"a", "b"}}, {name = "1 vs 3", options = {...}}})
+ *   "group"   (settings = {...} shown together, with a name; no value of its own; an id only to place it in a section)
  * host (true by default): in netplay, everyone gets the host's value (it changes the game); false: each player's own
  * (like whether to save a state before each turn). The server's address is the host's, like what depends on it.
  *
@@ -68,7 +75,14 @@ struct SettingInfo
     Setting value;    // The default (see Setting: Bool, Integer, Number, Text or List)
     double min = 0, max = 0, step = 0;
     std::vector<std::string> options;
+    std::vector<std::string> headings; // (a choices setting's) each option's heading (empty: none)
     std::vector<SettingInfo> settings; // (a group's)
+};
+
+struct SectionInfo
+{
+    std::string name, description;
+    std::vector<std::string> items; // Ids of features and of the package's settings
 };
 
 struct FeatureInfo
@@ -92,6 +106,7 @@ struct Manifest
     std::vector<FeatureInfo> features;
     std::vector<SettingInfo> settings;
     std::string server; // The id of the text setting with the server's address (empty: none)
+    std::vector<SectionInfo> sections;
 };
 
 // Reads a manifest.lua; false, with why, if it isn't one

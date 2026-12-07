@@ -21,13 +21,15 @@
 #include <vector>
 
 class QFormLayout;
+class QVBoxLayout;
 
 namespace UserInterface
 {
 namespace Dialog
 {
 // A game's Game Mods (RMG-Core/GameMods.hpp): a line per feature with its switch, its settings indented under it,
-// then the package's own settings, all from the package's manifest; the help texts are tooltips
+// then the package's own settings (or all of them on a tab per section of the manifest), all from the package's
+// manifest; the help texts are tooltips
 class GameModsDialog : public QDialog
 {
     Q_OBJECT
@@ -56,6 +58,7 @@ class GameModsDialog : public QDialog
     std::vector<Field> fields;
     std::map<std::string, GameMods::Setting> values;
 
+    void addFeature(QWidget* parent, QVBoxLayout* layout, const GameMods::FeatureInfo& feature);
     void addSettings(QWidget* parent, QFormLayout* layout, const std::vector<GameMods::SettingInfo>& settings);
     void showValues(const std::map<std::string, GameMods::Setting>& values);
 };
