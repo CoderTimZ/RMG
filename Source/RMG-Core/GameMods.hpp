@@ -47,6 +47,10 @@ bool CoreCheckGameModsPackage(const std::vector<uint8_t>& package, std::string& 
 std::filesystem::path CoreGetDownloadedGameModsDirectory(void);
 std::string CoreGetDownloadedGameModsVersion(void);
 
+// whether the user's own Game Mods folder (GameMods in the user data folder, when it isn't the install's) has a package,
+// which RMG uses before a downloaded one
+bool CoreHasOwnGameMods(void);
+
 // installs the Game Mods of a release (its N64-Game-Mods.zip) as the downloaded ones: unpacked next to them, checked
 // (mods.json, the API), then swapped in whole; false, with why, if it can't (the installed ones stay then). version: the
 // release's

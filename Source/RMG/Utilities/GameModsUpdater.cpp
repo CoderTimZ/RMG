@@ -36,7 +36,9 @@ GameModsUpdater::GameModsUpdater(QWidget* parent) : QObject(parent), parent(pare
 
 void GameModsUpdater::Check(bool silent, bool force)
 {
-    if (this->busy || (!force && !CoreSettingsGetBoolValue(SettingsID::GUI_CheckForGameModsUpdates)))
+    // (not on its own while the user has their own mods, as a copy of the mods' repository: RMG uses them first)
+    if (this->busy || (!force && (!CoreSettingsGetBoolValue(SettingsID::GUI_CheckForGameModsUpdates) ||
+                                  CoreHasOwnGameMods())))
     {
         return;
     }

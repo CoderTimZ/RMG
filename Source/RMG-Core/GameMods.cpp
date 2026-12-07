@@ -1049,6 +1049,24 @@ CORE_EXPORT std::string CoreGetDownloadedGameModsVersion(void)
     return GameMods::ReadModsInfo(folder, info, error) ? info.version : std::string();
 }
 
+CORE_EXPORT bool CoreHasOwnGameMods(void)
+{
+    const std::filesystem::path folder = CoreGetUserDataDirectory() / "GameMods";
+    std::error_code error;
+    if (std::filesystem::equivalent(folder, CoreGetSharedDataDirectory() / "GameMods", error))
+    {
+        return false;
+    }
+    for (const auto& entry : std::filesystem::directory_iterator(folder, error))
+    {
+        if (entry.is_directory(error) && std::filesystem::is_regular_file(entry.path() / "manifest.lua", error))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
 CORE_EXPORT bool CoreInstallGameModsZip(const std::filesystem::path& zip, std::string& version, std::string& error)
 {
     const std::filesystem::path target = CoreGetDownloadedGameModsDirectory();
