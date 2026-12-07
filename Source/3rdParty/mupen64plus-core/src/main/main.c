@@ -1097,9 +1097,11 @@ void new_frame(void)
     }
 }
 
-/* milliseconds the speed limiter waits longer than it would, once (the new
- * netplay holds back a machine that runs ahead of the others this way) */
-static unsigned int l_SpeedLimiterHoldBack = 0;
+/* frames the game waits longer than it would, once (the new netplay holds
+ * back a machine that runs ahead of the others this way, a 32nd of a frame
+ * at a time); with the speed limiter on, it waits that much longer,
+ * and with it off, it sleeps that long (as long as its frames take) */
+static double l_SpeedLimiterHoldBack = 0.0;
 
 static void apply_speed_limiter(void)
 {
@@ -1127,9 +1129,28 @@ static void apply_speed_limiter(void)
         ++totalVIs;
     }
 
-    /* moving the start later makes every frame from now on wait that much longer */
-    StartFPSTime += l_SpeedLimiterHoldBack;
-    l_SpeedLimiterHoldBack = 0;
+    /* moving the start later makes every frame from now on wait that much
+     * longer (in whole milliseconds; the rest waits for the next frame) */
+    {
+        static uint64_t lastCounter = 0;
+        static double owedMs = 0.0;
+        uint64_t counter = SDL_GetPerformanceCounter();
+        double frameMs = l_MainSpeedLimit ? AdjustedLimit
+                       : lastCounter != 0 ? (double)(counter - lastCounter) * 1000.0 / (double)SDL_GetPerformanceFrequency()
+                       : 0.0;
+        lastCounter = counter;
+        owedMs += l_SpeedLimiterHoldBack * frameMs;
+        l_SpeedLimiterHoldBack = 0.0;
+        if (owedMs >= 1.0)
+        {
+            unsigned int ms = (unsigned int)owedMs;
+            owedMs -= ms;
+            if (l_MainSpeedLimit)
+                StartFPSTime += ms;
+            else
+                SDL_Delay(ms);
+        }
+    }
 
     lastSpeedFactor = l_SpeedFactor;
 
@@ -1244,7 +1265,7 @@ void new_vi(void)
     if (netplay_new_active())
         netplay_flags = netplay_new_frame_end();
     if (netplay_flags & M64P_NETPLAY_NEW_SLOW_DOWN)
-        l_SpeedLimiterHoldBack += 1;
+        l_SpeedLimiterHoldBack += 1.0 / 32.0;
     if (!(netplay_flags & M64P_NETPLAY_NEW_SKIP_LIMITER))
         apply_speed_limiter();
 

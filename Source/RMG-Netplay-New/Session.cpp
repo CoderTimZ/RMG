@@ -77,9 +77,6 @@ enum MessageType : uint8_t
     // authority to put into the next frame it writes (an authority that just
     // handed the stream over sends it back to the host, which passes it on)
     MsgEvent,
-    // guest -> host: u32 how long the guest's frames take to emulate (the 90th
-    // percentile of recent frames) in microseconds, for the automatic lag
-    MsgBusy,
     // any -> host -> authority: u8 stream, u32 number; a Game Mods
     // message, for the stream's authority to put into the next frame it
     // writes (an authority that just handed the stream over sends it back,
@@ -280,6 +277,23 @@ uint64_t now_ms(void)
 {
     return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+
+uint64_t now_us(void)
+{
+    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+
+// a margin (in frames) as sent: 1/64 frames, offset to fit in 16 bits
+uint16_t encode_margin(double margin)
+{
+    return static_cast<uint16_t>(std::clamp(std::round(margin * 64.0) + 32768.0, 0.0, 65535.0));
+}
+
+double decode_margin(uint16_t value)
+{
+    return (static_cast<double>(value) - 32768.0) / 64.0;
 }
 
 std::vector<int> ports_of(uint8_t mask)
@@ -730,60 +744,97 @@ void Session::SetLag(uint8_t player, uint8_t lag)
 void Session::AdjustLagLocked(void)
 {
     // The host sets every player's lag (their input delay in Lockstep and
-    // Rollback) from what it measures, about once a second, so nobody has to:
+    // Rollback) about once a second, from how early each player's input
+    // actually reaches each other player (see MeasureMarginLocked), so it
+    // doesn't depend on the ping, the frame rate or the speed limiter.
     //
-    // - A player's frames have to reach every other player with controllers
-    //   before those players need them. Guests reach each other through the
-    //   host, so a path's delay is half the round trip on each leg it takes.
-    // - Each leg's round trip variation (ENet's mean deviation) is added, so
-    //   a jittery connection gets the frames it needs before they're late.
-    // - A receiver doesn't need a frame's input the moment the frame starts
-    //   being late: it emulates a frame in less than a frame's time and the
-    //   speed limiter sleeps the rest, so a short wait only takes the place
-    //   of some of that sleep. Half of that spare time (going by its slower
-    //   frames) is counted as delay it can absorb, so on a LAN the lag is 0.
-    //   Until a receiver has played a while, a quarter of a frame is assumed.
-    // - Frames last as long as the game's VIs at full speed: 1/60 s, or 1/50 s
-    //   for PAL. (Not the measured rate: a game slowed down by waiting would
-    //   look like it had more spare time, and lower its own lag.)
+    // Between two players A and B, A's margin for B's input plus B's margin
+    // for A's input (both without the lag) is minus the round trip between
+    // them in frames: running ahead of the other moves one margin down by as
+    // much as it moves the other up, and a connection slower one way than
+    // the other only shifts where they meet.
     //
-    // While no game runs the lag goes straight to what's needed. During a
-    // game it moves one frame at a time: up at once when the network gets
-    // slower, down only after a few checks in a row say it can, so it
+    // - Lockstep: one lag for everyone. Input that arrives while a machine
+    //   would have been idle anyway, waiting for its next frame, costs it
+    //   nothing, so each pair needs half its round trip minus both machines'
+    //   idle part of a frame (see SampleFrameLocked); the lag is what the
+    //   pair that needs the most needs. (Without the speed limiter there's
+    //   no idle time.)
+    // - Rollback: every player's base lag is half the largest round trip
+    //   between two players, less as many frames of the others' input as
+    //   their machine can guess, which is as many as it can re-run in a
+    //   frame's spare time: a faster machine gets a lower lag.
+    //
+    // The lag goes up at once when the network gets slower, and down one
+    // frame at a time, only after a few checks in a row say it can, so it
     // doesn't flap. Each step costs a repeated or skipped input frame.
 
-    // one-way delay in milliseconds between two players, with a margin for jitter
-    auto delay = [this](const PlayerInfo& a, const PlayerInfo& b) -> double {
-        auto leg = [this](const PlayerInfo& guest) {
-            auto it = this->lagStates.find(guest.id);
-            double jitter = it != this->lagStates.end() ? it->second.jitter : 0.0;
-            return guest.ping / 2.0 + jitter;
-        };
-        double ms = 0.0;
-        if (a.id != HostPlayer)
+    auto hideOf = [this](uint8_t id) -> uint8_t {
+        if (id == this->info.myId)
         {
-            ms += leg(a);
+            return this->hide;
         }
-        if (b.id != HostPlayer)
+        auto it = this->syncReports.find(id);
+        return it != this->syncReports.end() ? it->second.hide : 0;
+    };
+    auto idleOf = [this](uint8_t id) -> double {
+        if (id == this->info.myId)
         {
-            ms += leg(b);
+            return this->idle;
         }
-        return ms;
+        auto it = this->syncReports.find(id);
+        return it != this->syncReports.end() ? it->second.idle : 0.0;
+    };
+    // a player's margin for another's input, if it's been measured
+    auto marginOf = [this](uint8_t of, uint8_t player, double* margin) {
+        if (of == this->info.myId)
+        {
+            auto it = this->margins.find(player);
+            if (it == this->margins.end() || it->second.samples < MarginSamples)
+            {
+                return false;
+            }
+            *margin = it->second.value;
+            return true;
+        }
+        auto it = this->syncReports.find(of);
+        if (it == this->syncReports.end())
+        {
+            return false;
+        }
+        auto m = it->second.margins.find(player);
+        if (m == it->second.margins.end())
+        {
+            return false;
+        }
+        *margin = m->second;
+        return true;
     };
 
-    double frameMs = this->frameUs / 1000.0;
-
-    // the delay a receiver absorbs in its spare time each frame
-    auto slack = [this, frameMs](const PlayerInfo& receiver) -> double {
-        auto it = this->lagStates.find(receiver.id);
-        if (it == this->lagStates.end() || it->second.busyUs < 0)
+    // the largest round trip between two players with controllers, in
+    // frames, and the lag the pair that needs the most needs in Lockstep
+    bool measured = false;
+    double roundTrip = 0.0;
+    double lockstepFrames = 0.0;
+    for (const PlayerInfo& a : this->info.players)
+    {
+        for (const PlayerInfo& b : this->info.players)
         {
-            return frameMs / 4.0;
+            double ab, ba;
+            if (a.id < b.id && a.ports != 0 && b.ports != 0 && marginOf(a.id, b.id, &ab) && marginOf(b.id, a.id, &ba))
+            {
+                double trip  = -(ab + ba);
+                double lock  = (trip - idleOf(a.id) - idleOf(b.id)) / 2.0;
+                roundTrip      = measured ? std::max(roundTrip, trip) : trip;
+                lockstepFrames = measured ? std::max(lockstepFrames, lock) : lock;
+                measured = true;
+            }
         }
-        return std::max(0.0, frameMs - it->second.busyUs / 1000.0) / 2.0;
-    };
-
-    this->lagStates[HostPlayer].busyUs = this->BusyLocked();
+    }
+    if (!measured || !this->gameRunning)
+    {
+        return;
+    }
 
     for (PlayerInfo& player : this->info.players)
     {
@@ -798,32 +849,13 @@ void Session::AdjustLagLocked(void)
             continue;
         }
 
-        // the receiver that needs the most time for this player's frames
-        double frames = 0.0;
-        for (const PlayerInfo& other : this->info.players)
-        {
-            if (other.id != player.id && other.ports != 0)
-            {
-                frames = std::max(frames, (delay(player, other) - slack(other)) / frameMs);
-            }
-        }
-        uint8_t needed = static_cast<uint8_t>(std::min(60.0, std::ceil(frames)));
-
-        // Rollback covers the first few frames of the delay by guessing
-        if (this->info.mode == Mode::Rollback)
-        {
-            needed = needed > RollbackHide ? static_cast<uint8_t>(needed - RollbackHide) : 0;
-        }
+        double frames = this->info.mode == Mode::Rollback ? roundTrip / 2.0 - hideOf(player.id) : lockstepFrames;
+        uint8_t needed = static_cast<uint8_t>(std::clamp(std::ceil(frames - 0.1), 0.0, 60.0));
 
         uint8_t lag = player.lag;
-        if (!this->gameRunning)
+        if (needed > lag)
         {
             lag = needed;
-            state.lowerChecks = 0;
-        }
-        else if (needed > lag)
-        {
-            lag++;
             state.lowerChecks = 0;
         }
         else if (needed < lag)
@@ -1593,12 +1625,6 @@ void Session::HandleHostMessage(PeerId peer, uint8_t type, PacketReader& reader,
         break;
     }
 
-    case MsgBusy:
-    {
-        uint32_t busyUs = reader.U32();
-        this->lagStates[playerId].busyUs = std::min<uint32_t>(busyUs, 1000000);
-        break;
-    }
 
     case MsgPause:
     {
@@ -2027,19 +2053,24 @@ void Session::HandleFrames(PeerId peer, PacketReader& reader)
             ack = std::max(ack, have);
         }
 
-        uint8_t frameCount = reader.U8();
-        for (uint8_t i = 0; i < frameCount; i++)
+        // sync reports: each machine's hide and margins (see MeasureMarginLocked)
+        uint8_t reportCount = reader.U8();
+        for (uint8_t i = 0; i < reportCount; i++)
         {
-            uint8_t player = reader.U8();
-            uint32_t frame = reader.U32();
-            if (player == this->info.myId)
+            uint8_t of = reader.U8();
+            SyncReport report;
+            report.hide = reader.U8();
+            report.idle = reader.U8() / 255.0;
+            uint8_t marginCount = reader.U8();
+            for (uint8_t j = 0; j < marginCount; j++)
             {
-                continue;
+                uint8_t player = reader.U8();
+                report.margins[player] = decode_margin(reader.U16());
             }
-            auto it = this->remoteFrames.find(player);
-            if (it == this->remoteFrames.end() || frame > it->second.frame)
+            // (a guest reports only for itself; nobody's report of this machine is news)
+            if (of != this->info.myId && (!this->info.isHost || of == sender))
             {
-                this->remoteFrames[player] = {frame, now_ms()};
+                this->syncReports[of] = std::move(report);
             }
         }
 
@@ -2321,7 +2352,6 @@ void Session::OnTick(void)
                 if (it != this->playerPeers.end())
                 {
                     player.ping = static_cast<uint16_t>(std::min<uint32_t>(this->transport.GetRoundTripTime(it->second), 0xFFFF));
-                    this->lagStates[player.id].jitter = this->transport.GetRoundTripTimeVariance(it->second);
                 }
             }
             this->AdjustLagLocked();
@@ -2367,19 +2397,6 @@ void Session::OnTick(void)
         else if (this->hostPeer != InvalidPeer && now - this->lastFramesSent[this->hostPeer] >= ResendIntervalMs)
         {
             this->SendFramesTo(this->hostPeer, HostPlayer);
-        }
-
-        // how long this machine's frames take, for the host's automatic lag
-        if (!this->info.isHost && this->hostPeer != InvalidPeer && now - this->lastBusySent >= 1000)
-        {
-            int64_t busy = this->BusyLocked();
-            if (busy >= 0)
-            {
-                PacketWriter message;
-                message.U8(MsgBusy).U32(static_cast<uint32_t>(busy));
-                this->transport.Send(this->hostPeer, Channel::Control, message.Data());
-            }
-            this->lastBusySent = now;
         }
     }
 
@@ -3082,8 +3099,13 @@ void Session::StartGameLocked(Mode mode, const uint8_t owners[4], const std::map
 {
     this->gameRunning    = true;
     this->gameNumber++;
+    this->margins.clear();
+    this->syncReports.clear();
+    this->frameSamples.clear();
     this->busySamples.clear();
-    this->busyNext = 0;
+    this->sampleNext     = 0;
+    this->lastFrameEndUs = 0;
+    this->waitedUs       = 0;
     this->info.playing   = true;
     this->info.mode      = mode;
     this->streams.clear();
@@ -3109,8 +3131,6 @@ void Session::StartGameLocked(Mode mode, const uint8_t owners[4], const std::map
     this->snapshots.clear();
     this->mismatch = -1;
     this->provisionalHashes.clear();
-    this->remoteFrames.clear();
-    this->lead = 0.0;
     this->info.rollback = RollbackStats();
     std::memset(this->portTable, 0, sizeof(this->portTable));
     this->messageSeq = 0;
@@ -3203,22 +3223,36 @@ std::vector<uint8_t> Session::BuildFramesLocked(uint8_t recipient)
     // their next frame while it fits (the first frame of each always does),
     // so one stream's long backlog doesn't keep the others out.
 
-    // the frame each player is at, as far as this machine knows (its own,
-    // and on the host everyone's), for Rollback's time sync
-    std::vector<std::pair<uint8_t, uint32_t>> frames;
-    if (this->lastSampled >= 0)
+    // sync reports (see MeasureMarginLocked): this machine's, and on the
+    // host everyone else's but the recipient's
+    std::vector<std::pair<uint8_t, SyncReport>> reports;
     {
-        frames.push_back({this->info.myId, static_cast<uint32_t>(this->lastSampled)});
+        SyncReport mine;
+        mine.hide = this->hide;
+        mine.idle = this->idle;
+        for (auto& [player, margin] : this->margins)
+        {
+            if (margin.samples >= MarginSamples)
+            {
+                mine.margins[player] = margin.value;
+            }
+        }
+        reports.push_back({this->info.myId, std::move(mine)});
     }
     if (this->info.isHost)
     {
-        for (auto& [player, remote] : this->remoteFrames)
+        for (auto& [player, report] : this->syncReports)
         {
             if (player != recipient)
             {
-                frames.push_back({player, remote.frame});
+                reports.push_back({player, report});
             }
         }
+    }
+    size_t reportsSize = 0;
+    for (auto& [player, report] : reports)
+    {
+        reportsSize += 4 + 3 * report.margins.size();
     }
 
     std::map<uint8_t, uint32_t>& recipientAcks = this->acks[recipient];
@@ -3245,8 +3279,8 @@ std::vector<uint8_t> Session::BuildFramesLocked(uint8_t recipient)
         }
     }
 
-    // the type, the stream count, the acknowledgements and the players' frames
-    size_t size = 2 + 1 + 5 * this->streams.size() + 1 + 5 * frames.size();
+    // the type, the stream count, the acknowledgements and the sync reports
+    size_t size = 2 + 1 + 5 * this->streams.size() + 1 + reportsSize;
     for (bool added = true; added;)
     {
         added = false;
@@ -3302,10 +3336,15 @@ std::vector<uint8_t> Session::BuildFramesLocked(uint8_t recipient)
         message.U8(player).U32(stream.count);
     }
 
-    message.U8(static_cast<uint8_t>(frames.size()));
-    for (auto& [player, frame] : frames)
+    message.U8(static_cast<uint8_t>(reports.size()));
+    for (auto& [player, report] : reports)
     {
-        message.U8(player).U32(frame);
+        message.U8(player).U8(report.hide).U8(static_cast<uint8_t>(std::lround(std::clamp(report.idle, 0.0, 1.0) * 255.0)));
+        message.U8(static_cast<uint8_t>(report.margins.size()));
+        for (auto& [of, margin] : report.margins)
+        {
+            message.U8(of).U16(encode_margin(margin));
+        }
     }
 
     return message.Data();
@@ -3358,17 +3397,95 @@ std::string Session::PlayerNameLocked(uint8_t id)
 // Authority
 //
 
-int64_t Session::BusyLocked(void)
+void Session::MeasureMarginLocked(Stream& stream, uint32_t frame, bool present, uint64_t waited)
 {
-    // the 90th percentile: the slower frames matter, a rare spike doesn't
-    if (this->busySamples.size() < 30)
+    // How early another player's input reached this machine, in frames: at
+    // the first read of each frame's input, how many of the frames after it
+    // were there already (half a frame more, for how far into the frame
+    // after them the newest one arrived), or, when it wasn't there yet, how
+    // many frames this machine guessed (Rollback), or how long it waited (in
+    // Lockstep, in frames of this machine's speed: a frame's duration when
+    // it doesn't wait). The input's lag is taken out: the margins are about
+    // the network and the machines alone, so changing the lag doesn't change
+    // them. AdjustLagLocked and AheadLocked go by them.
+    //
+    // Only frames read for the first time count: a re-run after a rollback
+    // reads old frames again.
+    if (static_cast<int64_t>(frame) <= stream.measured || stream.player == this->info.myId ||
+        !OwnersWrite(this->info.mode))
     {
-        return -1;
+        return;
     }
-    std::vector<uint32_t> sorted = this->busySamples;
-    size_t index = sorted.size() * 9 / 10;
-    std::nth_element(sorted.begin(), sorted.begin() + static_cast<std::ptrdiff_t>(index), sorted.end());
-    return sorted[index];
+    stream.measured = frame;
+
+    double margin;
+    if (present || stream.count <= frame)
+    {
+        // (negative when guessing)
+        margin = static_cast<double>(stream.count) - frame - 1 + 0.5;
+    }
+    else
+    {
+        if (this->frameSamples.size() < MarginSamples)
+        {
+            return;
+        }
+        std::vector<uint32_t> sorted = this->frameSamples;
+        std::nth_element(sorted.begin(), sorted.begin() + static_cast<std::ptrdiff_t>(sorted.size() / 2), sorted.end());
+        double frameUs = std::max<uint32_t>(sorted[sorted.size() / 2], 1);
+        margin = -static_cast<double>(waited) / frameUs;
+    }
+    margin -= this->LagLocked(stream);
+
+    // (an average of about the last 16 reads: quick enough for the time
+    // sync not to overshoot, see AheadLocked)
+    Margin& m = this->margins[stream.player];
+    m.value   = m.samples == 0 ? margin : m.value + (margin - m.value) / 16.0;
+    m.samples = std::min<uint32_t>(m.samples + 1, 1000000);
+}
+
+void Session::SampleFrameLocked(unsigned int busyUs)
+{
+    // How long this machine's frames last when it doesn't wait for input,
+    // and how long emulating them takes; the spare time in between is where
+    // it re-runs frames after a rollback without slowing down. How many
+    // frames fit is how many it guesses instead of using lag (up to
+    // RollbackHide). Medians of the last couple of seconds: a frame with a
+    // rollback in it takes longer, but most don't.
+    constexpr size_t Samples = 120;
+    uint64_t now = now_us();
+    if (this->lastFrameEndUs != 0)
+    {
+        uint64_t elapsed = now - this->lastFrameEndUs;
+        uint32_t frameUs = static_cast<uint32_t>(std::min<uint64_t>(elapsed > this->waitedUs ? elapsed - this->waitedUs : 0, 1000000));
+        busyUs = std::min<unsigned int>(busyUs, 1000000);
+        if (this->frameSamples.size() < Samples)
+        {
+            this->frameSamples.push_back(frameUs);
+            this->busySamples.push_back(busyUs);
+        }
+        else
+        {
+            this->frameSamples[this->sampleNext] = frameUs;
+            this->busySamples[this->sampleNext]  = busyUs;
+            this->sampleNext = (this->sampleNext + 1) % Samples;
+        }
+    }
+    this->lastFrameEndUs = now;
+    this->waitedUs       = 0;
+
+    if (this->frameSamples.size() >= MarginSamples)
+    {
+        auto median = [](std::vector<uint32_t> values) {
+            std::nth_element(values.begin(), values.begin() + static_cast<std::ptrdiff_t>(values.size() / 2), values.end());
+            return static_cast<double>(values[values.size() / 2]);
+        };
+        double frameUs = median(this->frameSamples);
+        double busy    = std::max(median(this->busySamples), 1.0);
+        double fit     = std::floor((frameUs - busy) / busy);
+        this->hide     = static_cast<uint8_t>(std::clamp(fit, 0.0, static_cast<double>(RollbackHide)));
+        this->idle     = std::clamp((frameUs - busy) / std::max(frameUs, 1.0), 0.0, 1.0);
+    }
 }
 
 uint32_t Session::LagLocked(const Stream& stream)
@@ -4313,6 +4430,11 @@ Session::Stream::Used* Session::FetchLocked(std::unique_lock<std::mutex>& lock, 
     uint64_t waitStart = now_ms();
     bool noticed = false;
 
+    // (for the margin, see MeasureMarginLocked)
+    const bool present = stream.count > frame;
+    const uint64_t waitStartUs = now_us();
+    bool pausedMeanwhile = false;
+
     // Rollback guesses instead, as long as it can go back far enough
     while (sameGame() && stream.count <= frame && !this->CanGuessLocked(frame))
     {
@@ -4322,6 +4444,7 @@ Session::Stream::Used* Session::FetchLocked(std::unique_lock<std::mutex>& lock, 
         if (this->info.paused)
         {
             waitStart = now_ms();
+            pausedMeanwhile = true;
         }
 
         if (!noticed && sameGame() && now_ms() - waitStart >= WaitingNoticeMs && stream.count <= frame)
@@ -4338,6 +4461,13 @@ Session::Stream::Used* Session::FetchLocked(std::unique_lock<std::mutex>& lock, 
     {
         *ended = true;
         return nullptr;
+    }
+
+    const uint64_t waited = now_us() - waitStartUs;
+    this->waitedUs += waited;
+    if (!pausedMeanwhile)
+    {
+        this->MeasureMarginLocked(stream, frame, present, waited);
     }
 
     if (stream.count <= frame)
@@ -4362,27 +4492,19 @@ int Session::FrameEnd(unsigned int frame, unsigned int busyUs, unsigned int fram
         return (this->ended || !this->gameRunning) ? -1 : 0;
     }
 
-    if (frameUs >= 10000 && frameUs <= 50000)
-    {
-        this->frameUs = frameUs;
-    }
+    // (the frame's duration at full speed doesn't matter: everything is in frames)
+    (void)frameUs;
+    this->SampleFrameLocked(busyUs);
 
-    // about two seconds of frames, for the automatic lag
-    constexpr size_t BusySamples = 120;
-    if (this->busySamples.size() < BusySamples)
+    // a paused game waits here, at the end of a frame (which doesn't make
+    // the frame after it look slow)
+    if (this->info.paused)
     {
-        this->busySamples.push_back(busyUs);
-    }
-    else
-    {
-        this->busySamples[this->busyNext] = busyUs;
-        this->busyNext = (this->busyNext + 1) % BusySamples;
-    }
-
-    // a paused game waits here, at the end of a frame
-    while (this->info.paused && !this->ended && this->gameRunning)
-    {
-        this->condition.wait_for(lock, std::chrono::milliseconds(50));
+        while (this->info.paused && !this->ended && this->gameRunning)
+        {
+            this->condition.wait_for(lock, std::chrono::milliseconds(50));
+        }
+        this->lastFrameEndUs = now_us();
     }
 
     if (this->ended || !this->gameRunning)
@@ -4547,58 +4669,53 @@ void Session::CheckUsedLocked(Stream& stream, uint32_t from, uint32_t to)
     }
 }
 
-double Session::OneWayMsLocked(uint8_t a, uint8_t b)
-{
-    // guests reach each other through the host
-    double ms = 0.0;
-    for (uint8_t id : {a, b})
-    {
-        const PlayerInfo* player = this->info.Find(id);
-        if (id != HostPlayer && player != nullptr)
-        {
-            ms += player->ping / 2.0;
-        }
-    }
-    return ms;
-}
-
 bool Session::AheadLocked(uint32_t frame)
 {
     // Rollback's time sync. Nothing makes a machine wait for the others
     // while it can guess, so a slightly faster one drifts ahead and ends up
-    // guessing all the time (and rolling back the most). Each machine works
-    // out where the others are now from the frames they last reported, how
-    // long ago that was and the delay to them; one that runs more than a
-    // frame ahead (on average) holds itself back a little until it's level.
+    // guessing all the time (and rolling back the most). Between this
+    // machine and each other player, how many frames each guesses is minus
+    // its margin with the lag (see MeasureMarginLocked); running ahead of
+    // the other makes this machine guess more by as much as the other
+    // guesses less. Each should guess as many frames as it can re-run in a
+    // frame's spare time (its hide, which its lag is lowered by), so the one
+    // that guesses more than that, compared to the other, by more than a
+    // frame holds itself back a little until it's level. Only that one: it
+    // goes by both machines' margins, so they can't both think they're ahead.
+    (void)frame;
     if (this->info.mode != Mode::Rollback || this->streams.count(this->info.myId) == 0)
     {
-        this->lead = 0.0;
+        return false;
+    }
+    const PlayerInfo* me = this->info.Find(this->info.myId);
+    if (me == nullptr || me->ports == 0)
+    {
         return false;
     }
 
-    uint64_t now = now_ms();
-    double frameMs = this->frameUs / 1000.0;
-    bool any = false;
-    double worst = 0.0;
-    for (auto& [player, remote] : this->remoteFrames)
+    for (const PlayerInfo& other : this->info.players)
     {
-        const PlayerInfo* other = this->info.Find(player);
-        if (other == nullptr || other->ports == 0 || this->streams.count(player) == 0)
+        auto mine   = this->margins.find(other.id);
+        auto report = this->syncReports.find(other.id);
+        if (other.id == me->id || other.ports == 0 || mine == this->margins.end() ||
+            mine->second.samples < MarginSamples || report == this->syncReports.end())
         {
             continue;
         }
-        double estimate = remote.frame + (now - remote.at + this->OneWayMsLocked(this->info.myId, player)) / frameMs;
-        double ahead = static_cast<double>(frame) - estimate;
-        worst = any ? std::max(worst, ahead) : ahead;
-        any = true;
+        auto theirs = report->second.margins.find(me->id);
+        if (theirs == report->second.margins.end())
+        {
+            continue;
+        }
+        double myGuesses    = -(mine->second.value + other.lag);
+        double theirGuesses = -(theirs->second + me->lag);
+        double over = (myGuesses - this->hide) - (theirGuesses - report->second.hide);
+        if (over / 2.0 > 0.5)
+        {
+            return true;
+        }
     }
-    if (!any)
-    {
-        return false;
-    }
-
-    this->lead = this->lead * 0.9 + worst * 0.1;
-    return this->lead > 1.0;
+    return false;
 }
 
 int Session::Rollback(unsigned int nextFrame, unsigned int* confirmed, int* snapshot)

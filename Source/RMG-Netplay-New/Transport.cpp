@@ -447,18 +447,6 @@ uint32_t Transport::GetRoundTripTime(PeerId id)
     return peer->roundTripTime + 2 * this->delayMs;
 }
 
-uint32_t Transport::GetRoundTripTimeVariance(PeerId id)
-{
-    std::lock_guard<std::recursive_mutex> lock(this->mutex);
-
-    ENetPeer* peer = this->GetPeer(id);
-    if (peer == nullptr || peer->state != ENET_PEER_STATE_CONNECTED)
-    {
-        return 0;
-    }
-    return peer->roundTripTimeVariance;
-}
-
 PeerId Transport::GetId(ENetPeer* peer)
 {
     return static_cast<PeerId>(reinterpret_cast<uintptr_t>(peer->data));

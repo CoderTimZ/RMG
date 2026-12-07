@@ -750,18 +750,18 @@ static void emulate(Machine& m, bool isHost, InputFunction inputOf)
         }
 
         frame++;
-        if (boundary(frame))
-        {
-            continue;
-        }
 
         // a frame takes about 16 ms at 100%, with jitter (unless catching up
-        // or re-run); without the speed limiter, as long as emulating it
+        // or re-run); without the speed limiter, as long as emulating it. Like
+        // the core's speed limiter, a frame a rollback follows takes as long
+        // as any other (going back doesn't make the game run ahead).
         if (!rerun && !(r & M64P_NETPLAY_NEW_SKIP_LIMITER))
         {
             unsigned us = 14000 + rng() % 5000 + ((r & M64P_NETPLAY_NEW_SLOW_DOWN) ? 1000 : 0);
             std::this_thread::sleep_for(std::chrono::microseconds(limiter ? us * 100 / unsigned(speedFactor) : m.busyUs));
         }
+
+        boundary(frame);
     }
     m.finalFrames = confirmed;
 }
@@ -1614,9 +1614,8 @@ int main()
     }
 
     // The same, but the player's machine is slow: its frames take nearly a
-    // whole frame to emulate, so it has no spare time to wait in, and the
-    // host's frames (which it receives) need a frame of lag. The player's
-    // frames still don't: the host has the spare time.
+    // whole frame to emulate. Lockstep has one lag for everyone, still small
+    // on loopback.
     {
         Scenario s;
         s.name = "Lockstep with the automatic lag and a slow player";
@@ -1628,9 +1627,9 @@ int main()
             uint8_t hostLag = info.Find(HostPlayer)->lag, playerLag = info.Find(player.id)->lag;
             std::printf("  automatic lag: host %u, player %u (player's ping %u ms)\n", hostLag, playerLag,
                         info.Find(player.id)->ping);
-            if (hostLag < 1 || playerLag != 0)
+            if (hostLag != playerLag || hostLag > 1)
             {
-                std::printf("  FAIL: the host's lag should cover the slow player, and the player's should be 0\n");
+                std::printf("  FAIL: Lockstep should give everyone the same small lag\n");
                 return false;
             }
             return true;
@@ -1701,7 +1700,8 @@ int main()
     }
 
     // Rollback over a slower network (25 ms each way) with the automatic
-    // lag: the lag covers what guessing doesn't (RollbackHide frames)
+    // lag: the lag covers what guessing doesn't (what each machine can re-run
+    // in its spare time, up to RollbackHide frames)
     {
         Scenario s;
         s.name = "Rollback with 25 ms of delay each way and the automatic lag, and the spectator apart from frame 400";

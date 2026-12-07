@@ -103,8 +103,6 @@ class Transport
 
     // round trip time in milliseconds, 0 if unknown
     uint32_t GetRoundTripTime(PeerId peer);
-    // how much the round trip time varies (ENet's mean deviation), in milliseconds
-    uint32_t GetRoundTripTimeVariance(PeerId peer);
 
     // this machine's addresses that others could connect to: IPv4 addresses
     // on the local network and IPv6 addresses (global ones first)

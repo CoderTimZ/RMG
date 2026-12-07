@@ -33,7 +33,7 @@
 namespace NetplayNew
 {
 // bump whenever messages change; machines with different versions can't play together
-constexpr uint32_t ProtocolVersion = 18;
+constexpr uint32_t ProtocolVersion = 19;
 constexpr uint16_t DefaultPort     = 6420;
 // players and spectators, including the host
 constexpr int MaxPlayers = 8;
@@ -72,10 +72,14 @@ inline bool OwnersWrite(Mode mode)
 // Rollback: how many frames ahead of the input that has arrived a game may
 // run on guesses; past that it waits, as in Lockstep
 constexpr uint32_t RollbackWindow = 8;
-// Rollback: how many frames of the delay to the other players are covered
-// by guessing instead of by lag (3 frames: 50 ms). Rollbacks this short
-// are hard to see; the rest is lag, as in Lockstep.
+// Rollback: the most frames of the delay to the other players a machine
+// covers by guessing instead of by lag (it covers as many as it can re-run
+// in a frame's spare time, up to this). Rollbacks this short are hard to
+// see; the rest is lag, as in Lockstep.
 constexpr uint32_t RollbackHide = 3;
+// Sync: how many reads of a player's input a margin needs before the lag and
+// the time sync go by it (about half a second)
+constexpr uint32_t MarginSamples = 30;
 // Game Mods messages apply this many frames after the input frame
 // that carries them. That's more than the Rollback window, so by the time a
 // machine runs the frame a message applies at, the frame carrying it has
@@ -416,6 +420,8 @@ class Session
             bool messagesRead = false;
         };
         std::map<uint32_t, Used> used;
+        // the last frame this machine measured the stream's margin at (see MeasureMarginLocked)
+        int64_t measured = -1;
     };
 
     std::mutex mutex;
@@ -437,26 +443,47 @@ class Session
     // host: the automatic lag (see AdjustLagLocked)
     struct LagState
     {
-        // the round trip time's variation to the host, in milliseconds
-        uint32_t jitter = 0;
 #ifdef NETPLAY_NEW_TESTS
         // SetLag fixed this player's lag
         bool fixed = false;
 #endif // NETPLAY_NEW_TESTS
         // how many checks in a row found the lag higher than needed
         int lowerChecks = 0;
-        // how long their frames take to emulate (the 90th percentile of
-        // recent frames) in microseconds, -1 until they've played a while
-        int64_t busyUs = -1;
     };
     std::map<uint8_t, LagState> lagStates;
-    // how long a frame lasts at full speed, from the core (PAL games run at 50 frames a second)
-    uint32_t frameUs = 1000000 / 60;
 
-    // this machine: how long its recent frames took to emulate, in microseconds
+    // Sync: how early each player's input reaches each other player, which
+    // the lag and Rollback's time sync both go by (see MeasureMarginLocked)
+    struct Margin
+    {
+        // in frames, without the input's lag, averaged
+        double value = 0.0;
+        uint32_t samples = 0;
+    };
+    struct SyncReport
+    {
+        // how many frames the machine can re-run in a frame's spare time
+        uint8_t hide = 0;
+        // the part of a frame it spends idle, waiting for the next one
+        double idle = 0.0;
+        // its margin for each other player's input (player -> frames)
+        std::map<uint8_t, double> margins;
+    };
+    // this machine's margins (player -> margin) and the others' reports
+    // (on the host, the guests'; on a guest, everyone's, passed on by the host)
+    std::map<uint8_t, Margin> margins;
+    std::map<uint8_t, SyncReport> syncReports;
+    // this machine's frames: how long they last without waiting for input,
+    // and how long emulating them takes (recent ones, in microseconds)
+    std::vector<uint32_t> frameSamples;
     std::vector<uint32_t> busySamples;
-    size_t busyNext = 0;
-    uint64_t lastBusySent = 0;
+    size_t sampleNext = 0;
+    uint64_t lastFrameEndUs = 0;
+    uint64_t waitedUs = 0;
+    // how many frames this machine can re-run in a frame's spare time (Rollback)
+    uint8_t hide = 0;
+    // the part of a frame it spends idle, waiting for the next one (Lockstep)
+    double idle = 0.0;
 
     // host: port mapping on the router. Talking to the router can take
     // seconds, so it happens on threads of its own that the session never
@@ -544,15 +571,6 @@ class Session
     int64_t mismatch = -1;
     // hashes of frames that aren't final yet (frame -> hash)
     std::map<uint32_t, uint32_t> provisionalHashes;
-    // Rollback time sync: the other players' latest frames and when they
-    // were heard of, and how far this machine runs ahead of them (averaged)
-    struct RemoteFrame
-    {
-        uint32_t frame;
-        uint64_t at;
-    };
-    std::map<uint8_t, RemoteFrame> remoteFrames;
-    double lead = 0.0;
 
     // messages: every message's bytes by number, kept for the whole game
     // (the host sends each to everyone once, on the reliable channel, and
@@ -736,7 +754,8 @@ class Session
     // authority
     uint32_t LagLocked(const Stream& stream);
     void AdjustLagLocked(void);
-    int64_t BusyLocked(void);
+    void MeasureMarginLocked(Stream& stream, uint32_t frame, bool present, uint64_t waited);
+    void SampleFrameLocked(unsigned int busyUs);
     void SetFrameLocked(Stream& stream, uint32_t frame, const std::vector<uint32_t>& values, const std::vector<uint8_t>& events,
                         std::vector<uint32_t> messages = {});
     // moves the stream's `count` past the frames that arrived, if the bytes
@@ -792,7 +811,6 @@ class Session
     bool CanGuessLocked(uint32_t frame);
     Stream::Used GuessLocked(const Stream& stream, uint32_t frame);
     void CheckUsedLocked(Stream& stream, uint32_t from, uint32_t to);
-    double OneWayMsLocked(uint8_t a, uint8_t b);
     bool AheadLocked(uint32_t frame);
 
     // waits for a frame of a stream (or guesses it in Rollback mode); returns
