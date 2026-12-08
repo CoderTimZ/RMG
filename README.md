@@ -1,66 +1,64 @@
-# Rosalie's Mupen GUI
+# RMG (CoderTimZ fork)
 
-Rosalie's Mupen GUI is a free and open-source mupen64plus front-end written in C++.
+This is a fork of [Rosalie's Mupen GUI](https://github.com/Rosalie241/RMG), a free and open-source mupen64plus front-end written in C++. It keeps RMG's simple interface and adds Game Mods, a new peer-to-peer netplay with Rollback, and Archipelago support.
 
-It offers a simple-to-use user interface.
+Everything RMG does upstream still works the same way; this page covers what the fork adds.
 
 ## Download
 
-#### Windows
-You can download Rosalie's Mupen GUI on [Github Releases](https://github.com/Rosalie241/RMG/releases)
+Builds of this fork are on [GitHub Releases](https://github.com/CoderTimZ/RMG/releases):
 
-#### Linux
-You can download Rosalie's Mupen GUI on 
-* [Github Releases (AppImage)](https://github.com/Rosalie241/RMG/releases)
-* [Flathub (Flatpak)](https://flathub.org/apps/details/com.github.Rosalie241.RMG)
-* [Arch User Repository](https://aur.archlinux.org/packages/rmg)
-* [Fedora COPR](https://copr.fedorainfracloud.org/coprs/rosalie/RMG/)
+* **Windows:** the installer or the portable zip
+* **Linux:** the AppImage
 
-## Netplay
+Every push to `master` makes a release named `r<number>`. Release builds check this fork's releases for updates at startup, and can be checked by hand under Help.
 
-This fork builds a new netplay by default (CMake option `NETPLAY_NEW`): under Netplay > Host Game... or Join Game..., players connect straight to the host on a UDP port (6420 by default), which the host's router can be asked to forward with UPnP or NAT-PMP. No server is needed.
+## What's Different From Upstream
 
-The steps below are for the legacy, server based netplay, which is only built with the CMake option `NETPLAY` (off by default).
+### Game Mods
 
-You can use the legacy netplay with the following methods:
+Game Mods are Lua mods that RMG runs while a game plays, with the dynamic recompiler. Each mod package has a manifest that describes its features and settings, and RMG builds a per-game settings dialog from it (tabs, check boxes, drop-downs, numbers and percentages), opened by right-clicking a game in the ROM list and choosing **Game Mods...**.
 
-### Port Forwarding
+* The packages live in [CoderTimZ/N64-Game-Mods](https://github.com/CoderTimZ/N64-Game-Mods): Mario Party 1, 2 and 3, and Mario Golf.
+* RMG downloads them and offers updates when a new release is out (Help > **Check for Game Mods Updates**). A `Data/GameMods` folder of your own takes priority over downloaded packages, for working on mods.
+* Mods can connect to a server set in their settings, such as a bingo board.
+* Game Mods run deterministically (fixed Lua settings and correctly rounded math), so they stay in sync in netplay.
 
-1) Download [rmg-netplay-server](https://github.com/Rosalie241/rmg-netplay-server/releases/latest)
-2) Port forward the ports stated in the [rmg-netplay-server README](https://github.com/Rosalie241/rmg-netplay-server)
-3) Create a JSON file with something similar to the following contents, but using your public IP instead of a local one:
-```
-{
-  "some-server-name": "127.0.0.1"
-}
-```
-If you want to add multiple servers instead:
-```
-{
-  "some-server-name": "127.0.0.1",
-  "some-server-name-2": "127.0.0.1"
-}
-```
-4) Store the JSON file or upload it somewhere
-5) Enter the JSON file path or URL in the "Server list URL" text box in the RMG settings dialog
-6) The specified servers in the JSON file should appear in the RMG GUI
+### New Netplay
 
+A new netplay modeled on [AQZ's](https://github.com/CoderTimZ/NetplayInputPlugin), built by default. It replaces RMG's server-based netplay.
 
-### Tunneling Software
+* **No server needed:** players connect straight to the host over UDP (port 6420 by default). The host's router can be asked to forward the port with UPnP or NAT-PMP.
+* **Four modes,** switchable mid-game: **Lockstep**, **Rollback** (runs ahead on predicted input and rewinds when a guess was wrong), **Authority** (one player writes everyone's input, so only the players who lag fall behind) and **Golf** (like Authority, but whoever starts playing becomes the authority).
+* **Lag is set automatically** from measured round trips, without assuming a frame rate, so it works with the speed limiter off.
+* **The host sends what guests are missing:** the game itself and its Game Mods go to guests who don't have them, kept in memory, never written to their disk.
+* **The host is in charge:** its settings apply to everyone, and it can load save states, change the speed and turn the frame limiter on or off for everyone during a game.
+* **Desync detection:** players are told when the games really disagree (not just cosmetic pixels), and the details are logged for debugging.
 
-1) Download [rmg-netplay-server](https://github.com/Rosalie241/rmg-netplay-server/releases/latest)
-2) Download [Radmin VPN](https://www.radmin-vpn.com/)
-3) Run and create or join a network in Radmin VPN
-4) The host should run [rmg-netplay-server](https://github.com/Rosalie241/rmg-netplay-server)
-5) The server should show up as `local-server` within the RMG GUI
+Rollback works with GLideN64 and Parallel RDP, and with the HLE, Parallel and cxd4 RSP plugins.
+
+The legacy netplay is still in the source, but only built with the CMake option `NETPLAY` (off by default, and off in this fork's releases).
+
+### Archipelago
+
+RMG can run BizHawk Lua scripts, so [Archipelago's](https://archipelago.gg) N64 connectors work with it unchanged. Open them from **Lua Scripts...** or pass `--lua=<path>` on the command line, which is what Archipelago's launcher does.
+
+### Smaller Changes
+
+* **ROM versions:** a per-game choice of whether ROM hacks and other versions of a game share its saves, settings and cheats (off by default, so an Archipelago seed doesn't overwrite your save).
+* **Crop:** cut off the picture's edges, set per game in RMG and applied by the video plugins.
+* **Input:** preset profiles, the input device kept per player, and XInput controllers in a stable order.
+* **Cheats:** cheat files can be named after the ROM instead of its CRC.
+* **Status bar:** shows VI/s.
+* Fixes in GLideN64 and Parallel RDP.
 
 ## Support
 
-You can ask for help or report issues on [Github](https://github.com/Rosalie241/RMG/issues/new)
+Report issues with this fork on [its GitHub issues](https://github.com/CoderTimZ/RMG/issues). For issues that also happen in upstream RMG, see [Rosalie241/RMG](https://github.com/Rosalie241/RMG).
 
 ## License
 
-Rosalie's Mupen GUI is licensed under the [GNU General Public License v3.0](https://www.gnu.org/licenses/gpl-3.0.en.html).
+Rosalie's Mupen GUI, and this fork, are licensed under the [GNU General Public License v3.0](https://www.gnu.org/licenses/gpl-3.0.en.html).
 
 ## Showcase
 
@@ -77,7 +75,7 @@ Rosalie's Mupen GUI is licensed under the [GNU General Public License v3.0](http
   sudo apt-get -y install cmake libusb-1.0-0-dev libhidapi-dev libsamplerate0-dev libspeex-dev libminizip-dev libsdl3-dev libfreetype6-dev libgl1-mesa-dev libglu1-mesa-dev pkg-config zlib1g-dev binutils-dev libspeexdsp-dev qt6-base-dev qt6-websockets-dev libqt6svg6-dev libvulkan-dev build-essential nasm git zip ninja-build
   ./Source/Script/Build.sh Release
   ```
-  
+
 * Portable Fedora
   ```bash
   sudo dnf install libusb1-devel hidapi-devel libsamplerate-devel minizip-compat-devel SDL3-devel freetype-devel mesa-libGL-devel mesa-libGLU-devel pkgconfig zlib-ng-devel binutils-devel speexdsp-devel qt6-qtbase-devel qt6-qtsvg-devel qt6-qtwebsockets-devel vulkan-devel gcc-c++ nasm git ninja-build
@@ -116,3 +114,17 @@ pacman -S --needed make mingw-w64-ucrt-x86_64-cmake mingw-w64-ucrt-x86_64-gcc mi
 ```
 
 When it's done building, executables can be found in `Bin/Release`
+
+#### Build Options
+
+Options that differ from upstream, passed to CMake as `-D<OPTION>=ON` or `OFF`:
+
+| Option | Default | What it does |
+| --- | --- | --- |
+| `NETPLAY_NEW` | `ON` | The new netplay |
+| `NETPLAY` | `OFF` | The legacy, server-based netplay |
+| `UPDATER` | `OFF` | Checks this fork's releases for updates (on in release builds) |
+| `NETPLAY_NEW_TESTS` | `OFF` | The new netplay's loopback test, and hooks for testing it with several copies of RMG |
+| `GAME_MODS_TESTS` | `OFF` | The Game Mods' unit tests (`RMG-GameMods-Tests`) |
+
+Without `RMG_RELEASE_VERSION` set, the version shown is the commit hash. Netplay requires every player to have the same version.
