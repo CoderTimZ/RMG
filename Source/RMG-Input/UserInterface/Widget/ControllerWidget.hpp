@@ -113,6 +113,8 @@ private:
 
     bool hasAnySettingChanged(QString section);
 
+    void saveInputDeviceSettings();
+
     void addProfile(const QString& profile, const QString& section);
 
     void showErrorMessage(QString text, QString details = "");
@@ -140,7 +142,6 @@ public:
     void AddInputDevice(const InputDevice& device, const InputProfileDBEntry& inputProfile);
     void RemoveInputDevice(const InputDevice& device);
     void CheckInputDeviceSettings();
-    void CheckInputDeviceSettings(QString section);
 
     void DrawControllerImage();
     void ClearControllerImage();
@@ -176,6 +177,7 @@ private slots:
     void on_analogStickSensitivitySlider_valueChanged(int value);
     
     void on_profileComboBox_currentIndexChanged(int value);
+    void on_profileComboBox_activated(int value);
 
     void on_inputDeviceComboBox_currentIndexChanged(int value);
     void on_inputDeviceRefreshButton_clicked();

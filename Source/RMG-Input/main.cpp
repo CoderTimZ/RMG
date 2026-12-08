@@ -241,6 +241,154 @@ static void load_inputmapping_settings(InputMapping* mapping, std::string sectio
     }
 }
 
+struct DefaultMapping
+{
+    SettingsID typeId, nameId, dataId, extraDataId;
+    InputType type;
+    const char* name;
+    int data;
+    int extraData;
+};
+
+#define DEFAULT_MAPPING(setting, type, name, data, extraData) \
+    { SettingsID::setting##_InputType, SettingsID::setting##_Name, SettingsID::setting##_Data, SettingsID::setting##_ExtraData, \
+      InputType::type, name, data, extraData }
+
+static const DefaultMapping l_DefaultKeyboardMappings[] =
+{
+    DEFAULT_MAPPING(Input_A,                Keyboard, "X",      SDL_SCANCODE_X,      0),
+    DEFAULT_MAPPING(Input_B,                Keyboard, "C",      SDL_SCANCODE_C,      0),
+    DEFAULT_MAPPING(Input_Start,            Keyboard, "Return", SDL_SCANCODE_RETURN, 0),
+    DEFAULT_MAPPING(Input_DpadUp,           Keyboard, "8",      SDL_SCANCODE_8,      0),
+    DEFAULT_MAPPING(Input_DpadDown,         Keyboard, "2",      SDL_SCANCODE_2,      0),
+    DEFAULT_MAPPING(Input_DpadLeft,         Keyboard, "4",      SDL_SCANCODE_4,      0),
+    DEFAULT_MAPPING(Input_DpadRight,        Keyboard, "6",      SDL_SCANCODE_6,      0),
+    DEFAULT_MAPPING(Input_CButtonUp,        Keyboard, "I",      SDL_SCANCODE_I,      0),
+    DEFAULT_MAPPING(Input_CButtonDown,      Keyboard, "K",      SDL_SCANCODE_K,      0),
+    DEFAULT_MAPPING(Input_CButtonLeft,      Keyboard, "J",      SDL_SCANCODE_J,      0),
+    DEFAULT_MAPPING(Input_CButtonRight,     Keyboard, "L",      SDL_SCANCODE_L,      0),
+    DEFAULT_MAPPING(Input_LeftShoulder,     Keyboard, "S",      SDL_SCANCODE_S,      0),
+    DEFAULT_MAPPING(Input_RightShoulder,    Keyboard, "D",      SDL_SCANCODE_D,      0),
+    DEFAULT_MAPPING(Input_ZTrigger,         Keyboard, "Z",      SDL_SCANCODE_Z,      0),
+    DEFAULT_MAPPING(Input_AnalogStickUp,    Keyboard, "Up",     SDL_SCANCODE_UP,     0),
+    DEFAULT_MAPPING(Input_AnalogStickDown,  Keyboard, "Down",   SDL_SCANCODE_DOWN,   0),
+    DEFAULT_MAPPING(Input_AnalogStickLeft,  Keyboard, "Left",   SDL_SCANCODE_LEFT,   0),
+    DEFAULT_MAPPING(Input_AnalogStickRight, Keyboard, "Right",  SDL_SCANCODE_RIGHT,  0),
+};
+
+static const DefaultMapping l_DefaultGamepadMappings[] =
+{
+    DEFAULT_MAPPING(Input_A,                GamepadButton, "a",             SDL_GAMEPAD_BUTTON_SOUTH,          0),
+    DEFAULT_MAPPING(Input_B,                GamepadButton, "b",             SDL_GAMEPAD_BUTTON_EAST,           0),
+    DEFAULT_MAPPING(Input_Start,            GamepadButton, "start",         SDL_GAMEPAD_BUTTON_START,          0),
+    DEFAULT_MAPPING(Input_DpadUp,           GamepadButton, "dpup",          SDL_GAMEPAD_BUTTON_DPAD_UP,        0),
+    DEFAULT_MAPPING(Input_DpadDown,         GamepadButton, "dpdown",        SDL_GAMEPAD_BUTTON_DPAD_DOWN,      0),
+    DEFAULT_MAPPING(Input_DpadLeft,         GamepadButton, "dpleft",        SDL_GAMEPAD_BUTTON_DPAD_LEFT,      0),
+    DEFAULT_MAPPING(Input_DpadRight,        GamepadButton, "dpright",       SDL_GAMEPAD_BUTTON_DPAD_RIGHT,     0),
+    DEFAULT_MAPPING(Input_CButtonUp,        GamepadAxis,   "righty-",       SDL_GAMEPAD_AXIS_RIGHTY,           0),
+    DEFAULT_MAPPING(Input_CButtonDown,      GamepadAxis,   "righty+",       SDL_GAMEPAD_AXIS_RIGHTY,           1),
+    DEFAULT_MAPPING(Input_CButtonLeft,      GamepadAxis,   "rightx-",       SDL_GAMEPAD_AXIS_RIGHTX,           0),
+    DEFAULT_MAPPING(Input_CButtonRight,     GamepadAxis,   "rightx+",       SDL_GAMEPAD_AXIS_RIGHTX,           1),
+    DEFAULT_MAPPING(Input_LeftShoulder,     GamepadButton, "leftshoulder",  SDL_GAMEPAD_BUTTON_LEFT_SHOULDER,  0),
+    DEFAULT_MAPPING(Input_RightShoulder,    GamepadButton, "rightshoulder", SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER, 0),
+    DEFAULT_MAPPING(Input_ZTrigger,         GamepadAxis,   "lefttrigger+",  SDL_GAMEPAD_AXIS_LEFT_TRIGGER,     1),
+    DEFAULT_MAPPING(Input_AnalogStickUp,    GamepadAxis,   "lefty-",        SDL_GAMEPAD_AXIS_LEFTY,            0),
+    DEFAULT_MAPPING(Input_AnalogStickDown,  GamepadAxis,   "lefty+",        SDL_GAMEPAD_AXIS_LEFTY,            1),
+    DEFAULT_MAPPING(Input_AnalogStickLeft,  GamepadAxis,   "leftx-",        SDL_GAMEPAD_AXIS_LEFTX,            0),
+    DEFAULT_MAPPING(Input_AnalogStickRight, GamepadAxis,   "leftx+",        SDL_GAMEPAD_AXIS_LEFTX,            1),
+};
+
+#undef DEFAULT_MAPPING
+
+template <size_t N>
+static void save_default_profile(const std::string& section, N64ControllerPak pak, const DefaultMapping (&mappings)[N])
+{
+    CoreSettingsSetValue(SettingsID::Input_Deadzone, section, 10);
+    CoreSettingsSetValue(SettingsID::Input_Sensitivity, section, 100);
+    CoreSettingsSetValue(SettingsID::Input_Pak, section, static_cast<int>(pak));
+    CoreSettingsSetValue(SettingsID::Input_GameboyRom, section, std::string(""));
+    CoreSettingsSetValue(SettingsID::Input_GameboySave, section, std::string(""));
+    CoreSettingsSetValue(SettingsID::Input_RemoveDuplicateMappings, section, true);
+    CoreSettingsSetValue(SettingsID::Input_FilterEventsForButtons, section, true);
+    CoreSettingsSetValue(SettingsID::Input_FilterEventsForAxis, section, true);
+
+    for (const DefaultMapping& mapping : mappings)
+    {
+        CoreSettingsSetValue(mapping.typeId, section, std::vector<int>({ static_cast<int>(mapping.type) }));
+        CoreSettingsSetValue(mapping.nameId, section, std::vector<std::string>({ mapping.name }));
+        CoreSettingsSetValue(mapping.dataId, section, std::vector<int>({ mapping.data }));
+        CoreSettingsSetValue(mapping.extraDataId, section, std::vector<int>({ mapping.extraData }));
+    }
+}
+
+// on the first run (no settings for player 1 yet), creates the
+// Keyboard and XInput profiles and sets every player to the XInput one,
+// only player 1 is plugged in
+static void create_default_profiles(void)
+{
+    const std::string userProfileSectionBase = "Rosalie's Mupen GUI - Input Plugin User Profile";
+    const std::string playerSectionBase = "Rosalie's Mupen GUI - Input Plugin Profile ";
+
+    if (CoreSettingsSectionExists(playerSectionBase + "0"))
+    {
+        return;
+    }
+
+#ifdef _WIN32
+    const std::string gamepadProfileName = "XInput";
+    const InputDevice gamepadDevice = { InputDeviceType::Joystick, "XInput Controller", UICommon::GetXInputPath(0) };
+#else
+    const std::string gamepadProfileName = "Gamepad";
+    const InputDevice gamepadDevice = { InputDeviceType::Automatic, "Automatic" };
+#endif // _WIN32
+    const std::string keyboardProfileName = "Keyboard";
+
+    std::vector<std::string> userProfiles = CoreSettingsGetStringListValue(SettingsID::Input_Profiles);
+    const auto addUserProfile = [&](const std::string& name, N64ControllerPak pak, const auto& mappings)
+    {
+        const std::string section = userProfileSectionBase + " \"" + name + "\"";
+        if (CoreSettingsSectionExists(section))
+        {
+            return;
+        }
+
+        save_default_profile(section, pak, mappings);
+        if (std::find(userProfiles.begin(), userProfiles.end(), name) == userProfiles.end())
+        {
+            userProfiles.push_back(name);
+        }
+    };
+
+    addUserProfile(keyboardProfileName, N64ControllerPak::MemoryPak, l_DefaultKeyboardMappings);
+    addUserProfile(gamepadProfileName, N64ControllerPak::RumblePak, l_DefaultGamepadMappings);
+    CoreSettingsSetValue(SettingsID::Input_Profiles, userProfiles);
+
+    // the device is kept per player, the profile only holds the mappings,
+    // each player keeps its own copy of the gamepad mappings too,
+    // so it still works when the profile is removed
+    const InputDevice noDevice = { InputDeviceType::None, "None" };
+    for (int i = 0; i < NUM_CONTROLLERS; i++)
+    {
+        const std::string section = playerSectionBase + std::to_string(i);
+        if (CoreSettingsSectionExists(section))
+        {
+            continue;
+        }
+
+        const InputDevice& device = (i == 0) ? gamepadDevice : noDevice;
+        CoreSettingsSetValue(SettingsID::Input_PluggedIn, section, i == 0);
+        CoreSettingsSetValue(SettingsID::Input_DeviceName, section, device.name);
+        CoreSettingsSetValue(SettingsID::Input_DeviceType, section, static_cast<int>(device.type));
+        CoreSettingsSetValue(SettingsID::Input_DevicePath, section, device.path);
+        CoreSettingsSetValue(SettingsID::Input_DeviceSerial, section, std::string(""));
+        CoreSettingsSetValue(SettingsID::Input_DeviceGuid, section, std::string(""));
+        save_default_profile(section, N64ControllerPak::RumblePak, l_DefaultGamepadMappings);
+        CoreSettingsSetValue(SettingsID::Input_UseProfile, section, gamepadProfileName);
+    }
+
+    CoreSettingsSave();
+}
+
 static void load_settings(void)
 {
     std::string gameId;
@@ -264,6 +412,7 @@ static void load_settings(void)
     {
         InputProfile* profile = &l_InputProfiles[i];
         std::string section     = "Rosalie's Mupen GUI - Input Plugin Profile " + std::to_string(i);
+        const std::string playerSection = section;
         std::string gameSection = section + " Game " + gameId;
         std::string userProfileSection;
         std::string userProfileName;
@@ -306,20 +455,23 @@ static void load_settings(void)
 
         // when the settings section doesn't exist,
         // disable profile
-        if (!CoreSettingsSectionExists(section))
+        if (!CoreSettingsSectionExists(playerSection) ||
+            !CoreSettingsSectionExists(section))
         {
             profile->PluggedIn = false;
             continue;
         }
 
-        profile->PluggedIn = CoreSettingsGetBoolValue(SettingsID::Input_PluggedIn, section);
+        // the input device is kept per player,
+        // the profile only holds the mappings and options
+        profile->PluggedIn = CoreSettingsGetBoolValue(SettingsID::Input_PluggedIn, playerSection);
+        profile->DeviceName = CoreSettingsGetStringValue(SettingsID::Input_DeviceName, playerSection);
+        profile->DevicePath = CoreSettingsGetStringValue(SettingsID::Input_DevicePath, playerSection);
+        profile->DeviceSerial = CoreSettingsGetStringValue(SettingsID::Input_DeviceSerial, playerSection);
+        profile->DeviceGuid = CoreSettingsGetStringValue(SettingsID::Input_DeviceGuid, playerSection);
+        profile->DeviceType = static_cast<InputDeviceType>(CoreSettingsGetIntValue(SettingsID::Input_DeviceType, playerSection));
         profile->DeadzoneValue = static_cast<double>(CoreSettingsGetIntValue(SettingsID::Input_Deadzone, section)) / 100.0;
         profile->ControllerPak = static_cast<N64ControllerPak>(CoreSettingsGetIntValue(SettingsID::Input_Pak, section));
-        profile->DeviceName = CoreSettingsGetStringValue(SettingsID::Input_DeviceName, section);
-        profile->DevicePath = CoreSettingsGetStringValue(SettingsID::Input_DevicePath, section);
-        profile->DeviceSerial = CoreSettingsGetStringValue(SettingsID::Input_DeviceSerial, section);
-        profile->DeviceGuid = CoreSettingsGetStringValue(SettingsID::Input_DeviceGuid, section);
-        profile->DeviceType = static_cast<InputDeviceType>(CoreSettingsGetIntValue(SettingsID::Input_DeviceType, section));
         profile->GameboyRom = CoreSettingsGetStringValue(SettingsID::Input_GameboyRom, section);
         profile->GameboySave = CoreSettingsGetStringValue(SettingsID::Input_GameboySave, section);
         profile->SensitivityValue = static_cast<double>(CoreSettingsGetIntValue(SettingsID::Input_Sensitivity, section)) / 100.0;
@@ -1180,6 +1332,7 @@ EXPORT m64p_error CALL PluginStartup(m64p_dynlib_handle CoreLibHandle, void *Con
     l_HotkeysThread = new Thread::HotkeysThread(check_hotkeys, nullptr);
     l_HotkeysThread->start();
 
+    create_default_profiles();
     load_settings();
 
     return M64ERR_SUCCESS;

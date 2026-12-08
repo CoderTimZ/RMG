@@ -466,7 +466,6 @@ bool ControllerWidget::hasAnySettingChanged(QString sectionQString)
     }
 
     // retrieve data from settings
-    bool settingsIsPluggedIn        = CoreSettingsGetBoolValue(SettingsID::Input_PluggedIn, section);
     int settingsDeadZone            = CoreSettingsGetIntValue(SettingsID::Input_Deadzone, section);
     int settingsAnalogSensitivity   = CoreSettingsGetIntValue(SettingsID::Input_Sensitivity, section);
     int settingsPak                 = CoreSettingsGetIntValue(SettingsID::Input_Pak, section);
@@ -474,7 +473,6 @@ bool ControllerWidget::hasAnySettingChanged(QString sectionQString)
     std::string settingsGameboySave = CoreSettingsGetStringValue(SettingsID::Input_GameboySave, section);
 
     // retrieve current data
-    bool currentIsPluggedIn        = this->inputDeviceComboBox->currentText() != "None";
     int currentDeadZone            = this->deadZoneSlider->value();
     int currentAnalogSensitivity   = this->analogStickSensitivitySlider->value();
     int currentPak                 = this->optionsDialogSettings.ControllerPak;
@@ -482,8 +480,7 @@ bool ControllerWidget::hasAnySettingChanged(QString sectionQString)
     std::string currentGameboySave = this->optionsDialogSettings.GameboySave;
 
     // compare settings with current data
-    if (settingsIsPluggedIn       != currentIsPluggedIn ||
-        settingsDeadZone          != currentDeadZone ||
+    if (settingsDeadZone          != currentDeadZone ||
         settingsAnalogSensitivity != currentAnalogSensitivity ||
         settingsPak               != currentPak ||
         settingsGameboyRom        != currentGameboyRom ||
@@ -619,28 +616,12 @@ void ControllerWidget::RemoveInputDevice(const InputDevice& device)
 
 void ControllerWidget::CheckInputDeviceSettings()
 {
-    this->CheckInputDeviceSettings(this->getCurrentSettingsSection());
-}
-
-void ControllerWidget::CheckInputDeviceSettings(QString sectionQString)
-{
-    std::string section = sectionQString.toStdString();
-
-    // fallback to main section unless
-    // it's a user profile
+    // the input device is kept per player in the main section,
+    // profiles only hold the mappings and options
+    std::string section = this->settingsSection.toStdString();
     if (!CoreSettingsSectionExists(section))
     {
-        if (this->isSectionUserProfile(this->getCurrentSettingsSection()))
-        {
-            return;
-        }
-
-        if (!CoreSettingsSectionExists(this->settingsSection.toStdString()))
-        {
-            return;
-        }
-
-        section = this->settingsSection.toStdString();
+        return;
     }
 
     bool isPluggedIn       = CoreSettingsGetBoolValue(SettingsID::Input_PluggedIn, section);
@@ -695,13 +676,17 @@ void ControllerWidget::CheckInputDeviceSettings(QString sectionQString)
         notFoundIndex = this->inputDeviceComboBox->findText("(not found)", Qt::MatchFlag::MatchEndsWith);
     }
 
-    // show every XInput slot when there's a connected XInput device,
-    // or when the saved device is an XInput device, so each slot
-    // can be selected without its controller being connected
+    // on Windows, always show every XInput slot, so each slot
+    // can be selected without its controller being connected,
+    // elsewhere only when the saved device is an XInput device
     bool isXInputDevice = UICommon::GetXInputSlot(devicePath) != -1;
+#ifdef _WIN32
+    bool showXInputSlots = true;
+#else
     bool showXInputSlots = isXInputDevice;
+#endif // _WIN32
     bool hasXInputSlot[NUM_XINPUT_SLOTS] = { false };
-    std::string xinputDeviceName = deviceName;
+    std::string xinputDeviceName = isXInputDevice ? deviceName : "XInput Controller";
 
     for (int i = 0; i < this->inputDeviceComboBox->count(); i++)
     {
@@ -871,6 +856,49 @@ void ControllerWidget::on_profileComboBox_currentIndexChanged(int value)
     this->LoadSettings(this->getCurrentSettingsSection());
     // reload input device settings
     this->CheckInputDeviceSettings();
+}
+
+void ControllerWidget::on_profileComboBox_activated(int value)
+{
+    // when the user picks a profile with only keyboard mappings
+    // while a controller (or nothing) is selected, switch to the keyboard,
+    // profiles with both keyboard and controller mappings keep the controller
+    const InputDeviceType deviceType = this->inputDeviceComboBox->currentData().value<inputDeviceData>().device.type;
+    if (deviceType != InputDeviceType::Joystick &&
+        deviceType != InputDeviceType::None)
+    {
+        return;
+    }
+
+    bool hasKeyboardMapping = false;
+    for (auto& buttonSetting : this->buttonSettingMappings)
+    {
+        for (const int type : buttonSetting.button->GetInputType())
+        {
+            if (type == static_cast<int>(InputType::Keyboard))
+            {
+                hasKeyboardMapping = true;
+            }
+            else if (type != static_cast<int>(InputType::Invalid))
+            {
+                return;
+            }
+        }
+    }
+
+    if (!hasKeyboardMapping)
+    {
+        return;
+    }
+
+    for (int i = 0; i < this->inputDeviceComboBox->count(); i++)
+    {
+        if (this->inputDeviceComboBox->itemData(i).value<inputDeviceData>().device.type == InputDeviceType::Keyboard)
+        {
+            this->inputDeviceComboBox->setCurrentIndex(i);
+            return;
+        }
+    }
 }
 
 void ControllerWidget::on_inputDeviceComboBox_currentIndexChanged(int value)
@@ -1946,7 +1974,7 @@ void ControllerWidget::LoadSettings(QString sectionQString, bool loadUserProfile
     }
 
     // force refresh some UI elements
-    this->CheckInputDeviceSettings(sectionQString);
+    this->CheckInputDeviceSettings();
     this->on_deadZoneSlider_valueChanged(this->deadZoneSlider->value());
     this->setPluggedIn(this->IsPluggedIn());
 }
@@ -1994,12 +2022,31 @@ void ControllerWidget::SaveDefaultSettings()
     }
 }
 
+void ControllerWidget::saveInputDeviceSettings()
+{
+    InputDevice device;
+    std::string section = this->settingsSection.toStdString();
+
+    this->GetCurrentInputDevice(device, true);
+
+    CoreSettingsSetValue(SettingsID::Input_PluggedIn, section, this->IsPluggedIn());
+    CoreSettingsSetValue(SettingsID::Input_DeviceName, section, device.name);
+    CoreSettingsSetValue(SettingsID::Input_DeviceType, section, static_cast<int>(device.type));
+    CoreSettingsSetValue(SettingsID::Input_DevicePath, section, device.path);
+    CoreSettingsSetValue(SettingsID::Input_DeviceSerial, section, device.serial);
+    CoreSettingsSetValue(SettingsID::Input_DeviceGuid, section, device.guid);
+}
+
 void ControllerWidget::SaveSettings()
 {
     if (this->settingsSection.isEmpty())
     {
         return;
     }
+
+    // the input device is saved for the player,
+    // whichever profile is used
+    this->saveInputDeviceSettings();
 
     // when we're only loading the game profile,
     // and the settings match the settings of the main
@@ -2058,8 +2105,6 @@ void ControllerWidget::SaveUserProfileSettings()
 
 void ControllerWidget::SaveSettings(QString section)
 {
-    InputDevice device;
-
     std::string mainSettingsSection = this->settingsSection.toStdString();
     std::string sectionStr          = section.toStdString();
 
@@ -2087,14 +2132,8 @@ void ControllerWidget::SaveSettings(QString section)
         CoreSettingsSetValue(SettingsID::Input_UseGameProfile, this->gameSection.toStdString(), false);
     }
 
-    this->GetCurrentInputDevice(device, true);
+    this->saveInputDeviceSettings();
 
-    CoreSettingsSetValue(SettingsID::Input_PluggedIn, sectionStr, this->IsPluggedIn());
-    CoreSettingsSetValue(SettingsID::Input_DeviceName, sectionStr, device.name);
-    CoreSettingsSetValue(SettingsID::Input_DeviceType, sectionStr, static_cast<int>(device.type));
-    CoreSettingsSetValue(SettingsID::Input_DevicePath, sectionStr, device.path);
-    CoreSettingsSetValue(SettingsID::Input_DeviceSerial, sectionStr, device.serial);
-    CoreSettingsSetValue(SettingsID::Input_DeviceGuid, sectionStr, device.guid);
     CoreSettingsSetValue(SettingsID::Input_Deadzone, sectionStr, this->deadZoneSlider->value());
     CoreSettingsSetValue(SettingsID::Input_Sensitivity, sectionStr, this->analogStickSensitivitySlider->value());
     CoreSettingsSetValue(SettingsID::Input_Pak, sectionStr, this->optionsDialogSettings.ControllerPak);
@@ -2127,6 +2166,14 @@ void ControllerWidget::RevertSettings()
 
     // add all sections from profiles
     sections.append(this->profiles);
+
+    // add the player's own sections,
+    // the main one holds the input device
+    sections.append(this->settingsSection);
+    if (!this->gameSection.isEmpty())
+    {
+        sections.append(this->gameSection);
+    }
 
     // add section with profiles list
     sections.append("Rosalie's Mupen GUI - Input Plugin");
