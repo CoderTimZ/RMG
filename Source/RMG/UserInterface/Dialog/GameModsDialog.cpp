@@ -18,12 +18,13 @@
 #include <QGroupBox>
 #include <QLabel>
 #include <QLineEdit>
-#include <QListWidget>
 #include <QPushButton>
 #include <QScrollArea>
+#include <QSignalBlocker>
 #include <QSpinBox>
 #include <QTabBar>
 #include <QTabWidget>
+#include <QTreeWidget>
 #include <QVBoxLayout>
 
 #include <algorithm>
@@ -266,6 +267,8 @@ void GameModsDialog::addSettings(QWidget* parent, QFormLayout* form, const std::
 
         const std::string id = info.id;
         QWidget* widget = nullptr;
+        // (a label as tall as this, to center it on the widget's first row instead of its middle; 0: its own)
+        int labelHeight = 0;
         if (info.type == "toggle")
         {
             QCheckBox* box = new QCheckBox(parent);
@@ -349,10 +352,25 @@ void GameModsDialog::addSettings(QWidget* parent, QFormLayout* form, const std::
         }
         else if (info.type == "choices")
         {
-            // a short scrolling list of check boxes (these lists can be long: every mini-game), with the options'
-            // headings (in bold) where they change
-            QListWidget* list = new QListWidget(parent);
-            std::vector<std::pair<std::string, QListWidgetItem*>> items;
+            // check boxes (these lists can be long: every mini-game), grouped under their options' headings (in
+            // bold), which expand and collapse and count their checked options; a long list also names its checked
+            // options below it, so they can be seen with the groups collapsed
+            QWidget* box = new QWidget(parent);
+            QVBoxLayout* boxLayout = new QVBoxLayout(box);
+            boxLayout->setContentsMargins(0, 0, 0, 0);
+            QTreeWidget* tree = new QTreeWidget(box);
+            tree->setHeaderHidden(true);
+            tree->setColumnCount(1);
+            boxLayout->addWidget(tree);
+            std::vector<std::pair<std::string, QTreeWidgetItem*>> items;
+            // (each heading, its name and its options' indexes in items)
+            struct Heading
+            {
+                QTreeWidgetItem* item;
+                QString name;
+                std::vector<size_t> options;
+            };
+            std::vector<Heading> headings;
             std::string heading;
             for (size_t i = 0; i < info.options.size(); i++)
             {
@@ -360,28 +378,109 @@ void GameModsDialog::addSettings(QWidget* parent, QFormLayout* form, const std::
                 if (i < info.headings.size() && info.headings[i] != heading)
                 {
                     heading = info.headings[i];
-                    QListWidgetItem* item = new QListWidgetItem(qstring(heading), list);
+                    QTreeWidgetItem* item = new QTreeWidgetItem(tree, QStringList(qstring(heading)));
                     item->setFlags(Qt::ItemIsEnabled);
-                    QFont font = item->font();
+                    QFont font = item->font(0);
                     font.setBold(true);
-                    item->setFont(font);
+                    item->setFont(0, font);
+                    headings.push_back({item, qstring(heading), {}});
                 }
-                QListWidgetItem* item = new QListWidgetItem(qstring(option), list);
+                QTreeWidgetItem* item = headings.empty() ? new QTreeWidgetItem(tree, QStringList(qstring(option)))
+                                                         : new QTreeWidgetItem(headings.back().item,
+                                                                               QStringList(qstring(option)));
+                if (!headings.empty())
+                {
+                    headings.back().options.push_back(items.size());
+                }
                 item->setFlags(item->flags() | Qt::ItemIsUserCheckable);
-                item->setCheckState(Qt::Unchecked);
+                item->setCheckState(0, Qt::Unchecked);
                 items.push_back({option, item});
             }
-            // (all of a short list's rows; a long one scrolls)
-            const int rows = list->count() <= 10 ? std::max(1, list->count()) : (heading.empty() ? 6 : 10);
-            list->setFixedHeight(list->sizeHintForRow(0) * rows + 2 * list->frameWidth() + 2);
-            widget = list;
+            tree->setRootIsDecorated(!headings.empty());
+            // (clicking a heading expands or collapses it too)
+            connect(tree, &QTreeWidget::itemClicked, tree, [](QTreeWidgetItem* item, int) {
+                if (item->childCount() > 0)
+                {
+                    item->setExpanded(!item->isExpanded());
+                }
+            });
+            // (a fixed height: as tall as all its rows with every group expanded, up to a limit past which it
+            // scrolls; headings and check boxes can differ in height)
+            tree->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+            const int maxRows = headings.empty() ? 6 : 12;
+            tree->expandAll();
+            int height = 0;
+            int rows   = 0;
+            for (QTreeWidgetItem* item = tree->topLevelItem(0); item != nullptr && rows < maxRows;
+                 item = tree->itemBelow(item), rows++)
+            {
+                height += tree->visualItemRect(item).height();
+            }
+            tree->collapseAll();
+            tree->setFixedHeight(height + 2 * tree->frameWidth() + 2);
+            if (tree->topLevelItemCount() > 0)
+            {
+                labelHeight = tree->visualItemRect(tree->topLevelItem(0)).height() + 2 * tree->frameWidth();
+            }
+            QLabel* summary = nullptr;
+            if (items.size() > 10)
+            {
+                summary = new QLabel(box);
+                summary->setWordWrap(true);
+                summary->setTextFormat(Qt::RichText);
+                boxLayout->addWidget(summary);
+            }
+            auto update = [items, headings, tree, summary]() {
+                const QSignalBlocker blocker(tree);
+                for (const Heading& h : headings)
+                {
+                    size_t checked = 0;
+                    for (size_t index : h.options)
+                    {
+                        checked += items[index].second->checkState(0) == Qt::Checked ? 1 : 0;
+                    }
+                    h.item->setText(0, QString("%1 (%2/%3)").arg(h.name).arg(checked).arg(h.options.size()));
+                }
+                if (summary != nullptr)
+                {
+                    QStringList names;
+                    for (auto& [option, item] : items)
+                    {
+                        if (item->checkState(0) == Qt::Checked)
+                        {
+                            names.append(item->text(0));
+                        }
+                    }
+                    // (alphabetically, not by heading)
+                    names.sort(Qt::CaseInsensitive);
+                    // (the checked ones in red, so they stand out. A line only breaks between them, and after a
+                    // bullet: each name and the bullet after it stay together.)
+                    for (QString& name : names)
+                    {
+                        name = name.toHtmlEscaped();
+                    }
+                    for (qsizetype i = 0; i + 1 < names.size(); i++)
+                    {
+                        names[i] += "&nbsp;&bull;";
+                    }
+                    for (QString& name : names)
+                    {
+                        name = "<span style=\"white-space: nowrap\">" + name + "</span>";
+                    }
+                    summary->setText(names.isEmpty() ? QString("(None)") : names.join(" "));
+                    summary->setStyleSheet(names.isEmpty() ? QString() : QString("color: #e05555;"));
+                }
+            };
+            update();
+            connect(tree, &QTreeWidget::itemChanged, box, [update](QTreeWidgetItem*, int) { update(); });
+            widget = box;
             this->fields.push_back({id,
                                     [items](const GameMods::Setting& value) {
                                         for (auto& [option, item] : items)
                                         {
                                             const bool on = std::find(value.list.begin(), value.list.end(), option) !=
                                                             value.list.end();
-                                            item->setCheckState(on ? Qt::Checked : Qt::Unchecked);
+                                            item->setCheckState(0, on ? Qt::Checked : Qt::Unchecked);
                                         }
                                     },
                                     [items]() {
@@ -389,7 +488,7 @@ void GameModsDialog::addSettings(QWidget* parent, QFormLayout* form, const std::
                                         value.type = GameMods::Setting::Type::List;
                                         for (auto& [option, item] : items)
                                         {
-                                            if (item->checkState() == Qt::Checked)
+                                            if (item->checkState(0) == Qt::Checked)
                                             {
                                                 value.list.push_back(option);
                                             }
@@ -423,6 +522,10 @@ void GameModsDialog::addSettings(QWidget* parent, QFormLayout* form, const std::
         }
         QLabel* label = new QLabel(name, parent);
         label->setToolTip(tooltip);
+        if (labelHeight > 0)
+        {
+            label->setFixedHeight(labelHeight);
+        }
         form->addRow(label, widget);
     }
 }
