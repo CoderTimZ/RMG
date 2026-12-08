@@ -23,8 +23,9 @@
  *     },
  *     settings = {...},                         -- The package's settings that aren't a feature's (optional)
  *     server = "bingo_url",                     -- The text setting with the address of the server the scripts talk
- *                                               -- to (a WebSocket URL, ws:// or wss://; see server.send; optional;
- *                                               -- a feature's setting: only while the feature is on)
+ *                                               -- to (a WebSocket URL: wss:// or https://, ws:// or http://; see
+ *                                               -- server.send; optional; a feature's setting: only while the
+ *                                               -- feature is on)
  *     sections = {                              -- How the settings window shows them: a tab each (optional; without
  *                                               -- sections, the features in order, then the package's settings)
  *       {name = "Mini-games", description = "...", -- (description: optional)
@@ -35,7 +36,8 @@
  * A setting: {id = "ratio", name = "...", description = "...", type = ..., default = ..., host = true}, where id is
  * its config.<id>, and type is one of
  *   "toggle"  (on or off: true or false)
- *   "number"  (min, max, and optionally step, and integer = true for a whole number)
+ *   "number"  (min, max, and optionally step, and integer = true for a whole number, or percent = true for a fraction
+ *              shown as a percentage: 0.25 as 25%)
  *   "text"
  *   "choice"  (one of options = {"a", "b", ...}: the text)
  *   "choices" (several of options: a list of texts; options can also be under headings:
@@ -74,6 +76,7 @@ struct SettingInfo
     bool host = true;
     Setting value;    // The default (see Setting: Bool, Integer, Number, Text or List)
     double min = 0, max = 0, step = 0;
+    bool percent = false; // (a number setting's) shown as a percentage
     std::vector<std::string> options;
     std::vector<std::string> headings; // (a choices setting's) each option's heading (empty: none)
     std::vector<SettingInfo> settings; // (a group's)

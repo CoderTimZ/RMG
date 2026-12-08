@@ -299,19 +299,25 @@ void GameModsDialog::addSettings(QWidget* parent, QFormLayout* form, const std::
         }
         else if (info.type == "number")
         {
+            // (a percentage shows the fraction times 100)
+            const double scale = info.percent ? 100.0 : 1.0;
             QDoubleSpinBox* box = new QDoubleSpinBox(parent);
-            box->setDecimals(decimals_of(info.step));
-            box->setRange(info.min, info.max);
+            box->setDecimals(info.percent && info.step <= 0 ? 1 : decimals_of(info.step * scale));
+            box->setRange(info.min * scale, info.max * scale);
             if (info.step > 0)
             {
-                box->setSingleStep(info.step);
+                box->setSingleStep(info.step * scale);
+            }
+            if (info.percent)
+            {
+                box->setSuffix("%");
             }
             widget = box;
-            this->fields.push_back({id, [box](const GameMods::Setting& value) { box->setValue(value.number); },
-                                    [box]() {
+            this->fields.push_back({id, [box, scale](const GameMods::Setting& value) { box->setValue(value.number * scale); },
+                                    [box, scale]() {
                                         GameMods::Setting value;
                                         value.type   = GameMods::Setting::Type::Number;
-                                        value.number = box->value();
+                                        value.number = box->value() / scale;
                                         return value;
                                     }});
         }

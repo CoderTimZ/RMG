@@ -233,6 +233,9 @@ GameMods::SettingInfo readSetting(lua_State* L, int index, const std::string& wh
         if (!t.number("min", s.min) || !t.number("max", s.max) || !(s.min <= s.max))
             throw Error(where + ": a number setting needs min and max (min <= max)");
         t.number("step", s.step);
+        s.percent = t.flag("percent", false);
+        if (integer && s.percent)
+            throw Error(where + ": a whole number can't be a percentage");
         if (type != LUA_TNIL && type != LUA_TNUMBER)
             throw Error(w + ": not a number");
         s.value.number = type == LUA_TNIL ? s.min : lua_tonumber(L, -1);

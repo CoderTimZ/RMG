@@ -2320,6 +2320,22 @@ void testManifestServer()
     CHECK_EQ(game.server, std::string("ws://a/"));
 }
 
+void testManifestPercent()
+{
+    section("manifest: percentages");
+    const std::string base = "return {api = 1, name = 'P', games = {{name = 'X'}}, settings = {";
+    Manifest manifest;
+    std::string error;
+    CHECK(ReadManifest(base + "{id = 'f', type = 'number', min = 0, max = 1, step = 0.01, percent = true}}}", manifest,
+                       error));
+    CHECK(manifest.settings.size() == 1 && manifest.settings[0].percent);
+    CHECK(ReadManifest(base + "{id = 'f', type = 'number', min = 0, max = 1}}}", manifest, error));
+    CHECK(!manifest.settings[0].percent);
+    CHECK(!ReadManifest(base + "{id = 'f', type = 'number', min = 0, max = 100, integer = true, percent = true}}}",
+                        manifest, error));
+    CHECK(contains(error, "a whole number can't be a percentage"));
+}
+
 void testManifestSections()
 {
     section("manifest: sections and option headings");
@@ -3184,6 +3200,7 @@ int main()
     testManifest();
     testManifestServer();
     testManifestSections();
+    testManifestPercent();
     testAssets();
     testStateMerge();
     testPackage();
