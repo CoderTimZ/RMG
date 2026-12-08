@@ -147,6 +147,7 @@
     <addaction name="action_Help_Github"/>
     <addaction name="separator"/>
     <addaction name="action_Help_Update"/>
+    <addaction name="action_Help_GameModsUpdate"/>
     <addaction name="separator"/>
     <addaction name="action_Help_About"/>
    </widget>
@@ -614,6 +615,14 @@
    </property>
    <property name="text">
     <string>&amp;Check For Updates</string>
+   </property>
+  </action>
+  <action name="action_Help_GameModsUpdate">
+   <property name="icon">
+    <iconset theme="download-line"/>
+   </property>
+   <property name="text">
+    <string>Check for &amp;Game Mods Updates</string>
    </property>
   </action>
   <action name="action_Netplay_CreateSession">

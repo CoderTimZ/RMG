@@ -132,12 +132,18 @@ bool MainWindow::Init(QApplication* app, bool showUI, bool launchROM)
     this->configureActions();
     this->updateActions(false, false);
 
+    // (an RMG update comes first: the Game Mods are checked only once RMG's check offered none)
 #ifdef UPDATER
-    this->checkForUpdates(true, false);
+    this->ui_CheckGameModsAfterUpdate = true;
+    if (!this->checkForUpdates(true, false))
+    {
+        this->ui_CheckGameModsAfterUpdate = false;
+        this->gameModsUpdater->Check(true, false);
+    }
 #else
     this->action_Help_Update->setVisible(false);
-#endif // UPDATER
     this->gameModsUpdater->Check(true, false);
+#endif // UPDATER
 
 #ifdef NETPLAY_NEW
     this->setupNetplayNew();
@@ -1433,6 +1439,8 @@ void MainWindow::connectActionSignals(void)
     connect(this->action_Help_Github, &QAction::triggered, this, &MainWindow::on_Action_Help_Github);
     connect(this->action_Help_About, &QAction::triggered, this, &MainWindow::on_Action_Help_About);
     connect(this->action_Help_Update, &QAction::triggered, this, &MainWindow::on_Action_Help_Update);
+    connect(this->action_Help_GameModsUpdate, &QAction::triggered, this,
+            [this]() { this->gameModsUpdater->Check(false, true); });
 
     connect(this->action_Audio_IncreaseVolume, &QAction::triggered, this, &MainWindow::on_Action_Audio_IncreaseVolume);
     connect(this->action_Audio_DecreaseVolume, &QAction::triggered, this, &MainWindow::on_Action_Audio_DecreaseVolume);
@@ -1440,17 +1448,17 @@ void MainWindow::connectActionSignals(void)
 }
 
 #ifdef UPDATER
-void MainWindow::checkForUpdates(bool silent, bool force)
+bool MainWindow::checkForUpdates(bool silent, bool force)
 {
     if (!force && !CoreSettingsGetBoolValue(SettingsID::GUI_CheckForUpdates))
     {
-        return;
+        return false;
     }
 
     // only check for updates on releases (r<number>; a local build's version is its commit) unless forced
     if (!force && GameMods::ReleaseNumber(CoreGetVersion()) < 0)
     {
-        return;
+        return false;
     }
 
     QString dateTimeFormat = "dd-MM-yyyy_hh:mm";
@@ -1463,7 +1471,7 @@ void MainWindow::checkForUpdates(bool silent, bool force)
         lastUpdateCheckDateTime.isValid() &&
         lastUpdateCheckDateTime.addSecs(3600) > currentDateTime)
     {
-        return;
+        return false;
     }
 
     // update last update check date & time
@@ -1477,6 +1485,7 @@ void MainWindow::checkForUpdates(bool silent, bool force)
     connect(networkAccessManager, &QNetworkAccessManager::finished, this, &MainWindow::on_networkAccessManager_Finished);
     networkAccessManager->setTransferTimeout(15000);
     networkAccessManager->get(QNetworkRequest(QUrl("https://api.github.com/repos/CoderTimZ/RMG/releases/latest")));
+    return true;
 }
 #endif // UPDATER
 
@@ -1720,6 +1729,16 @@ void MainWindow::on_QGuiApplication_applicationStateChanged(Qt::ApplicationState
 #ifdef UPDATER
 void MainWindow::on_networkAccessManager_Finished(QNetworkReply* reply)
 {
+    // (at startup: the Game Mods' check, only if RMG has no update: one offered is all that's offered)
+    const bool checkGameMods = this->ui_CheckGameModsAfterUpdate;
+    this->ui_CheckGameModsAfterUpdate = false;
+    auto noUpdate = [this, checkGameMods]() {
+        if (checkGameMods)
+        {
+            this->gameModsUpdater->Check(true, false);
+        }
+    };
+
     if (reply->error())
     {
         if (!this->ui_SilentUpdateCheck)
@@ -1727,6 +1746,7 @@ void MainWindow::on_networkAccessManager_Finished(QNetworkReply* reply)
             this->showErrorMessage("Failed to check for updates", reply->errorString());
         }
         reply->deleteLater();
+        noUpdate();
         return;
     }
 
@@ -1745,6 +1765,7 @@ void MainWindow::on_networkAccessManager_Finished(QNetworkReply* reply)
         {
             Utilities::QtMessageBox::Info(this, "You're already on the latest version");
         }
+        noUpdate();
         return;
     }
 
@@ -2521,8 +2542,7 @@ void MainWindow::on_RomBrowser_EditGameMods(QString file)
         return;
     }
 
-    Dialog::GameModsDialog dialog(this, manifest, CoreGetGameModsSettings(manifest), false, newer,
-                                  [this]() { this->gameModsUpdater->Check(false, true); });
+    Dialog::GameModsDialog dialog(this, manifest, CoreGetGameModsSettings(manifest), false, newer);
     if (dialog.exec() == QDialog::Accepted && !CoreSetGameModsSettings(manifest, dialog.GetValues()))
     {
         this->showErrorMessage("CoreSetGameModsSettings() Failed", QString::fromStdString(CoreGetError()));

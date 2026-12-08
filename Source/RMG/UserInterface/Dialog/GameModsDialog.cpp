@@ -71,7 +71,7 @@ static QString tooltip_of(const std::string& text)
 
 GameModsDialog::GameModsDialog(QWidget* parent, const GameMods::Manifest& manifest,
                                const std::map<std::string, GameMods::Setting>& values, bool hostReadOnly,
-                               const std::string& newer, std::function<void(void)> checkForUpdates)
+                               const std::string& newer)
     : QDialog(parent), manifest(manifest), hostReadOnly(hostReadOnly), values(values)
 {
     this->setWindowTitle("Game Mods: " + qstring(manifest.name));
@@ -188,12 +188,6 @@ GameModsDialog::GameModsDialog(QWidget* parent, const GameMods::Manifest& manife
         }
         this->showValues(defaults);
     });
-    if (checkForUpdates)
-    {
-        QPushButton* check = buttons->addButton("Check for Updates",QDialogButtonBox::ActionRole);
-        check->setToolTip("Checks for a new release of the Game Mods (and asks before installing it).");
-        connect(check, &QPushButton::clicked, this, [checkForUpdates]() { checkForUpdates(); });
-    }
     layout->addWidget(buttons);
 
     this->showValues(values);

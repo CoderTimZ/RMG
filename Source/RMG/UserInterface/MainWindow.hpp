@@ -116,6 +116,7 @@ class MainWindow : public QMainWindow, private Ui::MainWindow
     QAction* action_Audio_ToggleVolumeMute = nullptr;
 
     bool ui_SilentUpdateCheck = false;
+    bool ui_CheckGameModsAfterUpdate = false; // (the startup check's)
 
     Utilities::GameModsUpdater* gameModsUpdater = nullptr;
 
@@ -197,7 +198,8 @@ class MainWindow : public QMainWindow, private Ui::MainWindow
     void removeActions(void);
 
 #ifdef UPDATER
-    void checkForUpdates(bool silent, bool force);
+    // false if it didn't check (turned off, not a release, or checked in the last hour)
+    bool checkForUpdates(bool silent, bool force);
 #endif // UPDATER
 
 #ifdef NETPLAY
