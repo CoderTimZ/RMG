@@ -48,6 +48,7 @@
 #include <QDesktopServices>
 #include <QGuiApplication>
 #include <QStyleFactory>
+#include <QProxyStyle>
 #include <QActionGroup> 
 #include <QFileDialog>
 #include <QMessageBox>
@@ -442,6 +443,25 @@ void MainWindow::configureUI(QApplication* app, bool showUI)
     this->setWindowTitle(this->ui_WindowTitle);
 }
 
+// the style, except that every tooltip waits the full delay: Qt shows the next
+// ones at once for a while after one hides (the fall-asleep delay), which this
+// turns off
+class FullToolTipDelayStyle : public QProxyStyle
+{
+public:
+    using QProxyStyle::QProxyStyle;
+
+    int styleHint(StyleHint hint, const QStyleOption* option, const QWidget* widget,
+                  QStyleHintReturn* returnData) const override
+    {
+        if (hint == QStyle::SH_ToolTip_FallAsleepDelay)
+        {
+            return 0;
+        }
+        return QProxyStyle::styleHint(hint, option, widget, returnData);
+    }
+};
+
 void MainWindow::configureTheme(QApplication* app)
 {
     // we have to retrieve the fallback icon theme
@@ -456,24 +476,24 @@ void MainWindow::configureTheme(QApplication* app)
     QString theme = QString::fromStdString(CoreSettingsGetStringValue(SettingsID::GUI_Theme));
     if (theme == "Native")
     {
-        // do nothing
+        app->setStyle(new FullToolTipDelayStyle(QApplication::style()->name()));
     }
 #ifdef _WIN32
     else if (theme == "Windows Vista")
     {
-        app->setStyle(QStyleFactory::create("WindowsVista"));
+        app->setStyle(new FullToolTipDelayStyle("WindowsVista"));
     }
 #endif
     else if (theme == "Fusion")
     {
         app->setPalette(QApplication::style()->standardPalette());
         app->setStyleSheet(QString());
-        app->setStyle(QStyleFactory::create("Fusion"));
+        app->setStyle(new FullToolTipDelayStyle("Fusion"));
     }
     else if (theme == "Fusion Dark")
     {
         // adapted from https://gist.github.com/QuantumCD/6245215
-        app->setStyle(QStyleFactory::create("Fusion"));
+        app->setStyle(new FullToolTipDelayStyle("Fusion"));
 
         const QColor lighterGray(75, 75, 75);
         const QColor darkGray(53, 53, 53);
@@ -518,7 +538,7 @@ void MainWindow::configureTheme(QApplication* app)
         // use Fusion as a base for the stylesheet
         app->setPalette(QApplication::style()->standardPalette());
         app->setStyleSheet(QString());
-        app->setStyle(QStyleFactory::create("Fusion"));
+        app->setStyle(new FullToolTipDelayStyle("Fusion"));
 
         // set the stylesheet theme,
         // if the file exists and can be opened
