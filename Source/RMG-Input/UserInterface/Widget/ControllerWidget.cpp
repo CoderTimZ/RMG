@@ -860,17 +860,12 @@ void ControllerWidget::on_profileComboBox_currentIndexChanged(int value)
 
 void ControllerWidget::on_profileComboBox_activated(int value)
 {
-    // when the user picks a profile with only keyboard mappings
-    // while a controller (or nothing) is selected, switch to the keyboard,
-    // profiles with both keyboard and controller mappings keep the controller
-    const InputDeviceType deviceType = this->inputDeviceComboBox->currentData().value<inputDeviceData>().device.type;
-    if (deviceType != InputDeviceType::Joystick &&
-        deviceType != InputDeviceType::None)
-    {
-        return;
-    }
-
+    // when the user picks a profile with only keyboard mappings or only
+    // controller mappings, switch to a device it works with: the keyboard,
+    // or this player's XInput slot (Automatic where there's no XInput),
+    // profiles with both keep the current device
     bool hasKeyboardMapping = false;
+    bool hasControllerMapping = false;
     for (auto& buttonSetting : this->buttonSettingMappings)
     {
         for (const int type : buttonSetting.button->GetInputType())
@@ -881,19 +876,38 @@ void ControllerWidget::on_profileComboBox_activated(int value)
             }
             else if (type != static_cast<int>(InputType::Invalid))
             {
-                return;
+                hasControllerMapping = true;
             }
         }
     }
 
-    if (!hasKeyboardMapping)
+    if (hasKeyboardMapping == hasControllerMapping)
     {
         return;
     }
 
+    // only switch away from nothing or the other kind of device
+    const InputDeviceType deviceType = this->inputDeviceComboBox->currentData().value<inputDeviceData>().device.type;
+    const InputDeviceType otherDeviceType = hasKeyboardMapping ? InputDeviceType::Joystick : InputDeviceType::Keyboard;
+    if (deviceType != otherDeviceType &&
+        deviceType != InputDeviceType::None)
+    {
+        return;
+    }
+
+    // the settings section ends with the player's index
+    const int player = this->settingsSection.section(' ', -1).toInt();
+    const std::string xinputPath = UICommon::GetXInputPath(std::clamp(player, 0, NUM_XINPUT_SLOTS - 1));
+
     for (int i = 0; i < this->inputDeviceComboBox->count(); i++)
     {
-        if (this->inputDeviceComboBox->itemData(i).value<inputDeviceData>().device.type == InputDeviceType::Keyboard)
+        const InputDevice device = this->inputDeviceComboBox->itemData(i).value<inputDeviceData>().device;
+        if (hasKeyboardMapping ? device.type == InputDeviceType::Keyboard :
+#ifdef _WIN32
+                                 device.path == xinputPath)
+#else
+                                 device.type == InputDeviceType::Automatic)
+#endif // _WIN32
         {
             this->inputDeviceComboBox->setCurrentIndex(i);
             return;
