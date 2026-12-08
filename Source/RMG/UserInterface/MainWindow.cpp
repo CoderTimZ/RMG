@@ -61,6 +61,35 @@
 #include <QDir>
 #include <QUrl>
 
+#ifdef _WIN32
+#include <windows.h>
+#endif
+
+// test mode with N64TEST_WINDOW=minimized: the window stays minimized, and never takes the focus from the player
+static bool test_window_minimized(void)
+{
+    const char* window = std::getenv("N64TEST_WINDOW");
+    return std::getenv("N64TEST") != nullptr && window != nullptr && std::string(window) == "minimized";
+}
+
+static void minimize_test_window(QWidget* widget)
+{
+    if (!test_window_minimized())
+    {
+        return;
+    }
+#ifdef _WIN32
+    // (the window's own state: Qt's can say minimized when it isn't)
+    HWND window = reinterpret_cast<HWND>(widget->winId());
+    if (!IsIconic(window))
+    {
+        ShowWindow(window, SW_SHOWMINNOACTIVE);
+    }
+#else
+    widget->setWindowState(widget->windowState() | Qt::WindowMinimized);
+#endif
+}
+
 #ifdef KCA_DRAG_DROP
 #include <KUrlMimeData>
 #endif
@@ -2296,6 +2325,7 @@ void MainWindow::on_Action_Audio_ToggleVolumeMute(void)
 
 void MainWindow::on_Emulation_Started(void)
 {
+    minimize_test_window(this);
     // only clear log dialog when we've gone over the limit
     if (this->logDialog.GetLineCount() >= 500000)
     {
@@ -2681,6 +2711,7 @@ void MainWindow::on_VidExt_SetWindowedMode(int width, int height, int bps, int f
     {
         this->on_VidExt_ResizeWindow(width, height);
     }
+    minimize_test_window(this);
 }
 
 void MainWindow::on_VidExt_SetFullscreenMode(int width, int height, int bps, int flags)
@@ -2820,12 +2851,14 @@ void MainWindow::on_VidExt_ResizeWindow(int width, int height)
         }
     }
 
-    if (this->isMaximized() || this->isMinimized())
+    // (a minimized test window stays minimized: showNormal would take the focus from the player)
+    if (this->isMaximized() || (this->isMinimized() && !test_window_minimized()))
     {
         this->showNormal();
     }
 
     this->resize(width, height);
+    minimize_test_window(this);
 
     // we've force set the size once,
     // we can safely disable it now

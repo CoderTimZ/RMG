@@ -223,9 +223,18 @@ struct Snapshot
 std::map<uint32_t, Snapshot> l_Snapshots;
 std::vector<std::vector<uint8_t>> l_SpareBuffers;
 std::vector<uint8_t> l_SaveBuffer; // (StateSave's)
+bool l_SaveVanilla = false;        // (test mode: the next save state has no scripts' state, see test.save_state)
+std::vector<std::string> l_TestErrors; // (test mode: the scripts' errors since test.errors() last took them)
 
 void output(int level, const std::string& text)
 {
+    // (test mode: every error is one the tests see, and the tests' log has it)
+    if (l_Game.test && level == M64MSG_ERROR)
+    {
+        l_TestErrors.push_back(text);
+        if (l_Emulator.test.log != nullptr)
+            l_Emulator.test.log(("ERROR " + text).c_str());
+    }
     if (level == M64MSG_ERROR && !l_ErrorsShown.insert(text).second)
         return;
     if (l_Emulator.message != nullptr)
@@ -405,6 +414,9 @@ struct Entry
 void stopScripts(const std::string& why)
 {
     message(M64MSG_ERROR, "Game Mods: " + why + ": the scripts are stopped");
+    // (test mode: the tests' driver stopped with them, so the runner has to go on without it)
+    if (l_Game.test && l_Emulator.test.log != nullptr)
+        l_Emulator.test.log(("SCRIPTS STOPPED " + why).c_str());
     l_Phase = Phase::Off;
     for (int kind = 0; kind < 3; ++kind)
     {
@@ -956,7 +968,7 @@ uint32_t checkAddress(lua_State* T, int index)
 uint32_t ramOffset(lua_State* T, uint32_t addr, uint32_t size)
 {
     if ((addr & 0xC0000000u) != 0x80000000u || (addr & (size - 1)) != 0 || (addr & 0x1FFFFFFFu) + size > l_RdramSize)
-        luaL_error(T, "0x%08X isn't a %d-byte address in RDRAM", addr, (int)size);
+        luaL_error(T, "%s", format("0x%08X isn't a %d-byte address in RDRAM", addr, (int)size).c_str());
     return addr & 0x1FFFFFFFu;
 }
 
@@ -2430,8 +2442,9 @@ int checkPort(lua_State* T, int index)
 }
 
 // test.input(port, buttons): the controller's input from now on (the whole BUTTONS word: buttons in the low 16 bits,
-// the stick's X in the third byte and Y in the fourth), before the scripts' on_input; test.input(port, nil): the
-// controller's own again
+// the stick's X in the third byte and Y in the fourth), before the scripts' on_input; test.input(port, nil): let go
+// (nothing pressed: test mode never reads the real controllers, so a test plays the same whatever is pressed on them,
+// or typed into a test window that has the focus)
 int test_input(lua_State* T)
 {
     int port = checkPort(T, 1);
@@ -2455,10 +2468,57 @@ int test_load_state(lua_State* T)
     lua_pushboolean(T, l_Emulator.test.loadState != nullptr && l_Emulator.test.loadState(path));
     return 1;
 }
+// test.save_state(path, true): a "vanilla" one, without the scripts' state (loading it, the scripts start over)
 int test_save_state(lua_State* T)
 {
     const char* path = luaL_checkstring(T, 1);
-    lua_pushboolean(T, l_Emulator.test.saveState != nullptr && l_Emulator.test.saveState(path));
+    bool vanilla = lua_toboolean(T, 2) != 0;
+    bool ok = l_Emulator.test.saveState != nullptr && l_Emulator.test.saveState(path);
+    if (ok && vanilla)
+        l_SaveVanilla = true;
+    lua_pushboolean(T, ok);
+    return 1;
+}
+
+// test.exists(path): whether a file exists (relative to RMG's folder)
+int test_exists(lua_State* T)
+{
+    const char* path = luaL_checkstring(T, 1);
+    lua_pushboolean(T, l_Emulator.test.exists != nullptr && l_Emulator.test.exists(path));
+    return 1;
+}
+
+// test.restart(names, config): the scripts start over once the frame ends (a new Lua state, from the package's files
+// read again), to run these tests with these settings ("id=value;...", over the defaults with every feature off)
+int test_restart(lua_State* T)
+{
+    const char* names = luaL_checkstring(T, 1);
+    const char* config = luaL_optstring(T, 2, "");
+    if (l_Emulator.test.restart == nullptr)
+        return luaL_error(T, "test.restart: this RMG can't");
+    l_Emulator.test.restart(names, config);
+    return 0;
+}
+
+// test.reset(): a hard reset of the game (it boots again; the scripts go on)
+int test_reset(lua_State* T)
+{
+    (void)T;
+    if (l_Emulator.test.reset != nullptr)
+        l_Emulator.test.reset();
+    return 0;
+}
+
+// test.errors(): the scripts' errors since the last call (a list of their messages)
+int test_errors(lua_State* T)
+{
+    lua_createtable(T, static_cast<int>(l_TestErrors.size()), 0);
+    for (size_t i = 0; i < l_TestErrors.size(); ++i)
+    {
+        lua_pushlstring(T, l_TestErrors[i].data(), l_TestErrors[i].size());
+        lua_rawseti(T, -2, static_cast<lua_Integer>(i + 1));
+    }
+    l_TestErrors.clear();
     return 1;
 }
 
@@ -2576,12 +2636,15 @@ void runDriver()
         std::string line = std::string("the tests stopped: ") + lua_tostring(L, -1);
         lua_pop(L, 1);
         output(M64MSG_ERROR, "Game Mods: " + line);
+        // (the runner waits on the driver: it learns the run is over, and RMG waits for the next tests)
         if (l_Emulator.test.log != nullptr)
-            l_Emulator.test.log(line.c_str());
+            l_Emulator.test.log(("ABORT " + line).c_str());
     }
     luaL_unref(L, LUA_REGISTRYINDEX, l_DriverRef);
     l_DriverRef = LUA_NOREF;
     l_Driver = nullptr;
+    if (status != LUA_OK && l_Emulator.test.stop != nullptr)
+        l_Emulator.test.stop();
 }
 
 // --- Random numbers: each module's own stream (Random.hpp) ---
@@ -2892,11 +2955,14 @@ bool startScripts()
             {"polls", test_polls}, {"load_state", test_load_state}, {"save_state", test_save_state},
             {"loads", test_loads}, {"screenshot", test_screenshot}, {"newest_screenshot", test_newest_screenshot},
             {"speed_limiter", test_speed_limiter}, {"stop", test_stop}, {"log", test_log}, {"clock", test_clock},
-            {"seed", test_seed}, {"message", test_message}, {"sent", test_sent}, {nullptr, nullptr}};
+            {"seed", test_seed}, {"message", test_message}, {"sent", test_sent}, {"exists", test_exists},
+            {"restart", test_restart}, {"reset", test_reset}, {"errors", test_errors}, {nullptr, nullptr}};
         setFunctions("test", testFunctions);
         lua_getglobal(L, "test");
         lua_pushstring(L, l_Game.testNames.c_str());
         lua_setfield(L, -2, "names");
+        lua_pushstring(L, l_Game.testConfig.c_str());
+        lua_setfield(L, -2, "config");
         lua_pushstring(L, l_Game.testArg.c_str());
         lua_setfield(L, -2, "arg");
         lua_createtable(L, static_cast<int>(l_Game.testModules.size()), 0);
@@ -3478,7 +3544,24 @@ void Stop(void)
     l_SaveBuffer.clear();
     l_Netplay = false;
     l_ErrorsShown.clear();
+    l_SaveVanilla = false;
+    l_TestErrors.clear();
     closeScripts();
+}
+
+void Restart(const Game& game)
+{
+    // (the core keeps its hooks while the game runs: they're taken out here, as Start expects none)
+    for (int kind = 0; kind < 3; ++kind)
+    {
+        for (uint32_t word : l_CoreHooks[kind])
+            if (l_SetHook != nullptr)
+                l_SetHook(0x80000000u | (word << 2), kind, 0);
+        l_CoreHooks[kind].clear();
+        l_HookCounts[kind].clear();
+    }
+    Emulator emulator = l_Emulator;
+    Start(emulator, game);
 }
 
 bool Running(void)
@@ -3493,8 +3576,7 @@ void Input(int port, unsigned int* buttons)
     if (l_Game.test)
     {
         ++l_InputPolls[port];
-        if (l_TestHolding[port])
-            *buttons = l_TestInput[port];
+        *buttons = l_TestHolding[port] ? l_TestInput[port] : 0;
     }
     try
     {
@@ -3709,6 +3791,11 @@ void StateSave(const void** data, uint32_t* size)
 {
     *data = nullptr;
     *size = 0;
+    if (l_SaveVanilla)
+    {
+        l_SaveVanilla = false;
+        return;
+    }
     if (!running())
         return;
     try

@@ -178,7 +178,8 @@ typedef enum {
   M64CMD_SET_PAUSED_CALLBACK, /* a m64p_frame_callback the core calls on the emulation thread about every 10 ms while
                                  the game is paused, with the current frame number (RMG's Lua scripts run on it) */
   M64CMD_SET_INPUT_CALLBACK,  /* a m64p_controller_callback for the controller reads the game gets an answer to */
-  M64CMD_SET_MOD_CALLBACKS    /* a m64p_mod_callbacks (or NULL) for the frontend's game mods */
+  M64CMD_SET_MOD_CALLBACKS,   /* a m64p_mod_callbacks (or NULL) for the frontend's game mods */
+  M64CMD_SAVE_MEMORY          /* the game's save memory (see m64p_save_memory) */
 } m64p_command;
 
 /* M64CMD_SET_INPUT_CALLBACK: called on the emulation thread for each controller the game read, with its port (0-3)
@@ -262,6 +263,26 @@ typedef struct {
   void (*netplay_drop_state)(uint32_t frame);
   uint64_t (*netplay_state_hash)(void);
 } m64p_mod_callbacks;
+
+/* M64CMD_SAVE_MEMORY: the game's save memory, which save states don't hold: the cartridge's EEPROM, SRAM and FlashRAM,
+ * and the four Controller Paks (M64SAVE_*), while a game runs. ParamInt is the operation: M64SAVE_GET fills the
+ * m64p_save_memory at ParamPtr with the live buffers (the frontend may read and change them on the emulation thread,
+ * between frames; what the game saves is written to the save files as usual), M64SAVE_FORMAT empties them all, as with
+ * no save files (the Controller Paks formatted with fixed serial numbers), for a test that starts from nothing. */
+typedef enum {
+  M64SAVE_EEPROM = 0,
+  M64SAVE_SRAM,
+  M64SAVE_FLASHRAM,
+  M64SAVE_MEMPAKS,
+  M64SAVE_COUNT
+} m64p_save_kind;
+
+typedef struct {
+  unsigned char* data[M64SAVE_COUNT];
+  unsigned int size[M64SAVE_COUNT];
+} m64p_save_memory;
+
+enum { M64SAVE_GET = 0, M64SAVE_FORMAT = 1 };
 
 /* m64p_mod_callbacks.netplay_frame's flags */
 #define NETPLAY_FRAME_RERUN   1
