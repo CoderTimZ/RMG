@@ -45,7 +45,11 @@ GameModsServer::GameModsServer(QObject* parent) : QObject(parent)
         this->retry.start();
     };
     connect(&this->socket, &QWebSocket::stateChanged, this, failed);
+#if QT_VERSION >= QT_VERSION_CHECK(6, 5, 0)
     connect(&this->socket, &QWebSocket::errorOccurred, this, failed);
+#else // (Qt 6.4, as Ubuntu 24.04 has: the signal's earlier name)
+    connect(&this->socket, qOverload<QAbstractSocket::SocketError>(&QWebSocket::error), this, failed);
+#endif
     connect(&this->socket, &QWebSocket::textMessageReceived, this, [this](const QString& text) {
         if (this->wanted)
         {
