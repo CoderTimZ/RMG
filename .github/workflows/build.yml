@@ -232,6 +232,8 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           VERSION: r${{ github.run_number }}
+          # (the pushed commit's date, as the build shows it: RMG_FULL_VERSION)
+          COMMIT_TIME: ${{ github.event.head_commit.timestamp }}
         run: |
           mkdir release
           (cd "artifacts/RMG-Portable-Windows64-$VERSION" && zip -q -r "../../release/RMG-Portable-Windows64-$VERSION.zip" .)
@@ -239,7 +241,7 @@ jobs:
           cp "artifacts/RMG-Portable-Linux64-$VERSION/"*.AppImage release/
           ls -l release
           gh release create "$VERSION" release/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
-            --title "$VERSION · $(date -u +%Y-%m-%d) · ${GITHUB_SHA::8}" \
+            --title "$VERSION • ${COMMIT_TIME::10} • ${GITHUB_SHA::8}" \
             --notes "Built from ${GITHUB_SHA::8}. RMG updates itself from the latest release (Help > Check for Updates)."
         shell: bash
       - name: Keep the 10 newest releases

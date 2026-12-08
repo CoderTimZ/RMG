@@ -32,7 +32,13 @@ UpdateDialog::UpdateDialog(QWidget *parent, QJsonObject jsonObject, bool forced)
 
     this->jsonObject = jsonObject;
 
-    this->label->setText(jsonObject.value("tag_name").toString() + " Available");
+    // (the release's title is its full version, e.g. "r12 • 2026-12-08 • 6a9f19df")
+    QString version = jsonObject.value("name").toString();
+    if (version.isEmpty())
+    {
+        version = jsonObject.value("tag_name").toString();
+    }
+    this->label->setText(version + " Available");
     this->textEdit->setText(jsonObject.value("body").toString());
 
     // change ok button text to 'Update'

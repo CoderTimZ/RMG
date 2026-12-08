@@ -16,7 +16,7 @@
 std::string CoreGetVersion(void);
 
 // returns the version to show the user: a release's version with its
-// commit's date and the commit (e.g. "r12, 2026-12-08, 6a9f19df"),
+// commit's date and the commit (e.g. "r12 • 2026-12-08 • 6a9f19df"),
 // otherwise the same as CoreGetVersion()
 std::string CoreGetFullVersion(void);
 
