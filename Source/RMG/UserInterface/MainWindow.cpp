@@ -49,6 +49,7 @@
 #include <QGuiApplication>
 #include <QStyleFactory>
 #include <QProxyStyle>
+#include <QStyleOption>
 #include <QActionGroup> 
 #include <QFileDialog>
 #include <QMessageBox>
@@ -465,6 +466,23 @@ public:
             return 0;
         }
         return QProxyStyle::styleHint(hint, option, widget, returnData);
+    }
+
+    // the Windows 11 style draws scroll bars thin until the mouse is over them;
+    // draw them as if it always were, so they're always full width
+    void drawComplexControl(ComplexControl control, const QStyleOptionComplex* option, QPainter* painter,
+                            const QWidget* widget) const override
+    {
+        const QStyleOptionSlider* slider = qstyleoption_cast<const QStyleOptionSlider*>(option);
+        if (control == QStyle::CC_ScrollBar && slider != nullptr &&
+            this->baseStyle()->name().compare("windows11", Qt::CaseInsensitive) == 0)
+        {
+            QStyleOptionSlider expanded(*slider);
+            expanded.state |= QStyle::State_MouseOver;
+            QProxyStyle::drawComplexControl(control, &expanded, painter, widget);
+            return;
+        }
+        QProxyStyle::drawComplexControl(control, option, painter, widget);
     }
 };
 
