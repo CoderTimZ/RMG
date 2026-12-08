@@ -49,12 +49,15 @@ jobs:
             libegl1-mesa-dev libdbus-1-dev libibus-1.0-dev libudev-dev
       - name: Prepare Environment
         run: |
-          # (a push to the fork's master is a release, r<run number>: see the release job)
+          # (a push to the fork's master is a release, r<run number>: see the release job; releases have no legacy
+          # netplay, which the other builds still build)
           if [[ "${{ github.repository }}" == "CoderTimZ/RMG" && "${{ github.event_name }}" == "push" && "${{ github.ref }}" == "refs/heads/master" ]]; then
             echo "RMG_RELEASE_VERSION=r${{ github.run_number }}" >> $GITHUB_ENV
             echo "GIT_REVISION=r${{ github.run_number }}" >> $GITHUB_ENV
+            echo "LEGACY_NETPLAY=OFF" >> $GITHUB_ENV
           else
             echo "GIT_REVISION=$(git describe --tags --always)" >> $GITHUB_ENV
+            echo "LEGACY_NETPLAY=${{ matrix.features }}" >> $GITHUB_ENV
           fi
       - name: Build SDL3
         run: |
@@ -96,7 +99,7 @@ jobs:
     
           mkdir $build_dir Bin/ -p
           cmake -S "$src_dir" -B "$build_dir" -DCMAKE_BUILD_TYPE="${{ matrix.configuration }}" \
-                -DNETPLAY=${{ matrix.features }} \
+                -DNETPLAY="$LEGACY_NETPLAY" \
                 -DVRU=${{ matrix.features }} \
                 -DUSE_ANGRYLION=${{ matrix.features }} \
                 -DUPDATER=${{ matrix.features }} \
@@ -163,12 +166,15 @@ jobs:
             git
       - name: Prepare Environment
         run: |
-          # (a push to the fork's master is a release, r<run number>: see the release job)
+          # (a push to the fork's master is a release, r<run number>: see the release job; releases have no legacy
+          # netplay, which the other builds still build)
           if ("${{ github.repository }}" -eq "CoderTimZ/RMG" -and "${{ github.event_name }}" -eq "push" -and "${{ github.ref }}" -eq "refs/heads/master") {
             $env:revision = "r${{ github.run_number }}"
             echo "RMG_RELEASE_VERSION=$env:revision" >> $env:GITHUB_ENV
+            echo "LEGACY_NETPLAY=OFF" >> $env:GITHUB_ENV
           } else {
             $env:revision = git describe --tags --always
+            echo "LEGACY_NETPLAY=${{ matrix.features }}" >> $env:GITHUB_ENV
           }
           echo "GIT_REVISION=$env:revision" >> $env:GITHUB_ENV
         shell: pwsh
@@ -178,7 +184,7 @@ jobs:
           export build_dir="$(pwd)/Build/${{ matrix.configuration }}"
 
           cmake -S "$src_dir" -B "$build_dir" -DCMAKE_BUILD_TYPE="${{ matrix.configuration }}" \
-                -DNETPLAY=${{ matrix.features }} \
+                -DNETPLAY="$LEGACY_NETPLAY" \
                 -DVRU=${{ matrix.features }} \
                 -DUSE_ANGRYLION=${{ matrix.features }} \
                 -DUPDATER=${{ matrix.features }} \
