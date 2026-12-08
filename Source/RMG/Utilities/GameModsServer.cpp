@@ -29,8 +29,10 @@ GameModsServer::GameModsServer(QObject* parent) : QObject(parent)
     connect(&this->socket, &QWebSocket::connected, this, [this]() {
         CoreGameModsServerStatus(this->generation, true, {});
     });
-    connect(&this->socket, &QWebSocket::stateChanged, this, [this](QAbstractSocket::SocketState state) {
-        if (state != QAbstractSocket::UnconnectedState || !this->wanted || this->retry.isActive())
+    // (a connection that closes or fails is tried again; some failures, like an address it can't use, are only an
+    // error, with no change of state)
+    auto failed = [this]() {
+        if (this->socket.state() != QAbstractSocket::UnconnectedState || !this->wanted || this->retry.isActive())
         {
             return;
         }
@@ -41,7 +43,9 @@ GameModsServer::GameModsServer(QObject* parent) : QObject(parent)
         }
         CoreGameModsServerStatus(this->generation, false, why.toStdString());
         this->retry.start();
-    });
+    };
+    connect(&this->socket, &QWebSocket::stateChanged, this, failed);
+    connect(&this->socket, &QWebSocket::errorOccurred, this, failed);
     connect(&this->socket, &QWebSocket::textMessageReceived, this, [this](const QString& text) {
         if (this->wanted)
         {
@@ -81,7 +85,17 @@ void GameModsServer::connectTo(const QString& url, int generation)
     this->socket.abort();
     this->wanted     = true;
     this->generation = generation;
-    this->url        = QUrl(url);
+    // (a site's address, as the site shows it: its WebSocket is at the same address, wss:// for https://, ws:// for
+    // http://, and wss:// without one)
+    this->url = QUrl(url.contains("://") ? url : "wss://" + url);
+    if (this->url.scheme() == "https")
+    {
+        this->url.setScheme("wss");
+    }
+    else if (this->url.scheme() == "http")
+    {
+        this->url.setScheme("ws");
+    }
     this->socket.open(this->url);
 }
 
