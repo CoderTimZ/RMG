@@ -44,7 +44,25 @@ endif()
 # a release's version instead (CI passes r<run number> on pushes to master),
 # which RMG's updater compares with the latest release's
 set(RMG_RELEASE_VERSION "" CACHE STRING "A release's version (r<number>); empty: the commit")
+# what RMG shows (the title bar, About): a release's version with its commit's
+# date and the commit, e.g. "r12, 2026-12-08, 6a9f19df"; otherwise the commit
+set(RMG_FULL_VERSION "${GIT_VERSION}")
 if (RMG_RELEASE_VERSION)
+    set(GIT_COMMIT_DATE "")
+    if (GIT_FOUND)
+        execute_process(
+            COMMAND ${GIT_EXECUTABLE} log -1 --format=%cd --date=short
+            WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+            OUTPUT_VARIABLE GIT_COMMIT_DATE
+            ERROR_QUIET
+            OUTPUT_STRIP_TRAILING_WHITESPACE
+        )
+    endif()
+    if (GIT_COMMIT_DATE)
+        set(RMG_FULL_VERSION "${RMG_RELEASE_VERSION}, ${GIT_COMMIT_DATE}, ${GIT_VERSION}")
+    else()
+        set(RMG_FULL_VERSION "${RMG_RELEASE_VERSION}, ${GIT_VERSION}")
+    endif()
     set(GIT_VERSION "${RMG_RELEASE_VERSION}")
 endif()
 

@@ -15,4 +15,9 @@
 // returns the current RMG-Core version (as string)
 std::string CoreGetVersion(void);
 
+// returns the version to show the user: a release's version with its
+// commit's date and the commit (e.g. "r12, 2026-12-08, 6a9f19df"),
+// otherwise the same as CoreGetVersion()
+std::string CoreGetFullVersion(void);
+
 #endif // CORE_VERSION_HPP

@@ -18,7 +18,7 @@ AboutDialog::AboutDialog(QWidget* parent) : QDialog(parent)
     this->setupUi(this);
     // prepare modified html w/ version
     QString html = this->textBrowser->toHtml();
-    html.replace("{version}", QString::fromStdString(CoreGetVersion()));
+    html.replace("{version}", QString::fromStdString(CoreGetFullVersion()));
     // show modified html
     this->textBrowser->setHtml(html);
 }

@@ -196,7 +196,7 @@ int main(int argc, char **argv)
 #endif
 
     QCoreApplication::setApplicationName("Rosalie's Mupen GUI");
-    QCoreApplication::setApplicationVersion(QString::fromStdString(CoreGetVersion()));
+    QCoreApplication::setApplicationVersion(QString::fromStdString(CoreGetFullVersion()));
 
     // setup commandline parser
     QCommandLineParser parser;

@@ -612,7 +612,7 @@ QString MainWindow::getWindowTitle(void)
     else
     {
         windowTitle += " (";
-        windowTitle += QString::fromStdString(CoreGetVersion());
+        windowTitle += QString::fromStdString(CoreGetFullVersion());
         windowTitle += ")";
     }
 
