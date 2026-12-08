@@ -956,7 +956,7 @@ uint32_t checkAddress(lua_State* T, int index)
 uint32_t ramOffset(lua_State* T, uint32_t addr, uint32_t size)
 {
     if ((addr & 0xC0000000u) != 0x80000000u || (addr & (size - 1)) != 0 || (addr & 0x1FFFFFFFu) + size > l_RdramSize)
-        luaL_error(T, "0x%08X isn't a %d-byte address in RDRAM", addr, (int)size);
+        luaL_error(T, "%s", format("0x%08X isn't a %d-byte address in RDRAM", addr, (int)size).c_str());
     return addr & 0x1FFFFFFFu;
 }
 
