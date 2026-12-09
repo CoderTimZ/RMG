@@ -614,7 +614,7 @@
     <iconset theme="download-line"/>
    </property>
    <property name="text">
-    <string>&amp;Check For Updates</string>
+    <string>Check for &amp;RMG Updates</string>
    </property>
   </action>
   <action name="action_Help_GameModsUpdate">
@@ -622,7 +622,7 @@
     <iconset theme="download-line"/>
    </property>
    <property name="text">
-    <string>Check for &amp;Game Mods Updates</string>
+    <string>Check for &amp;Mod Updates</string>
    </property>
   </action>
   <action name="action_Netplay_CreateSession">

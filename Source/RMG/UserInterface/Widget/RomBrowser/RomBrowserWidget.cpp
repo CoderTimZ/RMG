@@ -234,7 +234,7 @@ RomBrowserWidget::RomBrowserWidget(QWidget *parent) : QWidget(parent)
     this->action_EditGameInputSettings->setIcon(QIcon::fromTheme("gamepad-line"));
     this->action_EditCheats->setText("Edit Cheats");
     this->action_EditCheats->setIcon(QIcon::fromTheme("code-box-line"));
-    this->action_EditGameMods->setText("Game Mods...");
+    this->action_EditGameMods->setText("Edit Mod Settings");
     this->action_EditGameMods->setIcon(QIcon::fromTheme("file-list-line"));
     this->action_ResetColumnSizes->setText("Reset Column Sizes");
     this->action_ResetColumnSizes->setIcon(QIcon::fromTheme("restart-line"));

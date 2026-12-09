@@ -242,7 +242,7 @@ jobs:
           ls -l release
           gh release create "$VERSION" release/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
             --title "$VERSION • ${COMMIT_TIME::10} • ${GITHUB_SHA::8}" \
-            --notes "Built from ${GITHUB_SHA::8}. RMG updates itself from the latest release (Help > Check for Updates)."
+            --notes "Built from ${GITHUB_SHA::8}. RMG updates itself from the latest release (Help > Check for RMG Updates)."
         shell: bash
       - name: Keep the 10 newest releases
         env:

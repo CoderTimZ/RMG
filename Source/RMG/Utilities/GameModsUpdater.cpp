@@ -17,6 +17,8 @@
 #include <QDateTime>
 #include <QDir>
 #include <QFile>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QMessageBox>
 #include <QNetworkReply>
 #include <QProgressDialog>
@@ -72,8 +74,9 @@ void GameModsUpdater::released(QNetworkReply* reply, bool silent)
         return;
     }
 
+    const QByteArray json = reply->readAll();
     std::string tag, url;
-    if (!GameMods::ReadRelease(reply->readAll().toStdString(), ZIP_NAME, tag, url) || GameMods::ReleaseNumber(tag) < 0)
+    if (!GameMods::ReadRelease(json.toStdString(), ZIP_NAME, tag, url) || GameMods::ReleaseNumber(tag) < 0)
     {
         this->busy = false;
         if (!silent)
@@ -86,12 +89,18 @@ void GameModsUpdater::released(QNetworkReply* reply, bool silent)
 
     const std::string installed = CoreGetDownloadedGameModsVersion();
     const QString version = QString::fromStdString(tag);
+    // (the release's title is its full version, e.g. "r12 • 2026-12-08 • 6a9f19df")
+    QString fullVersion = QJsonDocument::fromJson(json).object().value("name").toString();
+    if (fullVersion.isEmpty())
+    {
+        fullVersion = version;
+    }
     if (GameMods::ReleaseNumber(tag) <= GameMods::ReleaseNumber(installed))
     {
         this->busy = false;
         if (!silent)
         {
-            QtMessageBox::Info(this->parent, "The Game Mods are up to date (" + version + ")");
+            QtMessageBox::Info(this->parent, "The Game Mods are up to date (" + fullVersion + ")");
         }
         return;
     }
@@ -99,7 +108,7 @@ void GameModsUpdater::released(QNetworkReply* reply, bool silent)
     const QString have = installed.empty() ? "You have none downloaded yet."
                                            : "You have " + QString::fromStdString(installed) + ".";
     if (QMessageBox::question(this->parent, "Game Mods update",
-                              "The Game Mods " + version + " are out. " + have + "\n\nInstall them?") !=
+                              "The Game Mods " + fullVersion + " are out. " + have + "\n\nInstall them?") !=
         QMessageBox::Yes)
     {
         this->busy = false;

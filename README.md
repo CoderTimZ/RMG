@@ -11,16 +11,16 @@ Builds of this fork are on [GitHub Releases](https://github.com/CoderTimZ/RMG/re
 * **Windows:** the installer or the portable zip
 * **Linux:** the AppImage
 
-Every push to `master` makes a release named `r<number>`. Release builds check this fork's releases for updates at startup, and can be checked by hand under Help.
+Every push to `master` makes a release named `r<number>`. Release builds check this fork's releases for updates at startup, and can be checked by hand with Help > **Check for RMG Updates**.
 
 ## What's Different From Upstream
 
 ### Game Mods
 
-Game Mods are Lua mods that RMG runs while a game plays, with the dynamic recompiler. Each mod package has a manifest that describes its features and settings, and RMG builds a per-game settings dialog from it (tabs, check boxes, drop-downs, numbers and percentages), opened by right-clicking a game in the ROM list and choosing **Game Mods...**.
+Game Mods are Lua mods that RMG runs while a game plays, with the dynamic recompiler. Each mod package has a manifest that describes its features and settings, and RMG builds a per-game settings dialog from it (tabs, check boxes, drop-downs, numbers and percentages), opened by right-clicking a game in the ROM list and choosing **Edit Mod Settings**.
 
 * The packages live in [CoderTimZ/N64-Game-Mods](https://github.com/CoderTimZ/N64-Game-Mods): Mario Party 1, 2 and 3, and Mario Golf.
-* RMG downloads them and offers updates when a new release is out (Help > **Check for Game Mods Updates**). A `Data/GameMods` folder of your own takes priority over downloaded packages, for working on mods.
+* RMG downloads them and offers updates when a new release is out (Help > **Check for Mod Updates**). A `Data/GameMods` folder of your own takes priority over downloaded packages, for working on mods.
 * Mods can connect to a server set in their settings, such as a bingo board.
 * Game Mods run deterministically (fixed Lua settings and correctly rounded math), so they stay in sync in netplay.
 
