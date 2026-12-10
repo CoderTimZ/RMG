@@ -34,6 +34,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <functional>
 #include <fstream>
 #include <deque>
 #include <locale>
@@ -102,36 +103,33 @@ struct l_Package
     GameMods::Manifest Manifest;
 };
 
-// the Game Mods folders, in priority order: the user's (their own mods, or a clone of the mods' repository), the
-// downloaded mods (see CoreGetDownloadedGameModsDirectory), then the install's (once each if two are the same, as the
-// user's and the install's are in a portable RMG). In test mode, N64TEST_GAME_MODS names a folder that comes first
-// (a clone of the mods' repository, say, so the tests run its packages as they are).
+// the Game Mods folders: N64GameMods (the mods' release, see CoreGetN64GameModsDirectory), then UserGameMods (everyone
+// else's packages, see CoreGetUserGameModsDirectory). In test mode, N64TEST_GAME_MODS names the folders instead,
+// separated by ; (a clone of the mods' repository, say, and its samples, so the tests run their packages as they are,
+// and only those; the first has the standard library)
 static std::vector<std::filesystem::path> game_mods_folders(void)
 {
-    std::vector<std::filesystem::path> folders;
-    std::vector<std::filesystem::path> candidates = {CoreGetUserDataDirectory() / "GameMods",
-                                                     CoreGetDownloadedGameModsDirectory(),
-                                                     CoreGetSharedDataDirectory() / "GameMods"};
-    const char* testFolder = std::getenv("N64TEST_GAME_MODS");
-    if (std::getenv("N64TEST") != nullptr && testFolder != nullptr && testFolder[0] != '\0')
+    const char* testFolders = std::getenv("N64TEST_GAME_MODS");
+    if (std::getenv("N64TEST") != nullptr && testFolders != nullptr && testFolders[0] != '\0')
     {
-        candidates.insert(candidates.begin(), std::filesystem::path(reinterpret_cast<const char8_t*>(testFolder)));
-    }
-    for (const std::filesystem::path& folder : candidates)
-    {
-        std::error_code error;
-        if (std::none_of(folders.begin(), folders.end(), [&](const std::filesystem::path& f) {
-                return f == folder || std::filesystem::equivalent(f, folder, error);
-            }))
+        std::vector<std::filesystem::path> folders;
+        std::stringstream all(testFolders);
+        std::string folder;
+        while (std::getline(all, folder, ';'))
         {
-            folders.push_back(folder);
+            if (!folder.empty())
+            {
+                folders.push_back(std::filesystem::path(reinterpret_cast<const char8_t*>(folder.c_str())));
+            }
         }
+        return folders;
     }
-    return folders;
+    return {CoreGetN64GameModsDirectory(), CoreGetUserGameModsDirectory()};
 }
 
-// the packages in the Game Mods folders (each folder with a manifest.lua): the user's first, each folder's by folder
-// name; one in the user's folder hides one of the same folder or manifest name in RMG's
+// the packages in the Game Mods folders (each folder with a manifest.lua), N64GameMods' first, each folder's by folder
+// name. A package's id is its folder's name, so it's unique: a second folder of the same name is skipped, with an error
+// (nothing hides or replaces a package)
 static std::vector<l_Package> find_packages(void)
 {
     std::vector<l_Package> packages;
@@ -148,19 +146,30 @@ static std::vector<l_Package> find_packages(void)
             }
             l_Package package;
             package.Folder = entry.path();
+            // (its id names its modules and settings: <id>.<module>, <id>/<setting>)
+            const std::string id = to_string(package.Folder.filename());
+            if (id.empty() || !std::all_of(id.begin(), id.end(), [](unsigned char c) { return std::isalnum(c) || c == '_'; }))
+            {
+                log_message(CoreDebugMessageType::Error, to_string(package.Folder) + " is skipped: a package's folder " +
+                            "name can only have letters, digits and _");
+                continue;
+            }
+            auto same = std::find_if(packages.begin(), packages.end(), [&](const l_Package& p) {
+                return p.Folder.filename() == package.Folder.filename();
+            });
+            if (same != packages.end())
+            {
+                log_message(CoreDebugMessageType::Error, to_string(package.Folder) + " is skipped: " +
+                            to_string(same->Folder) + " is a package of the same name (rename one of them)");
+                continue;
+            }
             std::string why;
             if (!GameMods::ReadManifest(read_file(manifest), package.Manifest, why))
             {
                 log_message(CoreDebugMessageType::Error, to_string(manifest) + ": " + why);
                 continue;
             }
-            bool hidden = std::any_of(packages.begin(), packages.end(), [&](const l_Package& p) {
-                return p.Folder.filename() == package.Folder.filename() || p.Manifest.name == package.Manifest.name;
-            });
-            if (!hidden)
-            {
-                found.push_back(package);
-            }
+            found.push_back(package);
         }
         std::sort(found.begin(), found.end(), [](const l_Package& a, const l_Package& b) { return a.Folder < b.Folder; });
         packages.insert(packages.end(), found.begin(), found.end());
@@ -168,11 +177,12 @@ static std::vector<l_Package> find_packages(void)
     return packages;
 }
 
-// adds a folder's Lua modules (name.lua), as prefix + name; a package's (main: true) init.lua is its main module,
-// named after the folder, as Lua's require does it (require "mariogolf64" is mariogolf64/init.lua), and its
-// modules are noted as the package's (for asset())
+// adds a folder's Lua modules (name.lua): a package's (package: its folder's name) as "<package>.<name>", its init.lua
+// named after the package, as Lua's require does it (require "mariogolf64" is mariogolf64/init.lua), and noted as the
+// package's (for asset(), require and config); else as prefix + name (the standard library's, "rmg.<name>"). names: the
+// modules added, if not null.
 static bool add_modules(const std::filesystem::path& folder, const std::string& prefix, GameMods::Package& game,
-                        bool main = false)
+                        const std::string& package = "", std::vector<std::string>* names = nullptr)
 {
     std::error_code error;
     for (const auto& entry : std::filesystem::directory_iterator(folder, error))
@@ -181,25 +191,20 @@ static bool add_modules(const std::filesystem::path& folder, const std::string& 
         {
             continue;
         }
-        std::string name = prefix + to_string(entry.path().stem());
-        if (main && entry.path().filename() == "init.lua")
-        {
-            name = prefix + to_string(folder.filename());
-            if (name.empty() || !std::all_of(name.begin(), name.end(), [](unsigned char c) { return std::isalnum(c) || c == '_'; }))
-            {
-                log_message(CoreDebugMessageType::Error, "the package folder " + to_string(folder.filename()) +
-                            " has an init.lua, which is required by the folder's name: it can only have letters, digits and _");
-                return false;
-            }
-        }
+        const std::string stem = to_string(entry.path().stem());
+        std::string name = package.empty() ? prefix + stem : stem == "init" ? package : package + "." + stem;
         if (!game.modules.emplace(name, read_file(entry.path())).second)
         {
             log_message(CoreDebugMessageType::Error, "two packages have a module " + name);
             return false;
         }
-        if (main)
+        if (!package.empty())
         {
-            game.packages[name] = to_string(folder.filename());
+            game.packages[name] = package;
+        }
+        if (names != nullptr)
+        {
+            names->push_back(name);
         }
     }
     return true;
@@ -231,12 +236,14 @@ static bool add_assets(const std::filesystem::path& folder, GameMods::Package& g
     return true;
 }
 
-// the game's package from the Game Mods folders, with the packages it requires and the standard library; false if
-// the game has none, or it can't be read or needs a newer RMG (found says whether it has one; newer, if not null, says
-// it needs a newer RMG)
-static bool load_package(const CoreRomHeader& header, const CoreRomSettings& settings, GameMods::Package& game,
-                         bool& found, GameMods::Manifest* manifest = nullptr, std::filesystem::path* folder = nullptr,
-                         std::string* newer = nullptr)
+// the game's packages from the Game Mods folders: every package whose games match the ROM, with the packages they
+// require, and the standard library. They run in this order: a package's requirements before it, the packages that
+// don't depend on each other by folder name. A package that can't run (a requirement missing, or it needs a newer RMG)
+// is off, with why in the log (and in problems, if not null), and the others run. False if none runs (found says
+// whether the game has any). running: the packages that run, in run order, if not null.
+static bool load_packages(const CoreRomHeader& header, const CoreRomSettings& settings, GameMods::Package& game,
+                          bool& found, std::vector<l_Package>* running = nullptr,
+                          std::vector<std::string>* problems = nullptr)
 {
     found = false;
     // (the header's name without the spaces after it)
@@ -244,125 +251,184 @@ static bool load_package(const CoreRomHeader& header, const CoreRomSettings& set
     char crc[32];
     std::snprintf(crc, sizeof(crc), "%08X-%08X", header.CRC1, header.CRC2);
     std::vector<l_Package> packages = find_packages();
-    const l_Package* package = nullptr;
+    std::sort(packages.begin(), packages.end(), [](const l_Package& a, const l_Package& b) {
+        return a.Folder.filename() < b.Folder.filename();
+    });
+    auto byId = [&](const std::string& id) -> const l_Package* {
+        auto p = std::find_if(packages.begin(), packages.end(), [&](const l_Package& p) { return to_string(p.Folder.filename()) == id; });
+        return p == packages.end() ? nullptr : &*p;
+    };
+
+    std::vector<const l_Package*> order;
     for (const l_Package& p : packages)
     {
         if (!GameMods::ManifestMatches(p.Manifest, settings.MD5, crc, name))
         {
             continue;
         }
-        if (package != nullptr)
-        {
-            log_message(CoreDebugMessageType::Warning, "the game has several packages: " + package->Manifest.name +
-                        " runs, " + p.Manifest.name + " doesn't");
-            continue;
-        }
-        package = &p;
-    }
-    if (package == nullptr)
-    {
-        return false;
-    }
-    found = true;
-
-    std::vector<const l_Package*> order = {package};
-    for (size_t i = 0; i < order.size(); ++i)
-    {
-        for (const std::string& name : order[i]->Manifest.required)
-        {
-            auto required = std::find_if(packages.begin(), packages.end(), [&](const l_Package& p) { return p.Manifest.name == name; });
-            if (required == packages.end())
+        found = true;
+        // its requirements first (depth first, in its requires' order), then it
+        std::vector<const l_Package*> closure;
+        std::vector<std::string> visiting;
+        std::string why;
+        std::function<bool(const l_Package*)> visit = [&](const l_Package* q) {
+            const std::string id = to_string(q->Folder.filename());
+            if (std::find(closure.begin(), closure.end(), q) != closure.end())
             {
-                log_message(CoreDebugMessageType::Error, package->Manifest.name + " requires the package " + name +
-                            ", which isn't in the Game Mods folder");
+                return true;
+            }
+            if (std::find(visiting.begin(), visiting.end(), id) != visiting.end())
+            {
+                why = id + " requires itself (through the packages it requires)";
                 return false;
             }
-            if (std::find(order.begin(), order.end(), &*required) == order.end())
+            visiting.push_back(id);
+            for (const std::string& r : q->Manifest.required)
             {
-                order.push_back(&*required);
+                const l_Package* required = byId(r);
+                if (required == nullptr)
+                {
+                    why = id + " requires the package " + r + ", which isn't in the N64GameMods or UserGameMods folder";
+                    return false;
+                }
+                auto needed = q->Manifest.requiredVersion.find(r);
+                if (needed != q->Manifest.requiredVersion.end() && required->Manifest.version < needed->second)
+                {
+                    why = id + " needs version " + std::to_string(needed->second) + " of the package " + r +
+                          ", which is version " + std::to_string(required->Manifest.version) + ": update " + r;
+                    return false;
+                }
+                if (!visit(required))
+                {
+                    return false;
+                }
+            }
+            visiting.pop_back();
+            closure.push_back(q);
+            return true;
+        };
+        if (!visit(&p))
+        {
+            log_message(CoreDebugMessageType::Error, p.Manifest.name + " is off: " + why);
+            if (problems != nullptr)
+            {
+                problems->push_back(p.Manifest.name + " is off: " + why + ".");
+            }
+            continue;
+        }
+        // (the API it needs: its packages' highest)
+        int api = 0;
+        for (const l_Package* q : closure)
+        {
+            api = std::max(api, q->Manifest.api);
+        }
+        if (api > GameMods::GAME_MODS_API)
+        {
+            why = p.Manifest.name + " needs a newer RMG (Game Mods API " + std::to_string(api) + "; this RMG has " +
+                  std::to_string(GameMods::GAME_MODS_API) + ")";
+            log_message(CoreDebugMessageType::Warning, why + ": it's off");
+            if (problems != nullptr)
+            {
+                problems->push_back(why + ", so it's off. Update RMG to use it.");
+            }
+            continue;
+        }
+        for (const l_Package* q : closure)
+        {
+            if (std::find(order.begin(), order.end(), q) == order.end())
+            {
+                order.push_back(q);
             }
         }
     }
-    // (the API the package needs: its packages' highest)
-    game.api = 0;
-    for (const l_Package* p : order)
+    if (order.empty())
     {
-        game.api = std::max(game.api, p->Manifest.api);
-    }
-    if (game.api > GameMods::GAME_MODS_API)
-    {
-        std::string why = package->Manifest.name + " needs a newer RMG (Game Mods API " + std::to_string(game.api) +
-                          "; this RMG has " + std::to_string(GameMods::GAME_MODS_API) + ")";
-        log_message(CoreDebugMessageType::Warning, why + ": it's off");
-        if (manifest != nullptr)
-        {
-            *manifest = package->Manifest;
-        }
-        if (newer != nullptr)
-        {
-            *newer = why;
-        }
         return false;
     }
+
+    game.api = 0;
     uintmax_t assets = 0;
     for (const l_Package* p : order)
     {
-        if (!add_modules(p->Folder, "", game, true) || !add_assets(p->Folder, game, assets))
+        const std::string id = to_string(p->Folder.filename());
+        game.api = std::max(game.api, p->Manifest.api);
+        if (!add_modules(p->Folder, "", game, id) || !add_assets(p->Folder, game, assets))
         {
             return false;
         }
+        game.manifests.push_back({id, read_file(p->Folder / "manifest.lua")});
     }
-    // the standard library: the one next to the game's package, else the first Game Mods folder's that has one
-    std::vector<std::filesystem::path> libraries = {package->Folder.parent_path() / "lib"};
-    for (const std::filesystem::path& f : game_mods_folders())
+    // the standard library: N64GameMods' lib (it comes with the release)
+    const std::filesystem::path library = game_mods_folders().front() / "lib";
+    std::error_code error;
+    if (!std::filesystem::is_directory(library, error))
     {
-        libraries.push_back(f / "lib");
-    }
-    auto library = std::find_if(libraries.begin(), libraries.end(), [](const std::filesystem::path& l) {
-        std::error_code error;
-        return std::filesystem::is_directory(l, error);
-    });
-    if (library == libraries.end())
-    {
-        log_message(CoreDebugMessageType::Error, "no Game Mods folder has the standard library (lib)");
+        log_message(CoreDebugMessageType::Error, "the N64GameMods folder has no standard library (lib)");
         return false;
     }
-    if (!add_modules(*library, "rmg.", game))
+    if (!add_modules(library, "rmg.", game))
     {
         return false;
     }
-    game.manifest = read_file(package->Folder / "manifest.lua");
-    if (manifest != nullptr)
+    std::string names;
+    for (const l_Package* p : order)
     {
-        *manifest = package->Manifest;
+        names += (names.empty() ? "" : ", ") + p->Manifest.name + " (" + to_string(p->Folder) + ")";
+        if (running != nullptr)
+        {
+            running->push_back(*p);
+        }
     }
-    if (folder != nullptr)
-    {
-        *folder = package->Folder;
-    }
-    log_message(CoreDebugMessageType::Info, package->Manifest.name + " (" + to_string(package->Folder) + ")");
+    log_message(CoreDebugMessageType::Info, names);
     return true;
 }
 
-// a package's settings in mupen64plus.cfg: a section of its own
-static std::string settings_section(const GameMods::Manifest& manifest)
+// the manifests of packages, merged (see GameMods::MergeManifests)
+static GameMods::Manifest merged_manifest(const std::vector<l_Package>& packages)
 {
-    return "Game Mods - " + manifest.name;
+    std::vector<std::pair<std::string, GameMods::Manifest>> manifests;
+    for (const l_Package& p : packages)
+    {
+        manifests.emplace_back(to_string(p.Folder.filename()), p.Manifest);
+    }
+    return GameMods::MergeManifests(manifests);
 }
 
-// the package's settings as this computer has them (the manifest's defaults where it has none), or only the host's
-// (those everyone gets in netplay: the features' switches and the settings with host = true)
+// a package's settings in mupen64plus.cfg: a section of its own, by its id (its folder's name)
+static std::string settings_section(const std::string& package)
+{
+    return "Game Mods - " + package;
+}
+
+// the packages' settings as this computer has them (the manifests' defaults where it has none), by qualified id (a
+// merged manifest's), or only the host's (those everyone gets in netplay: the features' switches and the settings with
+// host = true)
 static std::map<std::string, GameMods::Setting> read_settings(const GameMods::Manifest& manifest, bool hostOnly)
 {
-    const std::string section = settings_section(manifest);
     std::map<std::string, GameMods::Setting> values;
-    for (const auto& [id, info] : GameMods::SettingsOf(manifest))
+    for (const auto& [qualified, info] : GameMods::SettingsOf(manifest))
     {
         if (hostOnly && !info.host)
         {
             continue;
         }
+        std::string package, id;
+        if (!GameMods::SplitId(qualified, package, id))
+        {
+            continue;
+        }
+        std::string section = settings_section(package);
         GameMods::Setting value = info.value;
+        if (!CoreSettingsKeyExists(section, id))
+        {
+            // (one it hasn't saved since sections were named after the package's folder: the one in the section RMG
+            // used before, named after the package's name, if it's there; saving the settings moves it)
+            auto name = manifest.packageNames.find(package);
+            if (name != manifest.packageNames.end() && CoreSettingsKeyExists(settings_section(name->second), id))
+            {
+                section = settings_section(name->second);
+            }
+        }
         if (CoreSettingsKeyExists(section, id))
         {
             switch (value.type)
@@ -391,7 +457,7 @@ static std::map<std::string, GameMods::Setting> read_settings(const GameMods::Ma
                 break;
             }
         }
-        values[id] = GameMods::CheckedSetting(info, value);
+        values[qualified] = GameMods::CheckedSetting(info, value);
     }
     return values;
 }
@@ -430,29 +496,29 @@ static std::string environment(const char* name)
     return value != nullptr ? value : "";
 }
 
-// the modules of the package's tests folder (by file name), which run after its features
-static bool add_test_modules(const std::filesystem::path& folder, GameMods::Package& game, std::vector<std::string>& names)
+// the modules of the tests folders of the packages that run for the game (not the libraries): a package's as
+// "<package>.<file name>", which run after the features
+static bool add_test_modules(const std::vector<l_Package>& packages, GameMods::Package& game, std::vector<std::string>& names)
 {
-    std::error_code error;
-    for (const auto& entry : std::filesystem::directory_iterator(folder / "tests", error))
+    for (const l_Package& p : packages)
     {
-        if (!entry.is_regular_file() || entry.path().extension() != ".lua")
+        if (p.Manifest.games.empty())
         {
             continue;
         }
-        std::string name = to_string(entry.path().stem());
-        if (!game.modules.emplace(name, read_file(entry.path())).second)
+        std::vector<std::string> own;
+        if (!add_modules(p.Folder / "tests", "", game, to_string(p.Folder.filename()), &own))
         {
-            log_message(CoreDebugMessageType::Error, "two packages have a module " + name);
             return false;
         }
-        names.push_back(name);
+        std::sort(own.begin(), own.end());
+        names.insert(names.end(), own.begin(), own.end());
     }
-    std::sort(names.begin(), names.end());
     return true;
 }
 
-// the tests' settings: the manifest's defaults with every feature off, then config's ("id=value;id=value")
+// the tests' settings: the manifest's defaults with every feature off, then config's ("id=value;id=value", each id
+// "<package>/<id>", or a bare id for that id in every package that has one)
 static std::map<std::string, GameMods::Setting> test_settings(const GameMods::Manifest& manifest, const std::string& config)
 {
     std::map<std::string, GameMods::SettingInfo> infos = GameMods::SettingsOf(manifest);
@@ -475,50 +541,62 @@ static std::map<std::string, GameMods::Setting> test_settings(const GameMods::Ma
             continue;
         }
         std::string id = item.substr(0, equals), text = item.substr(equals + 1);
-        auto info = infos.find(id);
-        if (info == infos.end())
+        std::vector<std::string> targets;
+        for (const auto& [qualified, info] : infos)
         {
-            log_message(CoreDebugMessageType::Warning, "N64TEST_CONFIG: the package has no setting " + id);
+            std::string package, bare;
+            if (qualified == id || (GameMods::SplitId(qualified, package, bare) && bare == id))
+            {
+                targets.push_back(qualified);
+            }
+        }
+        if (targets.empty())
+        {
+            log_message(CoreDebugMessageType::Warning, "N64TEST_CONFIG: no package has a setting " + id);
             if (l_TestLog.is_open())
             {
-                l_TestLog << "ERROR the package has no setting " << id << '\n';
+                l_TestLog << "ERROR no package has a setting " << id << '\n';
                 l_TestLog.flush();
             }
             continue;
         }
-        GameMods::Setting value = info->second.value;
-        switch (value.type)
+        for (const std::string& target : targets)
         {
-        case GameMods::Setting::Type::Bool:
-            value.on = text == "true" || text == "1";
-            break;
-        case GameMods::Setting::Type::Integer:
-        case GameMods::Setting::Type::Number:
-        {
-            std::istringstream number(text);
-            number.imbue(std::locale::classic());
-            number >> value.number;
-            break;
-        }
-        case GameMods::Setting::Type::Text:
-            value.text = text;
-            break;
-        case GameMods::Setting::Type::List:
-        {
-            value.list.clear();
-            std::stringstream choices(text);
-            std::string choice;
-            while (std::getline(choices, choice, '|'))
+            const GameMods::SettingInfo& info = infos.at(target);
+            GameMods::Setting value = info.value;
+            switch (value.type)
             {
-                if (!choice.empty())
-                {
-                    value.list.push_back(choice);
-                }
+            case GameMods::Setting::Type::Bool:
+                value.on = text == "true" || text == "1";
+                break;
+            case GameMods::Setting::Type::Integer:
+            case GameMods::Setting::Type::Number:
+            {
+                std::istringstream number(text);
+                number.imbue(std::locale::classic());
+                number >> value.number;
+                break;
             }
-            break;
+            case GameMods::Setting::Type::Text:
+                value.text = text;
+                break;
+            case GameMods::Setting::Type::List:
+            {
+                value.list.clear();
+                std::stringstream choices(text);
+                std::string choice;
+                while (std::getline(choices, choice, '|'))
+                {
+                    if (!choice.empty())
+                    {
+                        value.list.push_back(choice);
+                    }
+                }
+                break;
+            }
+            }
+            values[target] = GameMods::CheckedSetting(info, value);
         }
-        }
-        values[id] = GameMods::CheckedSetting(info->second, value);
     }
     return values;
 }
@@ -679,28 +757,31 @@ static uint64_t test_seed(void)
 static bool make_test_game(const std::string& names, const std::string& config, GameMods::Game& game)
 {
     GameMods::Package package;
-    GameMods::Manifest manifest;
-    std::filesystem::path folder;
-    std::vector<std::string> testModules;
+    std::vector<l_Package> running;
+    std::vector<std::string> testModules, warnings;
     std::string error;
     bool found = false;
     game = GameMods::Game();
-    if (!load_package(l_TestHeader, l_TestRomSettings, package, found, &manifest, &folder))
+    if (!load_packages(l_TestHeader, l_TestRomSettings, package, found, &running))
     {
-        test_log("ERROR the package can't be loaded (RMG's log has why)");
+        test_log("ERROR the packages can't be loaded (RMG's log has why)");
         return false;
     }
-    if (!add_test_modules(folder, package, testModules))
+    if (!add_test_modules(running, package, testModules))
     {
-        test_log("ERROR the package's tests can't be loaded (RMG's log has why)");
+        test_log("ERROR the packages' tests can't be loaded (RMG's log has why)");
         return false;
     }
-    package.settings = test_settings(manifest, config);
-    if (!GameMods::GameOfPackage(package, {}, game, error))
+    package.settings = test_settings(merged_manifest(running), config);
+    if (!GameMods::GameOfPackage(package, {}, game, error, &warnings))
     {
-        test_log(("ERROR manifest.lua: " + error).c_str());
+        test_log(("ERROR " + error).c_str());
         game = GameMods::Game();
         return false;
+    }
+    for (const std::string& warning : warnings)
+    {
+        test_log(("ERROR " + warning).c_str());
     }
     game.test        = true;
     game.testModules = testModules;
@@ -1045,19 +1126,19 @@ void CoreGameModsGameStarting(bool netplay)
         return;
     }
 
-    // in netplay, everyone runs the host's package (from memory) with the host's settings, whatever their own
-    // GameMods folder has, and their own settings where they're each player's own; else this computer's package
+    // in netplay, everyone runs the host's packages (from memory) with the host's settings, whatever their own
+    // Game Mods folders have, and their own settings where they're each player's own; else this computer's packages
     // and settings
     GameMods::Package package;
     GameMods::Manifest manifest;
     std::map<std::string, GameMods::Setting> local;
     std::string error;
     bool found = false;
-    std::filesystem::path folder;
+    std::vector<l_Package> running;
     const bool test = !netplay && std::getenv("N64TEST") != nullptr;
     if (test)
     {
-        // (test mode: the tests' own settings, and the package read again whenever the scripts start over)
+        // (test mode: the tests' own settings, and the packages read again whenever the scripts start over)
         l_TestHeader      = header;
         l_TestRomSettings = settings;
         l_TestArg         = environment("N64TEST_ARG");
@@ -1085,28 +1166,34 @@ void CoreGameModsGameStarting(bool netplay)
             return;
         }
         if (!GameMods::ReadPackage(l_NetplayPackage.data(), l_NetplayPackage.size(), package, error) ||
-            !GameMods::ReadManifest(package.manifest, manifest, error))
+            !GameMods::ManifestOfPackage(package, manifest, error))
         {
-            log_message(CoreDebugMessageType::Error, "the host's package: " + error);
+            log_message(CoreDebugMessageType::Error, "the host's packages: " + error);
             return;
         }
         local = read_settings(manifest, false);
     }
-    else if (!load_package(header, settings, package, found, &manifest, &folder))
+    else if (!load_packages(header, settings, package, found, &running))
     {
         return;
     }
     else
     {
+        manifest = merged_manifest(running);
         package.settings = read_settings(manifest, false);
     }
     if (!test)
     {
-        if (!GameMods::GameOfPackage(package, local, l_Game, error))
+        std::vector<std::string> warnings;
+        if (!GameMods::GameOfPackage(package, local, l_Game, error, &warnings))
         {
-            log_message(CoreDebugMessageType::Error, (netplay ? "the host's manifest: " : "manifest.lua: ") + error);
+            log_message(CoreDebugMessageType::Error, (netplay ? "the host's packages: " : "") + error);
             l_Game = GameMods::Game();
             return;
+        }
+        for (const std::string& warning : warnings)
+        {
+            log_message(CoreDebugMessageType::Error, warning);
         }
         if (netplay)
         {
@@ -1177,36 +1264,55 @@ CORE_EXPORT bool CoreGetGameModsPackage(const CoreRomHeader& header, const CoreR
 {
     package.clear();
     GameMods::Package files;
-    GameMods::Manifest manifest;
     bool found = false;
-    if (!load_package(header, settings, files, found, &manifest))
+    std::vector<l_Package> running;
+    if (!load_packages(header, settings, files, found, &running))
     {
         return !found;
     }
     // (with the host's settings: the others are each player's own)
-    files.settings = read_settings(manifest, true);
+    files.settings = read_settings(merged_manifest(running), true);
     package = GameMods::WritePackage(files);
     return true;
 }
 
 CORE_EXPORT bool CoreGetGameModsManifest(const CoreRomHeader& header, const CoreRomSettings& settings,
-                                         GameMods::Manifest& manifest, std::string* newer)
+                                         GameMods::Manifest& manifest, std::vector<std::string>* problems)
 {
-    // (the package's files are read too, so a package that can't be run isn't shown, unless it only needs a newer RMG)
+    // (the packages' files are read too, so a package that can't be run isn't shown)
     GameMods::Package files;
     bool found = false;
-    std::string why;
-    if (newer != nullptr)
+    std::vector<std::string> why;
+    std::vector<l_Package> running;
+    if (problems != nullptr)
     {
-        newer->clear();
+        problems->clear();
     }
-    if (load_package(header, settings, files, found, &manifest, nullptr, &why))
+    const bool ok = load_packages(header, settings, files, found, &running, &why);
+    if (problems != nullptr)
     {
+        *problems = why;
+    }
+    if (ok)
+    {
+        manifest = merged_manifest(running);
         return true;
     }
-    if (!why.empty() && newer != nullptr)
+    if (!why.empty() && problems != nullptr)
     {
-        *newer = why;
+        // (none runs: the game's packages, as they are, to say why)
+        const std::string name = header.Name.substr(0, header.Name.find_last_not_of(' ') + 1);
+        char crc[32];
+        std::snprintf(crc, sizeof(crc), "%08X-%08X", header.CRC1, header.CRC2);
+        std::vector<l_Package> matching;
+        for (const l_Package& p : find_packages())
+        {
+            if (GameMods::ManifestMatches(p.Manifest, settings.MD5, crc, name))
+            {
+                matching.push_back(p);
+            }
+        }
+        manifest = merged_manifest(matching);
         return true;
     }
     return false;
@@ -1226,15 +1332,16 @@ CORE_EXPORT std::map<std::string, GameMods::Setting> CoreGetGameModsSettings(con
 CORE_EXPORT bool CoreSetGameModsSettings(const GameMods::Manifest& manifest,
                                          const std::map<std::string, GameMods::Setting>& values)
 {
-    const std::string section = settings_section(manifest);
     bool ok = true;
-    for (const auto& [id, info] : GameMods::SettingsOf(manifest))
+    for (const auto& [qualified, info] : GameMods::SettingsOf(manifest))
     {
-        auto it = values.find(id);
-        if (it == values.end())
+        auto it = values.find(qualified);
+        std::string package, id;
+        if (it == values.end() || !GameMods::SplitId(qualified, package, id))
         {
             continue;
         }
+        const std::string section = settings_section(package);
         const GameMods::Setting value = GameMods::CheckedSetting(info, it->second);
         switch (value.type)
         {
@@ -1266,14 +1373,19 @@ CORE_EXPORT bool CoreReadGameModsPackage(const std::vector<uint8_t>& package, Ga
                                          std::map<std::string, GameMods::Setting>& values)
 {
     GameMods::Package files;
-    GameMods::Game game;
     std::string error;
     if (!GameMods::ReadPackage(package.data(), package.size(), files, error) ||
-        !GameMods::ReadManifest(files.manifest, manifest, error) || !GameMods::GameOfPackage(files, {}, game, error))
+        !GameMods::ManifestOfPackage(files, manifest, error))
     {
         return false;
     }
-    values = game.config;
+    // (the manifests' defaults, with the host's settings over them)
+    values.clear();
+    for (const auto& [id, info] : GameMods::SettingsOf(manifest))
+    {
+        auto setting = files.settings.find(id);
+        values[id] = setting != files.settings.end() ? GameMods::CheckedSetting(info, setting->second) : info.value;
+    }
     return true;
 }
 
@@ -1327,41 +1439,28 @@ CORE_EXPORT void CoreGameModsServerStatus(int generation, bool connected, const 
     }
 }
 
-CORE_EXPORT std::filesystem::path CoreGetDownloadedGameModsDirectory(void)
+CORE_EXPORT std::filesystem::path CoreGetN64GameModsDirectory(void)
 {
-    return CoreGetUserDataDirectory() / "DownloadedGameMods";
+    return CoreGetUserDataDirectory() / "N64GameMods";
 }
 
-CORE_EXPORT std::string CoreGetDownloadedGameModsVersion(void)
+CORE_EXPORT std::filesystem::path CoreGetUserGameModsDirectory(void)
 {
-    const std::filesystem::path folder = CoreGetDownloadedGameModsDirectory();
+    return CoreGetUserDataDirectory() / "UserGameMods";
+}
+
+CORE_EXPORT std::string CoreGetN64GameModsVersion(void)
+{
+    const std::filesystem::path folder = CoreGetN64GameModsDirectory();
     GameMods::RecoverMods(folder);
     GameMods::ModsInfo info;
     std::string error;
     return GameMods::ReadModsInfo(folder, info, error) ? info.version : std::string();
 }
 
-CORE_EXPORT bool CoreHasOwnGameMods(void)
-{
-    const std::filesystem::path folder = CoreGetUserDataDirectory() / "GameMods";
-    std::error_code error;
-    if (std::filesystem::equivalent(folder, CoreGetSharedDataDirectory() / "GameMods", error))
-    {
-        return false;
-    }
-    for (const auto& entry : std::filesystem::directory_iterator(folder, error))
-    {
-        if (entry.is_directory(error) && std::filesystem::is_regular_file(entry.path() / "manifest.lua", error))
-        {
-            return true;
-        }
-    }
-    return false;
-}
-
 CORE_EXPORT bool CoreInstallGameModsZip(const std::filesystem::path& zip, std::string& version, std::string& error)
 {
-    const std::filesystem::path target = CoreGetDownloadedGameModsDirectory();
+    const std::filesystem::path target = CoreGetN64GameModsDirectory();
     std::filesystem::path unpacked = target;
     unpacked += ".new";
     std::error_code e;

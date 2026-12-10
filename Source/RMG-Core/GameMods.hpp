@@ -12,10 +12,12 @@
 
 // Game Mods: sandboxed Lua scripts that change a game, the same way on every
 // netplay machine (Source/RMG-GameMods runs them). They come in packages: the
-// folders of the shared data directory's GameMods folder that have a
-// manifest.lua (RMG-GameMods/Manifest.hpp), which says which games a package
-// is for. The GameMods/lib folder is the standard library (its name.lua is
-// the module rmg.name). A game's mods run with it when it has a package.
+// folders with a manifest.lua (RMG-GameMods/Manifest.hpp, which says which
+// games a package is for) in the user data folder's N64GameMods (the mods'
+// release, which RMG updates) and UserGameMods (everyone else's packages,
+// which RMG never changes). A package's id is its folder's name, unique
+// across both. N64GameMods/lib is the standard library (its name.lua is the
+// module rmg.name). A game's mods run with it when it has a package.
 
 #include "RomHeader.hpp"
 #include "RomSettings.hpp"
@@ -28,30 +30,31 @@
 #include <string>
 #include <vector>
 
-// the game's package from the GameMods folder (with the packages it requires and the standard library) and its
+// the game's package from the Game Mods folders (with the packages it requires and the standard library) and its
 // host's settings (those everyone gets), as one set of bytes (RMG-GameMods/Manifest.hpp's Package): what a netplay host sends everyone. Empty if
 // the game has no package; false if it has one that can't be read (the log says why).
 bool CoreGetGameModsPackage(const CoreRomHeader& header, const CoreRomSettings& settings, std::vector<uint8_t>& package);
 
-// the game's package's manifest (from the Game Mods folders); false if the game has none (or it can't be read). newer
-// (if not null): why the package is off because it needs a newer RMG (empty if it doesn't; without newer, such a
-// package is none)
+// the game's packages' manifest (from the Game Mods folders: the packages that run, merged, see
+// GameMods::MergeManifests); false if the game has none (or none can be read). problems (if not null): why each of the
+// game's packages that's off is off (it needs a newer RMG, a package it requires is missing...). With problems, a game
+// whose packages are all off still has a manifest (theirs, to show them with why); without, it has none.
 bool CoreGetGameModsManifest(const CoreRomHeader& header, const CoreRomSettings& settings, GameMods::Manifest& manifest,
-                             std::string* newer = nullptr);
+                             std::vector<std::string>* problems = nullptr);
 
 // whether a netplay host's package can run here; false, with why (it needs a newer RMG, say), if it can't
 bool CoreCheckGameModsPackage(const std::vector<uint8_t>& package, std::string& error);
 
-// the folder RMG installs the downloaded Game Mods in (DownloadedGameMods in the user data folder; in a portable RMG,
-// its Data folder), and their version (mods.json's: "r<number>"; empty if none are installed)
-std::filesystem::path CoreGetDownloadedGameModsDirectory(void);
-std::string CoreGetDownloadedGameModsVersion(void);
+// the folder with the mods' release, which RMG installs and updates (N64GameMods in the user data folder; in a
+// portable RMG, its Data folder), and its version (mods.json's: "r<number>" for a release, anything else, like "dev",
+// for a build of the mods' repository; empty if there's none)
+std::filesystem::path CoreGetN64GameModsDirectory(void);
+std::string CoreGetN64GameModsVersion(void);
 
-// whether the user's own Game Mods folder (GameMods in the user data folder, when it isn't the install's) has a package,
-// which RMG uses before a downloaded one
-bool CoreHasOwnGameMods(void);
+// the folder with everyone else's packages, which RMG never changes (UserGameMods in the user data folder)
+std::filesystem::path CoreGetUserGameModsDirectory(void);
 
-// installs the Game Mods of a release (its N64-Game-Mods.zip) as the downloaded ones: unpacked next to them, checked
+// installs the Game Mods of a release (its N64-Game-Mods.zip) in N64GameMods: unpacked next to it, checked
 // (mods.json, the API), then swapped in whole; false, with why, if it can't (the installed ones stay then). version: the
 // release's
 bool CoreInstallGameModsZip(const std::filesystem::path& zip, std::string& version, std::string& error);
@@ -68,7 +71,7 @@ bool CoreReadGameModsPackage(const std::vector<uint8_t>& package, GameMods::Mani
                              std::map<std::string, GameMods::Setting>& values);
 
 // the next netplay games' mods: the host's package (empty: none) and the game's seed. In netplay, every machine runs
-// these, from memory, and never its own GameMods folder's. host: whether this machine is the host (the only one whose
+// these, from memory, and never its own Game Mods folders'. host: whether this machine is the host (the only one whose
 // scripts save save states).
 void CoreSetNetplayGameMods(std::vector<uint8_t> package, uint64_t seed, bool host);
 

@@ -9,6 +9,12 @@
  * run in a Lua state of their own with no files, network, clock or debug library, a memory limit and an instruction
  * limit (Sandbox.hpp).
  *
+ * Several packages can run for a game (Game). A package's modules are "<its folder>.<file>" (its init.lua is
+ * "<its folder>"), and require(name) and state_of(name) find a module from the code that calls (the file it's in): its
+ * own package's <name>.lua, else the module of that full name (see resolveModule): another package's are
+ * "<folder>.<file>", or "<folder>" for its init.lua. config is the settings of the package of the code that reads it,
+ * and only those; config_of(package) is another package's.
+ *
  * Every netplay machine has to run them identically, rollback has to bring them back exactly as they were, and a
  * save state has to hold them, so everything that changes while the game runs is data the host can write as bytes
  * (Serializer.hpp):
@@ -130,6 +136,7 @@ int R_STATIC = LUA_NOREF;  // The static hooks: exec, done, read, write (address
 int R_MODULES = LUA_NOREF; // Module name -> its table
 int R_ORDER = LUA_NOREF;   // The modules' names, in the order they loaded
 int R_NAMES = LUA_NOREF;   // A module's function -> {m = module, h = name}
+int R_OWN = LUA_NOREF;     // A package's folder -> its settings (config, config_of); "" -> config for code of no package
 
 // The host's data that isn't in Lua (saved with it)
 uint64_t l_Frame = 0;
@@ -851,12 +858,95 @@ int api_state(lua_State* T)
     return 1;
 }
 
-// state_of(module): another module's S (nil if that module isn't loaded or declares none)
+// The module whose Lua function calls the host (past C functions such as pcall: its chunk is "@<module>.lua"), or empty
+std::string callingModule(lua_State* T)
+{
+    std::string module;
+    lua_Debug ar;
+    for (int level = 1; module.empty() && lua_getstack(T, level, &ar); ++level)
+    {
+        if (!lua_getinfo(T, "S", &ar) || ar.source == nullptr || ar.source[0] != '@')
+            continue;
+        module = ar.source + 1;
+        if (module.size() > 4 && module.compare(module.size() - 4, 4, ".lua") == 0)
+            module.resize(module.size() - 4);
+    }
+    return module;
+}
+
+// The package (its folder) of the code that calls the host: the package of the file the calling function is in (so a
+// package's function finds its own package's modules and settings also when another package's handler calls it), else
+// (the standard library's code, or none) the package of the module whose handler (or setup, or file) runs; empty if none
+std::string callingPackage(lua_State* T)
+{
+    auto package = l_Game.packages.find(callingModule(T));
+    if (package == l_Game.packages.end())
+        package = l_Game.packages.find(l_Module);
+    return package != l_Game.packages.end() ? package->second : std::string();
+}
+
+// A module's full name, as require, state_of and call find it from the code that calls (callingPackage): "<its
+// package>.<name>" if its package has one, else the name itself (another package's main module, a full name such as
+// "mp_lib.mp_extra_spaces", or the standard library's "rmg.<name>")
+std::string resolveModule(lua_State* T, const std::string& name)
+{
+    const std::string package = callingPackage(T);
+    if (!package.empty() && l_Game.modules.count(package + "." + name))
+        return package + "." + name;
+    return name;
+}
+
+// state_of(module): another module's S (nil if that module isn't loaded or declares none), the module found as
+// require finds it
 int api_state_of(lua_State* T)
 {
-    const char* name = luaL_checkstring(T, 1);
+    const std::string name = resolveModule(T, luaL_checkstring(T, 1));
     lua_rawgeti(T, LUA_REGISTRYINDEX, R_SAVED);
-    lua_getfield(T, -1, name);
+    lua_getfield(T, -1, name.c_str());
+    return 1;
+}
+
+// config_of(package): a package's own settings, by its folder's name (nil if no package of that name runs)
+int api_config_of(lua_State* T)
+{
+    const char* package = luaL_checkstring(T, 1);
+    if (package[0] == ' ')
+    {
+        lua_pushnil(T);
+        return 1;
+    }
+    lua_rawgeti(T, LUA_REGISTRYINDEX, R_OWN);
+    lua_getfield(T, -1, package);
+    return 1;
+}
+
+// config: what config is to the code that reads it (its package's settings, see callingPackage and Game::config)
+void pushConfigView(lua_State* T)
+{
+    lua_rawgeti(T, LUA_REGISTRYINDEX, R_OWN);
+    if (lua_getfield(T, -1, callingPackage(T).c_str()) == LUA_TNIL)
+    {
+        lua_pop(T, 1);
+        lua_getfield(T, -1, "");
+    }
+    lua_remove(T, -2);
+}
+int config_index(lua_State* T)
+{
+    pushConfigView(T);
+    lua_pushvalue(T, 2);
+    lua_gettable(T, -2);
+    return 1;
+}
+int config_newindex(lua_State* T)
+{
+    return luaL_error(T, "config is read-only (the settings are the player's)");
+}
+int config_contents(lua_State* T)
+{
+    pushConfigView(T);
+    if (Sandbox::PushFrozenContents(T, -1))
+        lua_remove(T, -2);
     return 1;
 }
 
@@ -1111,17 +1201,7 @@ int mem_write_bytes(lua_State* T)
 int api_asset(lua_State* T)
 {
     const char* name = luaL_checkstring(T, 1);
-    // (the module whose function calls, past C functions such as pcall: its chunk is "@<module>.lua")
-    std::string module;
-    lua_Debug ar;
-    for (int level = 1; module.empty() && lua_getstack(T, level, &ar); ++level)
-    {
-        if (!lua_getinfo(T, "S", &ar) || ar.source == nullptr || ar.source[0] != '@')
-            continue;
-        module = ar.source + 1;
-        if (module.size() > 4 && module.compare(module.size() - 4, 4, ".lua") == 0)
-            module.resize(module.size() - 4);
-    }
+    const std::string module = callingModule(T);
     auto package = l_Game.packages.find(module);
     auto asset = l_Game.assets.end();
     if (package != l_Game.packages.end())
@@ -1734,7 +1814,8 @@ int api_on_input(lua_State* T) { return onList(T, "input"); }
 // the same one on every netplay machine, see "A server"). Setup only.
 int api_on_message(lua_State* T) { return onList(T, "message"); }
 
-// call(module, name, ...): a module's function by name: module.name(...), and its results
+// call(module, name, ...): a module's function by name: module.name(...), and its results (the module found as
+// require finds it)
 // (after the function call() calls, also when it waited for the game on the way: its results)
 int api_call_done(lua_State* T, int, lua_KContext fn)
 {
@@ -1745,7 +1826,8 @@ int api_call_done(lua_State* T, int, lua_KContext fn)
 int api_call(lua_State* T)
 {
     int nargs = lua_gettop(T) - 2;
-    const char* module = luaL_checkstring(T, 1);
+    const std::string resolved = resolveModule(T, luaL_checkstring(T, 1));
+    const char* module = resolved.c_str();
     luaL_checkstring(T, 2);
     pushRef(R_MODULES);
     if (lua_getfield(T, -1, module) != LUA_TTABLE)
@@ -2603,10 +2685,10 @@ int test_sent(lua_State* T)
     return 1;
 }
 
-// test.seed(module, n): the module's random numbers start over from the seed n
+// test.seed(module, n): the module's random numbers start over from the seed n (the module found as require finds it)
 int test_seed(lua_State* T)
 {
-    const char* module = luaL_checkstring(T, 1);
+    const std::string module = resolveModule(T, luaL_checkstring(T, 1));
     l_Streams[module] = Random::Stream(static_cast<uint64_t>(luaL_checkinteger(T, 2)), module);
     return 0;
 }
@@ -2740,13 +2822,16 @@ int log_error(lua_State* T) { return log_at(T, M64MSG_ERROR); }
 
 // --- Modules ---
 
-// require(name): one of the game's modules (name.lua), run once (with its name as its argument): its table
+// require(name): one of the game's modules (name.lua; found from the module that runs, see resolveModule), run once
+// (with its full name as its argument): its table
 int api_require(lua_State* T)
 {
-    const char* name = luaL_checkstring(T, 1);
-    for (const char* c = name; *c; ++c)
+    const char* given = luaL_checkstring(T, 1);
+    for (const char* c = given; *c; ++c)
         if (!std::isalnum(static_cast<unsigned char>(*c)) && *c != '_' && *c != '.')
             luaL_argerror(T, 1, "a module's name (letters, digits, _ and .)");
+    const std::string resolved = resolveModule(T, given);
+    const char* name = resolved.c_str();
     pushRef(R_MODULES);
     if (lua_getfield(T, -1, name) != LUA_TNIL)
         return 1;
@@ -2877,7 +2962,7 @@ bool startScripts()
     Entry entry;
     lua_sethook(L, countHook, LUA_MASKCOUNT, STEP);
 
-    for (int* ref : {&R_STATE, &R_SAVED, &R_HOST, &R_STATIC, &R_MODULES, &R_ORDER, &R_NAMES})
+    for (int* ref : {&R_STATE, &R_SAVED, &R_HOST, &R_STATIC, &R_MODULES, &R_ORDER, &R_NAMES, &R_OWN})
     {
         lua_newtable(L);
         *ref = luaL_ref(L, LUA_REGISTRYINDEX);
@@ -2918,7 +3003,8 @@ bool startScripts()
         {"on_read", api_on_read}, {"on_write", api_on_write}, {"on_frame", api_on_frame}, {"on_input", api_on_input},
         {"on_message", api_on_message}, {"remove_hook", api_remove_hook},
         {"call_game", api_call_game}, {"start_call", api_start_call},
-        {"asset", api_asset}, {"state", api_state}, {"state_of", api_state_of}, {nullptr, nullptr}};
+        {"asset", api_asset}, {"state", api_state}, {"state_of", api_state_of}, {"config_of", api_config_of},
+        {nullptr, nullptr}};
     setFunctions(nullptr, globals);
     static const luaL_Reg memFunctions[] = {
         {"u8", mem_u8}, {"s8", mem_s8}, {"u16", mem_u16}, {"s16", mem_s16}, {"u32", mem_u32}, {"s32", mem_s32},
@@ -2998,35 +3084,58 @@ bool startScripts()
         lua_setglobal(L, name);
     }
 
-    // the settings' values
-    lua_newtable(L);
-    for (auto& [name, setting] : l_Game.config)
-    {
-        switch (setting.type)
+    // the settings' values: each package's own (config_of), and what config is to each package's modules (its own over
+    // the others', see Game::config); config itself reads the one of the code that runs
+    auto pushSettings = [](const std::map<std::string, GameMods::Setting>& settings) {
+        lua_newtable(L);
+        for (auto& [name, setting] : settings)
         {
-        case GameMods::Setting::Type::Bool:
-            lua_pushboolean(L, setting.on);
-            break;
-        case GameMods::Setting::Type::Integer:
-            lua_pushinteger(L, static_cast<lua_Integer>(setting.number));
-            break;
-        case GameMods::Setting::Type::Number:
-            lua_pushnumber(L, setting.number);
-            break;
-        case GameMods::Setting::Type::Text:
-            lua_pushlstring(L, setting.text.data(), setting.text.size());
-            break;
-        case GameMods::Setting::Type::List:
-            lua_createtable(L, static_cast<int>(setting.list.size()), 0);
-            for (size_t i = 0; i < setting.list.size(); ++i)
+            switch (setting.type)
             {
-                lua_pushlstring(L, setting.list[i].data(), setting.list[i].size());
-                lua_rawseti(L, -2, static_cast<lua_Integer>(i + 1));
+            case GameMods::Setting::Type::Bool:
+                lua_pushboolean(L, setting.on);
+                break;
+            case GameMods::Setting::Type::Integer:
+                lua_pushinteger(L, static_cast<lua_Integer>(setting.number));
+                break;
+            case GameMods::Setting::Type::Number:
+                lua_pushnumber(L, setting.number);
+                break;
+            case GameMods::Setting::Type::Text:
+                lua_pushlstring(L, setting.text.data(), setting.text.size());
+                break;
+            case GameMods::Setting::Type::List:
+                lua_createtable(L, static_cast<int>(setting.list.size()), 0);
+                for (size_t i = 0; i < setting.list.size(); ++i)
+                {
+                    lua_pushlstring(L, setting.list[i].data(), setting.list[i].size());
+                    lua_rawseti(L, -2, static_cast<lua_Integer>(i + 1));
+                }
+                break;
             }
-            break;
+            lua_setfield(L, -2, name.c_str());
         }
-        lua_setfield(L, -2, name.c_str());
+    };
+    pushRef(R_OWN);
+    pushSettings(l_Game.config);
+    lua_setfield(L, -2, "");
+    for (const auto& [package, own] : l_Game.packageConfig)
+    {
+        pushSettings(own);
+        lua_setfield(L, -2, package.c_str());
     }
+    lua_pop(L, 1);
+    lua_newtable(L);
+    lua_createtable(L, 0, 4);
+    lua_pushcfunction(L, config_index);
+    lua_setfield(L, -2, "__index");
+    lua_pushcfunction(L, config_newindex);
+    lua_setfield(L, -2, "__newindex");
+    lua_pushcfunction(L, config_contents);
+    lua_setfield(L, -2, "__frozen");
+    lua_pushstring(L, "config");
+    lua_setfield(L, -2, "__metatable");
+    lua_setmetatable(L, -2);
     lua_setglobal(L, "config");
 
     // the helper library (struct layouts and so on), in Lua, with Lua's own getmetatable and setmetatable
@@ -3109,6 +3218,19 @@ bool startScripts()
         lua_rawset(L, roots);
     }
     lua_pop(L, 1);
+    // (and the settings, which config and config_of reach: a host object and a function, which Freeze doesn't go into)
+    for (auto [ref, what] : {std::pair<int, const char*>{R_OWN, "config"}})
+    {
+        pushRef(ref);
+        lua_pushnil(L);
+        while (lua_next(L, -2) != 0)
+        {
+            lua_pushfstring(L, "%s(%s)", what, lua_tostring(L, -2));
+            lua_insert(L, -2);
+            lua_rawset(L, roots);
+        }
+        lua_pop(L, 1);
+    }
     pushRef(R_STATIC);
     int statics = lua_gettop(L);
     lua_newtable(L);

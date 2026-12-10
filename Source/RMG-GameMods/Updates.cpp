@@ -35,9 +35,9 @@ bool ReadModsInfo(const fs::path& folder, ModsInfo& info, std::string& error)
         info.commit = m[1];
     if (std::regex_search(json, m, std::regex("\"api\"\\s*:\\s*([0-9]{1,7})\\b")))
         info.api = std::atoi(m[1].str().c_str());
-    if (ReleaseNumber(info.version) < 0 || info.api < 1)
+    if (info.version.empty() || info.api < 1)
     {
-        error = "its mods.json has no version (r<number>) or api";
+        error = "its mods.json has no version or api";
         return false;
     }
     return true;
@@ -92,6 +92,8 @@ bool InstallMods(const fs::path& unpacked, const fs::path& target, ModsInfo& inf
     };
     if (!ReadModsInfo(unpacked, info, error))
         return fail("the release isn't Game Mods: " + error);
+    if (ReleaseNumber(info.version) < 0)
+        return fail("the release isn't Game Mods: its mods.json's version isn't a release's (r<number>)");
     if (!fs::is_directory(unpacked / "lib", e))
         return fail("the release isn't Game Mods: it has no lib folder");
     if (info.api > GAME_MODS_API)

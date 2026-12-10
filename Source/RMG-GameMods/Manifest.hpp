@@ -1,21 +1,28 @@
 /*
  * RMG-GameMods - a package's manifest.lua: what the package is, which games it's for, its features and its settings.
  *
- * A package is a folder with a manifest.lua, its Lua modules (name.lua; init.lua is its main module, which
- * require("<the folder's name>") loads, also from the packages that require this one) and an assets folder (files
- * its scripts read with asset(name), and another package's as asset("<its folder's name>/<name>")). The manifest only returns a table of plain data; it's read in an empty Lua state, without any
+ * A package is a folder with a manifest.lua, its Lua modules (name.lua, the module "<the folder's name>.<name>"; init.lua
+ * is its main module, which require("<the folder's name>") loads, also from the packages that require this one) and an
+ * assets folder (files its scripts read with asset(name), and another package's as asset("<its folder's name>/<name>")).
+ * Every package for a game runs (sorted by folder name, the packages each requires before it), and a package's id is
+ * its folder's name, unique across the Game Mods folders. The manifest only returns a table of plain data; it's read in an empty Lua state, without any
  * library, and none of the package's scripts run then:
  *
  *   return {
- *     name = "Mario Golf",                      -- The package's name (what other packages require)
- *     api = 2,                                  -- The Game Mods API it needs (see GAME_MODS_API)
+ *     name = "Mario Golf",                      -- The package's name, as shown (its id is its folder's)
+ *     api = 3,                                  -- The Game Mods API it needs (see GAME_MODS_API)
  *     games = {                                 -- The games it's for (none: a library, for packages that
  *                                               -- require it), by any of:
  *       {md5 = "903E6929666531D72D05D1E4C522E305"}, -- the ROM's MD5
  *       {crc = "0123ABCD-4567EF89"},                -- the ROM header's CRC1-CRC2
  *       {name = "MarioGolf64"},                     -- the ROM header's name (every build of a game)
  *     },
- *     requires = {"Mario Party"},               -- Packages whose modules these scripts require (optional)
+ *     version = 4,                              -- The package's version (optional, 1 if left out): what other
+ *                                               -- packages can rely on in it (its interface) only grows, and each
+ *                                               -- time it does, the version goes up
+ *     requires = {"mp_lib",                     -- Packages (by folder name) whose modules its scripts require
+ *                 {"marioparty3", version = 4}}, -- (optional), each by name, or with the version it needs at least
+ *                                               -- (if an older one is there, this package is off and RMG says why)
  *     features = {                              -- In order: their hooks run in this order where two share an address
  *       {id = "auto_swing",                     -- Its module (auto_swing.lua), and its config.<id> (on or off)
  *        name = "Auto Swing", description = "...", on = false, -- (on: whether it's on by default)
@@ -36,8 +43,10 @@
  * A setting: {id = "ratio", name = "...", description = "...", type = ..., default = ..., host = true}, where id is
  * its config.<id>, and type is one of
  *   "toggle"  (on or off: true or false)
- *   "number"  (min, max, and optionally step, and integer = true for a whole number, or percent = true for a fraction
- *              shown as a percentage: 0.25 as 25%)
+ *   "number"  (optionally min and max, each a limit only if it's there; step; integer = true for a whole number, or
+ *              percent = true for a fraction shown as a percentage: its min, max, step and default are in percent,
+ *              and config.<id> is the fraction: default = 25 is 0.25, and 0% to 100% is min = 0, max = 100. The
+ *              default's default is 0, or the limit nearest it)
  *   "text"
  *   "choice"  (one of options = {"a", "b", ...}: the text)
  *   "choices" (several of options: a list of texts; options can also be under headings:
@@ -50,7 +59,8 @@
  * the manifest's fields). It only grows: functions are added, never removed or changed, so a package written for an
  * API runs on every RMG with that API or a later one. Whenever packages start using something new, the number goes up.
  * (The one exception: API 2 replaced API 1's saved{...}, saved_of, session{...} and session_of with state{...} and
- * state_of.)
+ * state_of.) API 3 runs several packages for a game: modules named after their package, config as each package sees it
+ * (its own settings over the others') and config_of(package).
  * RMG skips a package that needs a later API than its own (and says it needs a newer RMG).
  */
 #ifndef RMG_GAMEMODS_MANIFEST_HPP
@@ -67,7 +77,7 @@
 namespace GameMods
 {
 // The Game Mods API this RMG has (see above)
-constexpr int GAME_MODS_API = 2;
+constexpr int GAME_MODS_API = 3;
 
 struct SettingInfo
 {
@@ -103,13 +113,17 @@ struct GameMatch
 struct Manifest
 {
     std::string name;
-    int api = 0; // The Game Mods API it needs
+    int api = 0;     // The Game Mods API it needs
+    int version = 1; // The package's own version (of what other packages can rely on in it)
     std::vector<GameMatch> games;
-    std::vector<std::string> required; // (the manifest's requires)
+    std::vector<std::string> required;              // (the manifest's requires: the packages' folders, in order)
+    std::map<std::string, int> requiredVersion;     // (... and the version each needs at least, where it says)
     std::vector<FeatureInfo> features;
     std::vector<SettingInfo> settings;
     std::string server; // The id of the text setting with the server's address (empty: none)
     std::vector<SectionInfo> sections;
+    // (a merged manifest's: each package's name, by its folder, for the packages with something to show)
+    std::map<std::string, std::string> packageNames;
 };
 
 // Reads a manifest.lua; false, with why, if it isn't one
@@ -118,25 +132,43 @@ bool ReadManifest(const std::string& text, Manifest& manifest, std::string& erro
 // Whether the manifest is for the ROM (md5 and crc in hex, crc as "CRC1-CRC2"; any case)
 bool ManifestMatches(const Manifest& manifest, const std::string& md5, const std::string& crc, const std::string& name);
 
-// The features that are on and the settings' values by default (into game.features and game.config)
+// The features that are on and the settings' values by default (into game.features and game.config), for one manifest
+// whose modules have no package (by their bare names, as in the runtime's tests)
 void DefaultConfig(const Manifest& manifest, Game& game);
 
-// A game's package as one set of bytes: what a netplay host sends everyone, so that every machine runs the host's
-// scripts and assets with the host's settings, from memory (whatever a guest has in its own GameMods folder doesn't
+// Several packages run for a game. To RMG's settings dialog and its settings file they're one manifest: their
+// manifests merged (MergeManifests), with every feature's and setting's id qualified by its package's folder,
+// "<folder>/<id>" (QualifiedId; SplitId undoes it). The merged manifest's sections are the packages' tabs, merged by
+// name in run order (a package without sections has a tab of its own, named after it), and its name the packages'.
+std::string QualifiedId(const std::string& folder, const std::string& id);
+// (false if the id isn't qualified)
+bool SplitId(const std::string& qualified, std::string& folder, std::string& id);
+Manifest MergeManifests(const std::vector<std::pair<std::string, Manifest>>& packages);
+
+// A game's packages as one set of bytes: what a netplay host sends everyone, so that every machine runs the host's
+// scripts and assets with the host's settings, from memory (whatever a guest has in its own Game Mods folders doesn't
 // matter)
+struct PackageManifest
+{
+    std::string folder;   // The package's id
+    std::string manifest; // Its manifest.lua's text
+};
 struct Package
 {
     int api = 0;                                // The Game Mods API it needs (its packages' highest)
-    std::string manifest;                       // manifest.lua's text
+    std::vector<PackageManifest> manifests;     // The packages that run, in run order (requirements first)
     std::map<std::string, std::string> modules; // As Game::modules (the required packages' and the library's too)
     std::map<std::string, std::string> assets;   // As Game::assets
     std::map<std::string, std::string> packages; // As Game::packages
-    std::map<std::string, Setting> settings;    // Settings' values (config.<id>), over the manifest's defaults
+    std::map<std::string, Setting> settings;    // Settings' values, by qualified id, over the manifests' defaults
 };
-// (as bytes, the API comes first, so an RMG with an earlier one can tell it needs a newer RMG, whatever follows)
+// (as bytes, the API comes first, so an RMG with an earlier one can tell it needs a newer RMG, whatever follows; it's
+// at least 3, the first API with several packages)
 std::vector<uint8_t> WritePackage(const Package& package);
 // False, with why, if the bytes aren't a package WritePackage wrote
 bool ReadPackage(const uint8_t* data, size_t size, Package& package, std::string& error);
+// The packages' manifests, merged (see MergeManifests); false, with why, if one isn't a manifest
+bool ManifestOfPackage(const Package& package, Manifest& merged, std::string& error);
 // The settings a manifest has, by id (config.<id>): each feature's switch (a toggle, on by default as the feature is),
 // the features' settings and the package's (not the groups, but the settings in them)
 std::map<std::string, SettingInfo> SettingsOf(const Manifest& manifest);
@@ -145,10 +177,13 @@ std::map<std::string, SettingInfo> SettingsOf(const Manifest& manifest);
 // integer one), one of its options (else the default), or some of them (in the manifest's order)
 Setting CheckedSetting(const SettingInfo& info, const Setting& value);
 
-// The game's mods from a package: its modules and assets, its manifest's defaults with the package's settings over
-// them (those the manifest has, checked), then this computer's own settings (`local`; only those that are each
-// player's own, host = false), and the features that are on. False, with why, if the manifest isn't one.
-bool GameOfPackage(const Package& package, const std::map<std::string, Setting>& local, Game& game, std::string& error);
+// The game's mods from a package: its modules and assets; each package's manifest's defaults with the package's
+// settings over them (by qualified id, those the manifests have, checked), then this computer's own settings (`local`,
+// by qualified id; only those that are each player's own, host = false); and the features that are on (their modules
+// "<folder>.<id>", in run order). One server: a second package whose server is on doesn't talk to its own (an error in
+// the log). False, with why, if a manifest isn't one.
+bool GameOfPackage(const Package& package, const std::map<std::string, Setting>& local, Game& game, std::string& error,
+                   std::vector<std::string>* warnings = nullptr);
 } // namespace GameMods
 
 #endif

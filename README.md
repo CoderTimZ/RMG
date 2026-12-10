@@ -20,7 +20,7 @@ Every push to `master` makes a release named `r<number>`. Release builds check t
 Game Mods are Lua mods that RMG runs while a game plays, with the dynamic recompiler. Each mod package has a manifest that describes its features and settings, and RMG builds a per-game settings dialog from it (tabs, check boxes, drop-downs, numbers and percentages), opened by right-clicking a game in the ROM list and choosing **Edit Mod Settings**.
 
 * The packages live in [CoderTimZ/N64-Game-Mods](https://github.com/CoderTimZ/N64-Game-Mods): Mario Party 1, 2 and 3, and Mario Golf.
-* RMG downloads them and offers updates when a new release is out (Help > **Check for Mod Updates**). A `Data/GameMods` folder of your own takes priority over downloaded packages, for working on mods.
+* RMG downloads them and offers updates when a new release is out (Help > **Check for Mod Updates**). RMG keeps them in `Data/N64GameMods`. Packages of your own, or other people's, go in `Data/UserGameMods`, which RMG never changes (a package's folder name must be unique across both folders).
 * Mods can connect to a server set in their settings, such as a bingo board.
 * Game Mods run deterministically (fixed Lua settings and correctly rounded math), so they stay in sync in netplay.
 

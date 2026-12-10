@@ -43,7 +43,8 @@ bool Freeze(lua_State* L, int stateIndex, int rootsIndex, std::string& error);
 // Whether every upvalue Freeze found still has its value (false, naming the first one that changed, if not)
 bool CheckFrozen(lua_State* L, std::string& error);
 
-// Whether a table is one Freeze made read-only; if so, pushes the table that has its contents
+// Whether a table is one Freeze made read-only (or a host object whose metatable's __frozen is a function that gives
+// its contents); if so, pushes the table that has its contents
 bool PushFrozenContents(lua_State* L, int index);
 } // namespace Sandbox
 

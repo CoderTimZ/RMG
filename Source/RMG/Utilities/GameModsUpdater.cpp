@@ -38,11 +38,20 @@ GameModsUpdater::GameModsUpdater(QWidget* parent) : QObject(parent), parent(pare
 
 void GameModsUpdater::Check(bool silent, bool force)
 {
-    // (not on its own while the user has their own mods, as a copy of the mods' repository: RMG uses them first)
-    if (this->busy || (!force && (!CoreSettingsGetBoolValue(SettingsID::GUI_CheckForGameModsUpdates) ||
-                                  CoreHasOwnGameMods())))
+    // (not on its own while N64GameMods has a build of the mods' repository rather than a release, as when the mods are
+    // worked on: an update would replace it)
+    if (this->busy)
     {
         return;
+    }
+    if (!force)
+    {
+        const std::string installed = CoreGetN64GameModsVersion();
+        if (!CoreSettingsGetBoolValue(SettingsID::GUI_CheckForGameModsUpdates) ||
+            (!installed.empty() && GameMods::ReleaseNumber(installed) < 0))
+        {
+            return;
+        }
     }
 
     // (at most hourly, unless forced)
@@ -87,7 +96,7 @@ void GameModsUpdater::released(QNetworkReply* reply, bool silent)
         return;
     }
 
-    const std::string installed = CoreGetDownloadedGameModsVersion();
+    const std::string installed = CoreGetN64GameModsVersion();
     const QString version = QString::fromStdString(tag);
     // (the release's title is its full version, e.g. "r12 • 2026-12-08 • 6a9f19df")
     QString fullVersion = QJsonDocument::fromJson(json).object().value("name").toString();

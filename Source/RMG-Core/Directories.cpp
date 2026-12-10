@@ -144,7 +144,7 @@ CORE_EXPORT bool CoreCreateDirectories(void)
 #endif // PORTABLE_INSTALL
         CoreGetUserConfigDirectory(),
         CoreGetUserDataDirectory(),
-        CoreGetUserDataDirectory() / "GameMods",
+        CoreGetUserDataDirectory() / "UserGameMods",
         CoreGetUserCacheDirectory(),
         CoreGetSaveDirectory(),
         CoreGetSaveStateDirectory(),

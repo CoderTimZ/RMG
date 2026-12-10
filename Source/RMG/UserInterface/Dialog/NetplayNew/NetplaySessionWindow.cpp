@@ -1210,7 +1210,14 @@ void NetplaySessionWindow::on_gameModsButton_clicked(void)
         }
     }
 
-    Dialog::GameModsDialog dialog(this, manifest, values, !info.isHost);
+    // (the title: the session's game, by this computer's name for it)
+    std::string game;
+    CoreRomSettings gameSettings;
+    if (CoreGetCachedRomHeaderAndSettings(this->romFile.toStdU32String(), nullptr, nullptr, nullptr, &gameSettings))
+    {
+        game = gameSettings.GoodName.empty() ? gameSettings.InternalName : gameSettings.GoodName;
+    }
+    Dialog::GameModsDialog dialog(this, game, manifest, values, !info.isHost);
     if (dialog.exec() != QDialog::Accepted)
     {
         return;

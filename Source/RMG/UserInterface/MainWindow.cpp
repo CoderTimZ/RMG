@@ -2577,9 +2577,9 @@ void MainWindow::on_RomBrowser_EditGameMods(QString file)
     CoreRomHeader romHeader;
     CoreRomSettings romSettings;
     GameMods::Manifest manifest;
-    std::string newer;
+    std::vector<std::string> problems;
     if (!CoreGetCachedRomHeaderAndSettings(file.toStdU32String(), nullptr, &romHeader, nullptr, &romSettings) ||
-        !CoreGetGameModsManifest(romHeader, romSettings, manifest, &newer))
+        !CoreGetGameModsManifest(romHeader, romSettings, manifest, &problems))
     {
         if (QMessageBox::question(this, "Game Mods",
                                   "This game has no Game Mods. If it has one, but it couldn't be read, the log says "
@@ -2590,7 +2590,19 @@ void MainWindow::on_RomBrowser_EditGameMods(QString file)
         return;
     }
 
-    Dialog::GameModsDialog dialog(this, manifest, CoreGetGameModsSettings(manifest), false, newer);
+    // (the game's packages that are off, and why, before their settings)
+    if (!problems.empty())
+    {
+        QString text;
+        for (const std::string& problem : problems)
+        {
+            text += (text.isEmpty() ? "" : "\n\n") + QString::fromStdString(problem);
+        }
+        QMessageBox::warning(this, "Game Mods", text);
+    }
+
+    const std::string game = romSettings.GoodName.empty() ? romSettings.InternalName : romSettings.GoodName;
+    Dialog::GameModsDialog dialog(this, game, manifest, CoreGetGameModsSettings(manifest));
     if (dialog.exec() == QDialog::Accepted && !CoreSetGameModsSettings(manifest, dialog.GetValues()))
     {
         this->showErrorMessage("CoreSetGameModsSettings() Failed", QString::fromStdString(CoreGetError()));

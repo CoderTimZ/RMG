@@ -562,6 +562,7 @@ std::string g_LoadPath, g_SavePath;
 int g_Screenshots = 0, g_Stops = 0;
 bool g_SpeedLimiter = true;
 bool fakeLoadStateFile(const char* path) { g_LoadPath = path; return true; }
+bool fakeExists(const char*) { return true; } // (every state file is there)
 bool fakeSaveStateFile(const char* path) { g_SavePath = path; return true; }
 void fakeScreenshot() { ++g_Screenshots; }
 std::string fakeNewestScreenshot() { return "shot.png"; }
@@ -663,6 +664,7 @@ void startGameWith(const Game& game, bool clearMessages = true)
     emulator.test.speedLimiter = fakeSpeedLimiter;
     emulator.test.stop = fakeStop;
     emulator.test.log = fakeTestLog;
+    emulator.test.exists = fakeExists;
     emulator.gpr = g_Gpr;
     emulator.fpr = reinterpret_cast<uint8_t*>(g_Fpr);
     emulator.rdram = g_Rdram.data();
@@ -2293,31 +2295,37 @@ void testManifestServer()
     CHECK(!ReadManifest(base + ", server = 'none'}", manifest, error));
     // the game's server: the setting's value (the host's: every machine has it)
     Package package;
-    package.manifest = base + ", server = 'url'}";
+    package.manifests = {{"s", base + ", server = 'url'}"}};
     Game game;
     CHECK(GameOfPackage(package, {}, game, error));
     CHECK_EQ(game.server, std::string("ws://a/"));
     Setting other;
     other.type = Setting::Type::Text;
     other.text = "ws://b/";
-    package.settings["url"] = other;
+    package.settings["s/url"] = other;
     CHECK(GameOfPackage(package, {}, game, error));
     CHECK_EQ(game.server, std::string("ws://b/"));
-    package.manifest = base + "}";
+    package.manifests = {{"s", base + "}"}};
     CHECK(GameOfPackage(package, {}, game, error));
     CHECK(game.server.empty());
     // a feature's address: only while the feature is on
     package.settings.clear();
-    package.manifest = "return {api = 1, name = 'S', games = {{name = 'X'}}, features = {{id = 'connect', settings = {"
-                       "{id = 'url', type = 'text', default = 'ws://a/'}}}}, server = 'url'}";
+    package.manifests = {{"s", "return {api = 1, name = 'S', games = {{name = 'X'}}, features = {{id = 'connect', settings = {"
+                       "{id = 'url', type = 'text', default = 'ws://a/'}}}}, server = 'url'}"}};
     CHECK(GameOfPackage(package, {}, game, error));
     CHECK(game.server.empty());
     Setting on;
     on.type = Setting::Type::Bool;
     on.on = true;
-    package.settings["connect"] = on;
+    package.settings["s/connect"] = on;
     CHECK(GameOfPackage(package, {}, game, error));
     CHECK_EQ(game.server, std::string("ws://a/"));
+    // one server: a second package's whose is on doesn't talk to it
+    package.manifests.push_back({"t", base + ", server = 'url'}"});
+    std::vector<std::string> warnings;
+    CHECK(GameOfPackage(package, {}, game, error, &warnings));
+    CHECK_EQ(game.server, std::string("ws://a/"));
+    CHECK(warnings.size() == 1 && contains(warnings[0], "t doesn't talk to its server"));
 }
 
 void testManifestPercent()
@@ -2326,9 +2334,22 @@ void testManifestPercent()
     const std::string base = "return {api = 1, name = 'P', games = {{name = 'X'}}, settings = {";
     Manifest manifest;
     std::string error;
-    CHECK(ReadManifest(base + "{id = 'f', type = 'number', min = 0, max = 1, step = 0.01, percent = true}}}", manifest,
-                       error));
+    // (in percent in the manifest; fractions to the scripts)
+    CHECK(ReadManifest(base + "{id = 'f', type = 'number', min = 0, max = 100, step = 1, default = 25, percent = true}}}",
+                       manifest, error));
     CHECK(manifest.settings.size() == 1 && manifest.settings[0].percent);
+    CHECK(manifest.settings[0].min == 0 && manifest.settings[0].max == 1 && manifest.settings[0].step == 0.01);
+    CHECK(manifest.settings[0].value.number == 0.25);
+    CHECK(!ReadManifest(base + "{id = 'f', type = 'number', min = 0, max = 100, default = 101, percent = true}}}",
+                        manifest, error));
+    // (min and max are optional: no limit on a side without one; the default's default is 0, or the nearest limit)
+    CHECK(ReadManifest(base + "{id = 'f', type = 'number', default = 150, percent = true}}}", manifest, error));
+    CHECK(std::isinf(manifest.settings[0].min) && manifest.settings[0].min < 0 && std::isinf(manifest.settings[0].max));
+    CHECK(manifest.settings[0].value.number == 1.5);
+    CHECK(CheckedSetting(manifest.settings[0], manifest.settings[0].value).number == 1.5);
+    CHECK(ReadManifest(base + "{id = 'f', type = 'number', min = 5}}}", manifest, error));
+    CHECK(manifest.settings[0].min == 5 && std::isinf(manifest.settings[0].max) && manifest.settings[0].value.number == 5);
+    CHECK(!ReadManifest(base + "{id = 'f', type = 'number', min = 5, max = 1}}}", manifest, error));
     CHECK(ReadManifest(base + "{id = 'f', type = 'number', min = 0, max = 1}}}", manifest, error));
     CHECK(!manifest.settings[0].percent);
     CHECK(!ReadManifest(base + "{id = 'f', type = 'number', min = 0, max = 100, integer = true, percent = true}}}",
@@ -2456,8 +2477,8 @@ return {
     CHECK(contains(manifestError("return {api = 1, name = \"x\", games = {{md5 = \"a\", crc = \"b\"}}}"), "one of md5"));
     CHECK(contains(manifestError("return {api = 1, name = \"x\", games = {{name = \"G\"}}, features = {{id = \"A\"}, {id = \"A\"}}}"),
                    "used twice"));
-    CHECK(contains(manifestError("return {api = 1, name = \"x\", games = {{name = \"G\"}}, settings = {{id = \"n\", type = \"number\"}}}"),
-                   "min and max"));
+    CHECK(contains(manifestError("return {api = 1, name = \"x\", games = {{name = \"G\"}}, settings = {{id = \"n\", type = \"number\", min = 2, max = 1}}}"),
+                   "min <= max"));
     CHECK(contains(manifestError("return {api = 1, name = \"x\", games = {{name = \"G\"}}, settings = {{id = \"c\", type = \"choice\", "
                                  "options = {\"a\"}, default = \"b\"}}}"),
                    "not one of the options"));
@@ -2883,6 +2904,104 @@ void testTestMode()
     Stop();
 }
 
+// Several packages for one game: qualified names, require from a module's own package first, config as each package
+// sees it
+void testSeveralPackages()
+{
+    section("several packages");
+    Package p;
+    p.manifests = {
+        {"a", "return {api = 3, name = 'A', games = {{name = 'G'}}, features = {{id = 'fa', on = true}}, settings = {"
+              "{id = 'x', type = 'number', integer = true, min = 0, max = 9, default = 1}}}"},
+        {"b", "return {api = 3, name = 'B', games = {{name = 'G'}}, requires = {'a'}, features = {{id = 'fb', on = true}},"
+              " settings = {{id = 'x', type = 'number', integer = true, min = 0, max = 9, default = 2},"
+              " {id = 'y', type = 'number', integer = true, min = 0, max = 9, default = 3}}}"}};
+    p.modules["a.helper"] = "return {v = 10}";
+    p.modules["b.helper"] = "return {v = 20}";
+    p.modules["a.util"] = "return {v = 30, x = function() return config.x end}";
+    p.modules["a.fa"] = R"(
+local h, u = require "helper", require "util"
+local M = {}
+function M.setup() on_exec(0x80001000, M.go) end
+function M.go()
+  mem.set_u32(0x80100000, h.v + u.v)
+  mem.set_u32(0x80100004, config.x)
+  mem.set_u32(0x80100008, config.y == nil and 1 or 0)
+end
+return M
+)";
+    p.modules["b.fb"] = R"(
+local h, u = require "helper", require "a.util"
+local M = {}
+function M.setup() on_exec(0x80001000, M.go) end
+function M.go()
+  mem.set_u32(0x8010000C, h.v + u.v)
+  mem.set_u32(0x80100010, config.x)
+  mem.set_u32(0x80100014, config_of("a").x)
+  local n = 0
+  for _ in pairs(config) do n = n + 1 end
+  mem.set_u32(0x80100018, n)
+  mem.set_u32(0x8010001C, pcall(function() config.x = 5 end) and 1 or 0)
+  mem.set_u32(0x80100020, config_of("none") == nil and 1 or 0)
+  mem.set_u32(0x80100024, u.x())
+  mem.set_u32(0x80100028, pcall(require, "util") and 1 or 0)
+end
+return M
+)";
+    for (auto& [name, text] : p.modules)
+        p.packages[name] = name.substr(0, 1);
+    Setting seven;
+    seven.type = Setting::Type::Integer;
+    seven.number = 7;
+    p.settings["b/y"] = seven;
+
+    // the manifests together: every setting by its package
+    Manifest merged;
+    std::string error;
+    CHECK(ManifestOfPackage(p, merged, error));
+    const auto infos = SettingsOf(merged);
+    CHECK(infos.count("a/x") && infos.count("b/x") && infos.count("b/y") && infos.count("a/fa") && infos.count("b/fb"));
+    CHECK_EQ(infos.size(), 5u);
+    CHECK(merged.packageNames == (std::map<std::string, std::string>{{"a", "A"}, {"b", "B"}})); // (for the dialog's labels)
+
+    Game game;
+    CHECK(GameOfPackage(p, {}, game, error));
+    CHECK(game.features == (std::vector<std::string>{"a.fa", "b.fb"}));
+    CHECK_EQ(game.package, std::string("A + B"));
+    CHECK_EQ(game.packageConfig["b"]["y"].number, 7.0);
+    game.romName = "T_SEVERAL";
+    game.romMd5 = "00000000000000000000000000000000";
+    startGameWith(game);
+    CHECK(messagesWith("E:").empty());
+    execute(0x80001000);
+    CHECK_EQ(ram32(0x80100000), 40u); // a: its own helper, its own util
+    CHECK_EQ(ram32(0x80100004), 1u);  // a: its own x
+    CHECK_EQ(ram32(0x80100008), 1u);  // a: no y (only b has one: config is a's own)
+    CHECK_EQ(ram32(0x8010000C), 50u); // b: its own helper, and a's util by its full name
+    CHECK_EQ(ram32(0x80100010), 2u);  // b: its own x
+    CHECK_EQ(ram32(0x80100014), 1u);  // config_of("a")
+    CHECK_EQ(ram32(0x80100018), 3u);  // pairs(config): fb, x, y (b's own)
+    CHECK_EQ(ram32(0x8010001C), 0u);  // read-only
+    CHECK_EQ(ram32(0x80100020), 1u);
+    CHECK_EQ(ram32(0x80100024), 1u);  // a's function, called by b: a's config (the code's package, not the handler's)
+    CHECK_EQ(ram32(0x80100028), 0u);  // b: another package's module by its short name isn't found
+    if (g_Failures)
+        printMessages();
+    Stop();
+
+    // versions: a package's own (1 if it says none), and the version a package needs of one it requires
+    Manifest v;
+    CHECK(ReadManifest("return {api = 3, name = 'V', version = 4, requires = {'a', {'b', version = 2}}}", v, error));
+    CHECK_EQ(v.version, 4);
+    CHECK(v.required == (std::vector<std::string>{"a", "b"}));
+    CHECK(v.requiredVersion == (std::map<std::string, int>{{"b", 2}}));
+    CHECK(ReadManifest("return {api = 3, name = 'V'}", v, error) && v.version == 1 && v.requiredVersion.empty());
+    CHECK(contains(manifestError("return {api = 3, name = 'V', version = 0}"), "manifest.version"));
+    CHECK(contains(manifestError("return {api = 3, name = 'V', version = 1.5}"), "manifest.version"));
+    CHECK(contains(manifestError("return {api = 3, name = 'V', requires = {{'b'}}}"), "requires[1].version"));
+    CHECK(contains(manifestError("return {api = 3, name = 'V', requires = {{version = 2}}}"), "requires[1][1]: not a text"));
+}
+
 // --- What a netplay host sends: the package as bytes ---
 
 void testPackage()
@@ -2891,10 +3010,16 @@ void testPackage()
         return;
     section("packages as bytes");
     Package p;
-    p.manifest = readText(std::filesystem::path(GAME_MODS_DATA) / "mariogolf64" / "manifest.lua");
+    p.manifests = {{"mariogolf64", readText(std::filesystem::path(GAME_MODS_DATA) / "mariogolf64" / "manifest.lua")}};
+    // (as RMG-Core names them: the package's init.lua after its folder, its other modules "<folder>.<file>")
     for (auto& [name, text] : scriptsOf("mariogolf64", ""))
         if (name != "manifest.lua" && name.size() > 4 && name.compare(name.size() - 4, 4, ".lua") == 0)
-            p.modules[name.substr(0, name.size() - 4)] = text;
+        {
+            std::string module = name.substr(0, name.size() - 4);
+            if (module.compare(0, 4, "rmg.") != 0 && module != "mariogolf64")
+                module = "mariogolf64." + module;
+            p.modules[module] = text;
+        }
     // (a required package's assets too, each package's under its folder's name)
     p.assets["mariogolf64/textures/a.bin"] = std::string("\0\1\2", 3);
     p.assets["mariogolf64/b.bin"] = std::string();
@@ -2905,12 +3030,12 @@ void testPackage()
     p.packages["shared"] = "shared";
     Setting on;
     on.on = true;
-    p.settings["auto_swing"] = on;    // a feature switched on
+    p.settings["mariogolf64/auto_swing"] = on;    // a feature switched on
     Setting text;
     text.type = Setting::Type::Text;
     text.text = "x";
-    p.settings["percentages"] = text; // not the manifest's type: its default stays
-    p.settings["Unknown"] = on;       // not the manifest's: left out
+    p.settings["mariogolf64/percentages"] = text; // not the manifest's type: its default stays
+    p.settings["mariogolf64/Unknown"] = on;       // not the manifest's: left out
     Setting list;
     list.type = Setting::Type::List;
     list.list = {"a", ""};
@@ -2928,13 +3053,15 @@ void testPackage()
     Package q;
     std::string error;
     CHECK(ReadPackage(bytes.data(), bytes.size(), q, error));
-    CHECK(q.manifest == p.manifest && q.modules == p.modules && q.assets == p.assets && q.packages == p.packages);
+    CHECK(q.manifests.size() == 1 && q.manifests[0].folder == "mariogolf64" &&
+          q.manifests[0].manifest == p.manifests[0].manifest);
+    CHECK(q.modules == p.modules && q.assets == p.assets && q.packages == p.packages);
     CHECK_EQ(q.assets.size(), 3u);
     CHECK_EQ(q.settings.size(), p.settings.size());
     CHECK(q.settings["L"].type == Setting::Type::List && q.settings["L"].list == list.list);
     CHECK(q.settings["N"].type == Setting::Type::Number && q.settings["N"].number == -0.5);
     CHECK(q.settings["W"].type == Setting::Type::Integer && q.settings["W"].number == 12);
-    CHECK(q.settings["percentages"].text == "x" && q.settings["auto_swing"].on);
+    CHECK(q.settings["mariogolf64/percentages"].text == "x" && q.settings["mariogolf64/auto_swing"].on);
     CHECK(WritePackage(q) == bytes); // (the same bytes)
 
     // a piece of it isn't one, nor is it with more after it
@@ -2970,9 +3097,11 @@ void testPackage()
     Game game;
     CHECK(GameOfPackage(p, {}, game, error));
     CHECK_EQ(game.package, std::string("Mario Golf"));
-    CHECK(game.features == (std::vector<std::string>{"percentages", "auto_swing"}));
-    CHECK(game.config["percentages"].type == Setting::Type::Bool && game.config["percentages"].on);
-    CHECK(game.config.count("Unknown") == 0 && game.config.count("L") == 0);
+    CHECK(game.features == (std::vector<std::string>{"mariogolf64.percentages", "mariogolf64.auto_swing"}));
+    auto& golf = game.packageConfig["mariogolf64"];
+    CHECK(golf["percentages"].type == Setting::Type::Bool && golf["percentages"].on);
+    CHECK(golf.count("Unknown") == 0 && golf.count("L") == 0 && game.config.empty());
+    CHECK(game.packageConfig["mariogolf64"]["auto_swing"].on);
     CHECK(game.modules == p.modules && game.assets == p.assets && game.packages == p.packages);
     // and it runs
     game.romName = "MARIOGOLF64";
@@ -2986,7 +3115,7 @@ void testPackage()
     if (g_Failures)
         printMessages();
     Stop();
-    p.manifest = "return 5";
+    p.manifests[0].manifest = "return 5";
     CHECK(!GameOfPackage(p, {}, game, error) && contains(error, "not a table"));
 
     section("settings: what they can be, and each player's own");
@@ -3037,27 +3166,27 @@ return {
 
     // the host's settings, then this computer's own ones (only those)
     Package host;
-    host.manifest = R"(return {api = 1, name = "S", games = {{name = "G"}}, features = {{id = "F", on = true}},
-      settings = {{id = "h", type = "toggle"}, {id = "url", type = "text", host = false, default = "default"}}})";
-    host.modules["F"] = "return {}";
+    host.manifests = {{"s", R"(return {api = 1, name = "S", games = {{name = "G"}}, features = {{id = "F", on = true}},
+      settings = {{id = "h", type = "toggle"}, {id = "url", type = "text", host = false, default = "default"}}})"}};
+    host.modules["s.F"] = "return {}";
     Setting yes;
     yes.on = true;
-    host.settings["h"] = yes;
+    host.settings["s/h"] = yes;
     Setting hostsUrl;
     hostsUrl.type = Setting::Type::Text;
     hostsUrl.text = "the host's";
-    host.settings["url"] = hostsUrl; // (a host never sends it; if one did, the player's own still wins)
+    host.settings["s/url"] = hostsUrl; // (a host never sends it; if one did, the player's own still wins)
     std::map<std::string, Setting> local;
     Setting no;
-    local["h"] = no; // (not the player's own: the host's stays)
+    local["s/h"] = no; // (not the player's own: the host's stays)
     Setting myUrl = hostsUrl;
     myUrl.text = "mine";
-    local["url"] = myUrl;
+    local["s/url"] = myUrl;
     CHECK(GameOfPackage(host, local, game, error));
-    CHECK(game.config["h"].on);
-    CHECK_EQ(game.config["url"].text, std::string("mine"));
+    CHECK(game.packageConfig["s"]["h"].on);
+    CHECK_EQ(game.packageConfig["s"]["url"].text, std::string("mine"));
     CHECK(GameOfPackage(host, {}, game, error));
-    CHECK_EQ(game.config["url"].text, std::string("the host's"));
+    CHECK_EQ(game.packageConfig["s"]["url"].text, std::string("the host's"));
 
     // options go into one line of mupen64plus.cfg, separated by ;
     CHECK(contains(manifestError("return {api = 1, name = \"x\", games = {{name = \"G\"}}, settings = {{id = \"c\", type = \"choice\", "
@@ -3083,7 +3212,7 @@ void testApi()
     section("the Game Mods API: packages that need a newer RMG");
     Package p;
     p.api = GAME_MODS_API;
-    p.manifest = "return {api = 1, name = 'S', games = {{name = 'G'}}}";
+    p.manifests = {{"s", "return {api = 1, name = 'S', games = {{name = 'G'}}}"}};
     p.modules["S"] = "return {}";
     std::vector<uint8_t> bytes = WritePackage(p);
     Package q;
@@ -3130,7 +3259,7 @@ void testUpdates()
 
     std::filesystem::path root = std::filesystem::temp_directory_path() / "rmg-game-mods-tests";
     std::filesystem::remove_all(root);
-    std::filesystem::path target = root / "DownloadedGameMods";
+    std::filesystem::path target = root / "N64GameMods";
     auto release = [&](const std::string& name, const std::string& json, bool lib = true) {
         std::filesystem::path folder = root / name;
         writeText(folder / "game" / "manifest.lua", "return {api = 1, name = 'game'}");
@@ -3153,7 +3282,7 @@ void testUpdates()
     CHECK(InstallMods(release("b", "{\n  \"version\": \"r7\",\n  \"commit\": \"def\",\n  \"api\": 1\n}\n"), target, info,
                       error));
     CHECK(ReadModsInfo(target, info, error) && info.version == "r7" && info.commit == "def");
-    CHECK(!std::filesystem::exists(target / "stale.lua") && !std::filesystem::exists(root / "DownloadedGameMods.old"));
+    CHECK(!std::filesystem::exists(target / "stale.lua") && !std::filesystem::exists(root / "N64GameMods.old"));
     // one that needs a newer RMG, or isn't a release: not installed, and the installed one stays
     std::string later = "{\"version\": \"r9\", \"commit\": \"x\", \"api\": " + std::to_string(GAME_MODS_API + 1) + "}";
     CHECK(!InstallMods(release("c", later), target, info, error));
@@ -3166,10 +3295,14 @@ void testUpdates()
     for (const char* name : {"c", "d", "e", "f"})
         CHECK(!std::filesystem::exists(root / name));
     // an install stopped between its renames: the old one is put back
-    std::filesystem::rename(target, root / "DownloadedGameMods.old");
+    std::filesystem::rename(target, root / "N64GameMods.old");
     RecoverMods(target);
     CHECK(ReadModsInfo(target, info, error) && info.version == "r7");
     CHECK(!ReadModsInfo(root / "none", info, error));
+    // a development build (the mods' tools\sync-gamemods.ps1's): it reads, but isn't a release
+    writeText(target / "mods.json", R"({"version": "dev", "commit": "abc", "api": 2})");
+    CHECK(ReadModsInfo(target, info, error) && info.version == "dev" && info.api == 2);
+    CHECK(ReleaseNumber(info.version) < 0);
     std::filesystem::remove_all(root);
 }
 
@@ -3204,6 +3337,7 @@ int main()
     testAssets();
     testStateMerge();
     testPackage();
+    testSeveralPackages();
     testLibrary();
     testApi();
     testUpdates();

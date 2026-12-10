@@ -28,19 +28,18 @@ namespace UserInterface
 namespace Dialog
 {
 // A game's Game Mods (RMG-Core/GameMods.hpp): a line per feature with its switch, its settings indented under it,
-// then the package's own settings (or all of them on a tab per section of the manifest), all from the package's
-// manifest; the help texts are tooltips
+// then the packages' own settings (or all of them on a tab per section of the manifest), all from the packages'
+// manifest (merged); the help texts are tooltips. With several packages, each feature says which one it's from.
 class GameModsDialog : public QDialog
 {
     Q_OBJECT
 
   public:
     // hostReadOnly: in a netplay session as a guest, where the host's settings are the host's (shown, not changed)
-    // and only each player's own can change. newer: why the package is off because it needs a newer RMG (empty if it
-    // doesn't)
-    GameModsDialog(QWidget* parent, const GameMods::Manifest& manifest,
-                   const std::map<std::string, GameMods::Setting>& values, bool hostReadOnly = false,
-                   const std::string& newer = "");
+    // and only each player's own can change. game: the game's name, for the title (not the packages': those are their
+    // authors')
+    GameModsDialog(QWidget* parent, const std::string& game, const GameMods::Manifest& manifest,
+                   const std::map<std::string, GameMods::Setting>& values, bool hostReadOnly = false);
 
     // the settings as the dialog has them
     std::map<std::string, GameMods::Setting> GetValues(void);
@@ -58,7 +57,10 @@ class GameModsDialog : public QDialog
     std::vector<Field> fields;
     std::map<std::string, GameMods::Setting> values;
 
-    void addFeature(QWidget* parent, QVBoxLayout* layout, const GameMods::FeatureInfo& feature);
+    // (label: whether a feature of several packages' shows its package next to it, not only in its tooltip)
+    void addFeature(QWidget* parent, QVBoxLayout* layout, const GameMods::FeatureInfo& feature, bool label);
+    // the name of the package an id (qualified) is from, if the dialog shows more than one package (else empty)
+    std::string packageOf(const std::string& id) const;
     void addSettings(QWidget* parent, QFormLayout* layout, const std::vector<GameMods::SettingInfo>& settings);
     void showValues(const std::map<std::string, GameMods::Setting>& values);
 };

@@ -626,9 +626,18 @@ bool CheckFrozen(lua_State* L, std::string& error)
 
 bool PushFrozenContents(lua_State* L, int index)
 {
+    index = lua_absindex(L, index);
     if (!lua_getmetatable(L, index))
         return false;
-    if (lua_getfield(L, -1, "__frozen") != LUA_TTABLE)
+    int type = lua_getfield(L, -1, "__frozen");
+    if (type == LUA_TFUNCTION)
+    {
+        // (a host object whose contents depend on who reads it, like config: the function gives them)
+        lua_pushvalue(L, index);
+        lua_call(L, 1, 1);
+        type = lua_type(L, -1);
+    }
+    if (type != LUA_TTABLE)
     {
         lua_pop(L, 2);
         return false;

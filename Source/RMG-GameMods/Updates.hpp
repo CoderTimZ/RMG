@@ -14,7 +14,7 @@ namespace GameMods
 {
 struct ModsInfo
 {
-    std::string version; // "r<number>"
+    std::string version; // "r<number>" for a release; anything else (like "dev") for a build of the repository
     std::string commit;
     int api = 0;
 };
@@ -26,7 +26,7 @@ bool ReadModsInfo(const std::filesystem::path& folder, ModsInfo& info, std::stri
 // false if it has no such asset
 bool ReadRelease(const std::string& json, const std::string& file, std::string& tag, std::string& url);
 
-// A release's number ("r142": 142); -1 if it isn't a release's version (a local build's commit, say)
+// A release's number ("r142": 142); -1 if it isn't a release's version (a development build's "dev", say)
 long long ReleaseNumber(const std::string& version);
 
 // Puts the unpacked release (a folder next to target, on the same drive) in target's place, once it has a valid

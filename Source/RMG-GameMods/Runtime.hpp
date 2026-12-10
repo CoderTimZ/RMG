@@ -71,21 +71,25 @@ struct Setting
 // A game's mods
 struct Game
 {
-    std::string package; // The package's name (its manifest's)
+    std::string package; // The packages' names (their manifests'), for the log
     std::string romName; // The ROM header's name
     std::string romMd5;  // The ROM's MD5, in hex
-    // The Lua modules, by name: the package's, those of the packages it requires, and the standard library's
-    // ("rmg.<name>")
+    // The Lua modules, by name: each package's (its init.lua named after its folder, the others "<folder>.<file>"),
+    // and the standard library's ("rmg.<name>"). require(name) in a module looks for "<its package>.<name>", else the
+    // module named name.
     std::map<std::string, std::string> modules;
-    // The assets of the package and of those it requires ("<package>/<file name>" -> bytes, the package by its
-    // folder's name), and the package each module is from (module -> package; not the standard library's), for
-    // asset(name)
+    // The assets of the packages ("<package>/<file name>" -> bytes, the package by its folder's name), and the package
+    // each module is from (module -> package's folder; not the standard library's), for asset(name), require and config
     std::map<std::string, std::string> assets;
     std::map<std::string, std::string> packages;
-    std::vector<std::string> features;         // The modules of the features that are on, in the manifest's order
+    std::vector<std::string> features;         // The modules of the features that are on, in run order
     std::set<std::string> featuresOff;         // The features that are off: if a module requires one, its module
                                                // loads, but its setup doesn't run
-    std::map<std::string, Setting> config;     // config.<name>: each setting's value, and each feature's (on or off)
+    // config.<name>: each setting's value, and each feature's (on or off). Code of a package sees its package's own
+    // (packageConfig[folder]), which config_of(folder) is too; code of no package (a game without packages) sees
+    // config.
+    std::map<std::string, Setting> config;
+    std::map<std::string, std::map<std::string, Setting>> packageConfig;
     uint64_t seed = 0;                         // The game's random seed (the host's, in netplay)
     bool netplay = false;                      // Whether it's a new netplay game
     bool host = true;                          // Whether this machine is the netplay host (or plays alone)

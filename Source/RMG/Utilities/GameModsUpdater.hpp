@@ -16,7 +16,7 @@
 
 namespace Utilities
 {
-// Updates the downloaded Game Mods (RMG-Core's CoreGetDownloadedGameModsDirectory) from the latest release of the mods'
+// Updates the Game Mods release in N64GameMods (RMG-Core's CoreGetN64GameModsDirectory) from the latest release of the mods'
 // repository, CoderTimZ/N64-Game-Mods (its N64-Game-Mods.zip), asking first. Apart from RMG's own updater: RMG ships no
 // mods, so every build has this one.
 class GameModsUpdater : public QObject

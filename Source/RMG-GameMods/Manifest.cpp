@@ -11,6 +11,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <limits>
 #include <set>
 #include <stdexcept>
 
@@ -230,15 +231,32 @@ GameMods::SettingInfo readSetting(lua_State* L, int index, const std::string& wh
     {
         bool integer = t.flag("integer", false);
         s.value.type = integer ? Type::Integer : Type::Number;
-        if (!t.number("min", s.min) || !t.number("max", s.max) || !(s.min <= s.max))
-            throw Error(where + ": a number setting needs min and max (min <= max)");
-        t.number("step", s.step);
         s.percent = t.flag("percent", false);
         if (integer && s.percent)
             throw Error(where + ": a whole number can't be a percentage");
+        // (min and max are each optional: without one, there's no limit on that side. A percentage's min, max, step
+        // and default are in percent in the manifest; the scripts get fractions: 25% is 0.25)
+        const double infinity = std::numeric_limits<double>::infinity();
+        if (!t.number("min", s.min))
+            s.min = -infinity;
+        if (!t.number("max", s.max))
+            s.max = infinity;
+        if (std::isnan(s.min) || std::isnan(s.max) || !(s.min <= s.max))
+            throw Error(where + ": a number setting needs min <= max");
+        t.number("step", s.step);
         if (type != LUA_TNIL && type != LUA_TNUMBER)
             throw Error(w + ": not a number");
-        s.value.number = type == LUA_TNIL ? s.min : lua_tonumber(L, -1);
+        // (the default's default: 0, or the limit nearest it)
+        s.value.number = type == LUA_TNIL ? std::min(std::max(0.0, s.min), s.max) : lua_tonumber(L, -1);
+        if (!std::isfinite(s.value.number))
+            throw Error(w + ": not a finite number");
+        if (s.percent)
+        {
+            s.min /= 100;
+            s.max /= 100;
+            s.step /= 100;
+            s.value.number /= 100;
+        }
         if (!(s.value.number >= s.min && s.value.number <= s.max) || (integer && std::floor(s.value.number) != s.value.number))
             throw Error(w + ": not one of the setting's numbers");
     }
@@ -319,6 +337,10 @@ bool ReadManifest(const std::string& text, Manifest& manifest, std::string& erro
         if (!m.number("api", api) || api < 1 || api != std::floor(api) || api > 1000000)
             throw Error("manifest.api: the Game Mods API it needs (a whole number, 1 or more)");
         manifest.api = static_cast<int>(api);
+        double version = 1;
+        if (m.number("version", version) && (version < 1 || version != std::floor(version) || version > 1000000))
+            throw Error("manifest.version: the package's version (a whole number, 1 or more)");
+        manifest.version = static_cast<int>(version);
         m.list("games", [&](int i, const std::string& w) {
             Table g = tableAt(L, i, w);
             GameMatch match{upper(g.text("md5")), upper(g.text("crc")), g.text("name")};
@@ -326,7 +348,23 @@ bool ReadManifest(const std::string& text, Manifest& manifest, std::string& erro
                 throw Error(w + ": one of md5, crc or name");
             manifest.games.push_back(match);
         });
-        m.list("requires", [&](int i, const std::string& w) { manifest.required.push_back(textAt(L, i, w)); });
+        m.list("requires", [&](int i, const std::string& w) {
+            // (a package's folder, or {folder, version = N})
+            if (lua_type(L, i) != LUA_TTABLE)
+            {
+                manifest.required.push_back(textAt(L, i, w));
+                return;
+            }
+            Table r = tableAt(L, i, w);
+            lua_rawgeti(L, i, 1);
+            const std::string folder = textAt(L, -1, w + "[1]");
+            lua_pop(L, 1);
+            double needed = 1;
+            if (!r.number("version", needed) || needed < 1 || needed != std::floor(needed) || needed > 1000000)
+                throw Error(w + ".version: the version it needs at least (a whole number, 1 or more)");
+            manifest.required.push_back(folder);
+            manifest.requiredVersion[folder] = static_cast<int>(needed);
+        });
         std::set<std::string> ids;
         m.list("features", [&](int i, const std::string& w) {
             Table f = tableAt(L, i, w);
@@ -517,12 +555,20 @@ bool getFiles(Serializer::Reader& in, std::map<std::string, std::string>& files)
 
 namespace GameMods
 {
+// (the first API whose packages are bytes of this kind, with several packages)
+constexpr int PACKAGE_API = 3;
+
 std::vector<uint8_t> WritePackage(const Package& package)
 {
     std::vector<uint8_t> out;
     Serializer::PutBytes(out, PACKAGE_MAGIC);
-    Serializer::PutU32(out, static_cast<uint32_t>(package.api));
-    Serializer::PutBytes(out, package.manifest);
+    Serializer::PutU32(out, static_cast<uint32_t>(std::max(package.api, PACKAGE_API)));
+    Serializer::PutLength(out, package.manifests.size());
+    for (const PackageManifest& m : package.manifests)
+    {
+        Serializer::PutBytes(out, m.folder);
+        Serializer::PutBytes(out, m.manifest);
+    }
     putFiles(out, package.modules);
     putFiles(out, package.assets);
     putFiles(out, package.packages);
@@ -560,8 +606,17 @@ bool ReadPackage(const uint8_t* data, size_t size, Package& package, std::string
     }
     package.api = static_cast<int>(api);
     uint64_t n = 0;
-    bool ok = in.Bytes(package.manifest) && getFiles(in, package.modules) && getFiles(in, package.assets) &&
-              getFiles(in, package.packages) && in.Length(n) && n <= static_cast<uint64_t>(in.end - in.at);
+    bool ok = in.Length(n) && n <= static_cast<uint64_t>(in.end - in.at);
+    for (uint64_t i = 0; ok && i < n; ++i)
+    {
+        PackageManifest m;
+        ok = in.Bytes(m.folder) && in.Bytes(m.manifest) && !m.folder.empty() &&
+             std::none_of(package.manifests.begin(), package.manifests.end(),
+                          [&](const PackageManifest& other) { return other.folder == m.folder; });
+        package.manifests.push_back(std::move(m));
+    }
+    ok = ok && getFiles(in, package.modules) && getFiles(in, package.assets) && getFiles(in, package.packages) &&
+         in.Length(n) && n <= static_cast<uint64_t>(in.end - in.at);
     for (uint64_t i = 0; ok && i < n; ++i)
     {
         std::string id;
@@ -641,48 +696,196 @@ Setting CheckedSetting(const SettingInfo& info, const Setting& value)
     return checked;
 }
 
-bool GameOfPackage(const Package& package, const std::map<std::string, Setting>& local, Game& game, std::string& error)
+std::string QualifiedId(const std::string& folder, const std::string& id)
 {
-    Manifest manifest;
-    if (!ReadManifest(package.manifest, manifest, error))
+    return folder + "/" + id;
+}
+
+bool SplitId(const std::string& qualified, std::string& folder, std::string& id)
+{
+    size_t slash = qualified.find('/');
+    if (slash == std::string::npos || slash == 0)
         return false;
-    DefaultConfig(manifest, game);
-    const std::map<std::string, SettingInfo> infos = SettingsOf(manifest);
-    for (const auto& [id, setting] : package.settings)
+    folder = qualified.substr(0, slash);
+    id = qualified.substr(slash + 1);
+    return true;
+}
+
+namespace
+{
+void qualifySettings(const std::string& folder, std::vector<SettingInfo>& settings, int& groups)
+{
+    for (SettingInfo& s : settings)
     {
-        auto info = infos.find(id);
-        if (info != infos.end())
-            game.config[id] = CheckedSetting(info->second, setting);
+        // (a group without an id gets one, to be placed in a section)
+        if (s.type == "group" && s.id.empty())
+            s.id = "#group" + std::to_string(++groups);
+        s.id = QualifiedId(folder, s.id);
+        qualifySettings(folder, s.settings, groups);
     }
-    for (const auto& [id, setting] : local)
+}
+} // namespace
+
+Manifest MergeManifests(const std::vector<std::pair<std::string, Manifest>>& packages)
+{
+    Manifest merged;
+    // (sections when more than one package has something to show, or one has its own)
+    int shown = 0;
+    bool anySections = false;
+    for (const auto& [folder, m] : packages)
     {
-        auto info = infos.find(id);
-        if (info != infos.end() && !info->second.host)
-            game.config[id] = CheckedSetting(info->second, setting);
+        shown += (!m.features.empty() || !m.settings.empty()) ? 1 : 0;
+        anySections = anySections || !m.sections.empty();
     }
+    const bool sections = shown > 1 || anySections;
+    for (const auto& [folder, original] : packages)
+    {
+        Manifest m = original;
+        int groups = 0;
+        for (FeatureInfo& f : m.features)
+        {
+            f.id = QualifiedId(folder, f.id);
+            qualifySettings(folder, f.settings, groups);
+        }
+        qualifySettings(folder, m.settings, groups);
+        if (!m.features.empty() || !m.settings.empty())
+        {
+            merged.name += (merged.name.empty() ? "" : " + ") + m.name;
+            merged.packageNames[folder] = m.name;
+        }
+        merged.api = std::max(merged.api, m.api);
+        merged.games.insert(merged.games.end(), m.games.begin(), m.games.end());
+        for (const std::string& r : m.required)
+            if (std::find(merged.required.begin(), merged.required.end(), r) == merged.required.end())
+                merged.required.push_back(r);
+        if (merged.server.empty() && !m.server.empty())
+            merged.server = QualifiedId(folder, m.server);
+        if (sections)
+        {
+            std::vector<SectionInfo> own = m.sections;
+            for (SectionInfo& s : own)
+                for (std::string& item : s.items)
+                    item = QualifiedId(folder, item);
+            if (own.empty() && (!m.features.empty() || !m.settings.empty()))
+            {
+                SectionInfo s;
+                s.name = m.name;
+                for (const FeatureInfo& f : m.features)
+                    s.items.push_back(f.id);
+                for (const SettingInfo& setting : m.settings)
+                    s.items.push_back(setting.id);
+                own.push_back(s);
+            }
+            for (const SectionInfo& s : own)
+            {
+                auto same = std::find_if(merged.sections.begin(), merged.sections.end(),
+                                         [&](const SectionInfo& other) { return other.name == s.name; });
+                if (same == merged.sections.end())
+                {
+                    merged.sections.push_back(s);
+                    continue;
+                }
+                if (same->description.empty())
+                    same->description = s.description;
+                same->items.insert(same->items.end(), s.items.begin(), s.items.end());
+            }
+        }
+        merged.features.insert(merged.features.end(), m.features.begin(), m.features.end());
+        merged.settings.insert(merged.settings.end(), m.settings.begin(), m.settings.end());
+    }
+    return merged;
+}
+
+bool ManifestOfPackage(const Package& package, Manifest& merged, std::string& error)
+{
+    std::vector<std::pair<std::string, Manifest>> manifests;
+    for (const PackageManifest& p : package.manifests)
+    {
+        Manifest m;
+        if (!ReadManifest(p.manifest, m, error))
+        {
+            error = p.folder + "'s manifest: " + error;
+            return false;
+        }
+        manifests.emplace_back(p.folder, std::move(m));
+    }
+    merged = MergeManifests(manifests);
+    return true;
+}
+
+bool GameOfPackage(const Package& package, const std::map<std::string, Setting>& local, Game& game, std::string& error,
+                   std::vector<std::string>* warnings)
+{
     game.features.clear();
     game.featuresOff.clear();
-    for (const FeatureInfo& f : manifest.features)
-    {
-        if (game.config[f.id].on)
-            game.features.push_back(f.id);
-        else
-            game.featuresOff.insert(f.id);
-    }
-    game.package = manifest.name;
-    // (a feature's address only while the feature is on)
-    std::function<bool(const std::vector<SettingInfo>&)> hasServer = [&](const std::vector<SettingInfo>& settings) {
-        return std::any_of(settings.begin(), settings.end(), [&](const SettingInfo& s) {
-            return s.id == manifest.server || hasServer(s.settings);
-        });
-    };
+    game.config.clear();
+    game.packageConfig.clear();
+    game.package.clear();
     game.server.clear();
-    if (!manifest.server.empty() &&
-        std::none_of(manifest.features.begin(), manifest.features.end(), [&](const FeatureInfo& f) {
-            return game.featuresOff.count(f.id) && hasServer(f.settings);
-        }))
+    std::string serverPackage;
+    for (const PackageManifest& p : package.manifests)
     {
-        game.server = game.config[manifest.server].text;
+        Manifest manifest;
+        if (!ReadManifest(p.manifest, manifest, error))
+        {
+            error = p.folder + "'s manifest: " + error;
+            return false;
+        }
+        // (its own settings: the defaults, the package's over them, then this computer's own over those)
+        Game own;
+        DefaultConfig(manifest, own);
+        const std::map<std::string, SettingInfo> infos = SettingsOf(manifest);
+        for (const auto& [qualified, setting] : package.settings)
+        {
+            std::string folder, id;
+            if (!SplitId(qualified, folder, id) || folder != p.folder)
+                continue;
+            auto info = infos.find(id);
+            if (info != infos.end())
+                own.config[id] = CheckedSetting(info->second, setting);
+        }
+        for (const auto& [qualified, setting] : local)
+        {
+            std::string folder, id;
+            if (!SplitId(qualified, folder, id) || folder != p.folder)
+                continue;
+            auto info = infos.find(id);
+            if (info != infos.end() && !info->second.host)
+                own.config[id] = CheckedSetting(info->second, setting);
+        }
+        for (const FeatureInfo& f : manifest.features)
+        {
+            const std::string module = p.folder + "." + f.id;
+            if (own.config[f.id].on)
+                game.features.push_back(module);
+            else
+                game.featuresOff.insert(module);
+        }
+        if (!manifest.features.empty() || !manifest.settings.empty())
+            game.package += (game.package.empty() ? "" : " + ") + manifest.name;
+        // the server: a feature's address only while the feature is on, and one package's only
+        std::function<bool(const std::vector<SettingInfo>&)> hasServer = [&](const std::vector<SettingInfo>& settings) {
+            return std::any_of(settings.begin(), settings.end(), [&](const SettingInfo& s) {
+                return s.id == manifest.server || hasServer(s.settings);
+            });
+        };
+        if (!manifest.server.empty() &&
+            std::none_of(manifest.features.begin(), manifest.features.end(), [&](const FeatureInfo& f) {
+                return !own.config[f.id].on && hasServer(f.settings);
+            }))
+        {
+            if (serverPackage.empty())
+            {
+                serverPackage = p.folder;
+                game.server = own.config[manifest.server].text;
+            }
+            else if (warnings != nullptr)
+            {
+                warnings->push_back(p.folder + " doesn't talk to its server: " + serverPackage + " talks to one, and " +
+                                    "only one package of a game can");
+            }
+        }
+        game.packageConfig[p.folder] = std::move(own.config);
     }
     game.modules = package.modules;
     game.assets  = package.assets;

@@ -16,6 +16,7 @@
 #include <QFont>
 #include <QFormLayout>
 #include <QGroupBox>
+#include <QHBoxLayout>
 #include <QLabel>
 #include <QLineEdit>
 #include <QPushButton>
@@ -28,6 +29,8 @@
 #include <QVBoxLayout>
 
 #include <algorithm>
+#include <set>
+#include <limits>
 #include <cmath>
 
 using namespace UserInterface::Dialog;
@@ -70,12 +73,11 @@ static QString tooltip_of(const std::string& text)
 // Exported Functions
 //
 
-GameModsDialog::GameModsDialog(QWidget* parent, const GameMods::Manifest& manifest,
-                               const std::map<std::string, GameMods::Setting>& values, bool hostReadOnly,
-                               const std::string& newer)
+GameModsDialog::GameModsDialog(QWidget* parent, const std::string& game, const GameMods::Manifest& manifest,
+                               const std::map<std::string, GameMods::Setting>& values, bool hostReadOnly)
     : QDialog(parent), manifest(manifest), hostReadOnly(hostReadOnly), values(values)
 {
-    this->setWindowTitle("Game Mods: " + qstring(manifest.name));
+    this->setWindowTitle(game.empty() ? QString("Game Mods") : "Game Mods: " + qstring(game));
     this->setWindowIcon(QIcon(":Resource/RMG.png"));
     this->resize(480, 560);
 
@@ -85,13 +87,6 @@ GameModsDialog::GameModsDialog(QWidget* parent, const GameMods::Manifest& manife
         QLabel* note = new QLabel("Netplay: the host's settings (only yours can change)");
         note->setToolTip(tooltip_of("In this netplay session everyone plays with the host's Game Mods and settings; "
                                     "only the settings that are each player's own can change here."));
-        layout->addWidget(note);
-    }
-    if (!newer.empty())
-    {
-        QLabel* note = new QLabel("<b>These Game Mods need a newer RMG, so they're off.</b> Update RMG to use them.");
-        note->setWordWrap(true);
-        note->setToolTip(tooltip_of(newer));
         layout->addWidget(note);
     }
 
@@ -116,7 +111,7 @@ GameModsDialog::GameModsDialog(QWidget* parent, const GameMods::Manifest& manife
         layout->addWidget(newPage(content, contentLayout));
         for (const GameMods::FeatureInfo& feature : manifest.features)
         {
-            this->addFeature(content, contentLayout, feature);
+            this->addFeature(content, contentLayout, feature, true);
         }
         if (!manifest.settings.empty())
         {
@@ -139,13 +134,23 @@ GameModsDialog::GameModsDialog(QWidget* parent, const GameMods::Manifest& manife
             const int index = tabs->addTab(newPage(page, pageLayout), qstring(section.name));
             tabs->setTabToolTip(index, tooltip_of(section.description));
             QFormLayout* form = nullptr; // (the package's settings next to each other share one)
+            // (a tab with features from more than one package labels them with their packages)
+            std::set<std::string> packages;
+            for (const std::string& id : section.items)
+            {
+                if (std::any_of(manifest.features.begin(), manifest.features.end(),
+                                [&](const GameMods::FeatureInfo& f) { return f.id == id; }))
+                {
+                    packages.insert(this->packageOf(id));
+                }
+            }
             for (const std::string& id : section.items)
             {
                 auto feature = std::find_if(manifest.features.begin(), manifest.features.end(),
                                             [&](const GameMods::FeatureInfo& f) { return f.id == id; });
                 if (feature != manifest.features.end())
                 {
-                    this->addFeature(page, pageLayout, *feature);
+                    this->addFeature(page, pageLayout, *feature, packages.size() > 1);
                     form = nullptr;
                     continue;
                 }
@@ -216,12 +221,39 @@ void GameModsDialog::showValues(const std::map<std::string, GameMods::Setting>& 
     }
 }
 
-void GameModsDialog::addFeature(QWidget* parent, QVBoxLayout* layout, const GameMods::FeatureInfo& feature)
+void GameModsDialog::addFeature(QWidget* parent, QVBoxLayout* layout, const GameMods::FeatureInfo& feature, bool label)
 {
-    // a line for the feature (its switch, its description as the tooltip), its settings indented under it
+    // a line for the feature (its switch, its description as the tooltip, and the package it's from, if there are
+    // several: in its tooltip, and as a label if label), its settings indented under it
     QCheckBox* box = new QCheckBox(qstring(feature.name), parent);
-    box->setToolTip(tooltip_of(feature.description));
-    layout->addWidget(box);
+    const std::string package = this->packageOf(feature.id);
+    const std::string from = package.empty() ? std::string() : "From " + package + ".";
+    if (package.empty())
+    {
+        box->setToolTip(tooltip_of(feature.description));
+    }
+    else
+    {
+        box->setToolTip(tooltip_of(feature.description.empty() ? from : feature.description + "\n\n" + from));
+    }
+    if (package.empty() || !label)
+    {
+        layout->addWidget(box);
+    }
+    else
+    {
+        QHBoxLayout* line = new QHBoxLayout();
+        line->addWidget(box);
+        line->addStretch(1);
+        QLabel* note = new QLabel(qstring(package), parent);
+        note->setEnabled(false); // (greyed: a note, not a control)
+        QFont font = note->font();
+        font.setPointSizeF(font.pointSizeF() * 0.85);
+        note->setFont(font);
+        note->setToolTip(tooltip_of(from));
+        line->addWidget(note);
+        layout->addLayout(line);
+    }
     if (!feature.settings.empty())
     {
         QFormLayout* form = new QFormLayout();
@@ -248,6 +280,17 @@ void GameModsDialog::addFeature(QWidget* parent, QVBoxLayout* layout, const Game
                                     return value;
                                 }});
     }
+}
+
+std::string GameModsDialog::packageOf(const std::string& id) const
+{
+    std::string folder, own;
+    if (this->manifest.packageNames.size() < 2 || !GameMods::SplitId(id, folder, own))
+    {
+        return std::string();
+    }
+    auto name = this->manifest.packageNames.find(folder);
+    return name != this->manifest.packageNames.end() ? name->second : folder;
 }
 
 void GameModsDialog::addSettings(QWidget* parent, QFormLayout* form, const std::vector<GameMods::SettingInfo>& settings)
@@ -283,7 +326,12 @@ void GameModsDialog::addSettings(QWidget* parent, QFormLayout* form, const std::
         else if (info.type == "number" && info.value.type == GameMods::Setting::Type::Integer)
         {
             QSpinBox* box = new QSpinBox(parent);
-            box->setRange(static_cast<int>(info.min), static_cast<int>(info.max));
+            // (no min or max: no limit, as far as the box goes)
+            const auto toInt = [](double v) {
+                return static_cast<int>(std::clamp(v, static_cast<double>(std::numeric_limits<int>::min()),
+                                                   static_cast<double>(std::numeric_limits<int>::max())));
+            };
+            box->setRange(toInt(info.min), toInt(info.max));
             box->setSingleStep(info.step > 0 ? static_cast<int>(info.step) : 1);
             widget = box;
             this->fields.push_back({id, [box](const GameMods::Setting& value) { box->setValue(static_cast<int>(value.number)); },
@@ -300,7 +348,9 @@ void GameModsDialog::addSettings(QWidget* parent, QFormLayout* form, const std::
             const double scale = info.percent ? 100.0 : 1.0;
             QDoubleSpinBox* box = new QDoubleSpinBox(parent);
             box->setDecimals(info.percent && info.step <= 0 ? 1 : decimals_of(info.step * scale));
-            box->setRange(info.min * scale, info.max * scale);
+            // (no min or max: no limit, as far as the box goes)
+            const double limit = 1e12;
+            box->setRange(std::clamp(info.min * scale, -limit, limit), std::clamp(info.max * scale, -limit, limit));
             if (info.step > 0)
             {
                 box->setSingleStep(info.step * scale);
@@ -506,6 +556,11 @@ void GameModsDialog::addSettings(QWidget* parent, QFormLayout* form, const std::
         if (!info.host)
         {
             help += std::string(help.empty() ? "" : "\n") + "In netplay, each player has their own.";
+        }
+        const std::string package = this->packageOf(id);
+        if (!package.empty())
+        {
+            help += std::string(help.empty() ? "" : "\n\n") + "From " + package + ".";
         }
         const QString tooltip = tooltip_of(help);
         widget->setToolTip(tooltip);
