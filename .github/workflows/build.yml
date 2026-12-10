@@ -1,20 +1,19 @@
 name: RMG
 
-on: [push, pull_request]
+# Only by hand: Run workflow, on the Actions tab (pushes and pull requests build nothing). It builds the Release
+# builds, and on the fork's master it's a release (see the release job).
+on: workflow_dispatch
 
 jobs:
   build-linux:
     strategy:
       matrix:
+        architecture: [x86_64, aarch64]
+        features: ['ON', 'OFF']
+        configuration: [Release]
         include:
-          - { os: ubuntu-24.04, features: ON, architecture: x86_64, configuration: Release }
-          - { os: ubuntu-24.04, features: ON, architecture: x86_64, configuration: Debug }
-          - { os: ubuntu-24.04, features: OFF, architecture: x86_64, configuration: Release }
-          - { os: ubuntu-24.04, features: OFF, architecture: x86_64, configuration: Debug }
-          - { os: ubuntu-24.04-arm, features: ON, architecture: aarch64, configuration: Release }
-          - { os: ubuntu-24.04-arm, features: ON, architecture: aarch64, configuration: Debug }
-          - { os: ubuntu-24.04-arm, features: OFF, architecture: aarch64, configuration: Release }
-          - { os: ubuntu-24.04-arm, features: OFF, architecture: aarch64, configuration: Debug }
+          - { architecture: x86_64, os: ubuntu-24.04 }
+          - { architecture: aarch64, os: ubuntu-24.04-arm }
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v6
@@ -49,9 +48,9 @@ jobs:
             libegl1-mesa-dev libdbus-1-dev libibus-1.0-dev libudev-dev
       - name: Prepare Environment
         run: |
-          # (a push to the fork's master is a release, r<run number>: see the release job; releases have no legacy
+          # (a run on the fork's master is a release, r<run number>: see the release job; releases have no legacy
           # netplay, which the other builds still build)
-          if [[ "${{ github.repository }}" == "CoderTimZ/RMG" && "${{ github.event_name }}" == "push" && "${{ github.ref }}" == "refs/heads/master" ]]; then
+          if [[ "${{ github.repository }}" == "CoderTimZ/RMG" && "${{ github.ref }}" == "refs/heads/master" ]]; then
             echo "RMG_RELEASE_VERSION=r${{ github.run_number }}" >> $GITHUB_ENV
             echo "GIT_REVISION=r${{ github.run_number }}" >> $GITHUB_ENV
             echo "LEGACY_NETPLAY=OFF" >> $GITHUB_ENV
@@ -129,11 +128,8 @@ jobs:
     runs-on: windows-2025
     strategy:
       matrix:
-        include:
-          - { features: ON, configuration: Release }
-          - { features: ON, configuration: Debug }
-          - { features: OFF, configuration: Release }
-          - { features: OFF, configuration: Debug }
+        features: ['ON', 'OFF']
+        configuration: [Release]
     steps:
       - uses: actions/checkout@v6
         with:
@@ -166,9 +162,9 @@ jobs:
             git
       - name: Prepare Environment
         run: |
-          # (a push to the fork's master is a release, r<run number>: see the release job; releases have no legacy
+          # (a run on the fork's master is a release, r<run number>: see the release job; releases have no legacy
           # netplay, which the other builds still build)
-          if ("${{ github.repository }}" -eq "CoderTimZ/RMG" -and "${{ github.event_name }}" -eq "push" -and "${{ github.ref }}" -eq "refs/heads/master") {
+          if ("${{ github.repository }}" -eq "CoderTimZ/RMG" -and "${{ github.ref }}" -eq "refs/heads/master") {
             $env:revision = "r${{ github.run_number }}"
             echo "RMG_RELEASE_VERSION=$env:revision" >> $env:GITHUB_ENV
             echo "LEGACY_NETPLAY=OFF" >> $env:GITHUB_ENV
@@ -216,15 +212,16 @@ jobs:
           name: RMG-Setup-Windows64-${{ env.GIT_REVISION }}
           path: Bin/*.exe
 
-  # A push to master is a release, r<run number>, with the features-ON Release
+  # A run on master is a release, r<run number>, with the features-ON Release
   # builds: the portable Windows build (zipped), its installer and the AppImage
   release:
-    if: ${{ github.repository == 'CoderTimZ/RMG' && github.event_name == 'push' && github.ref == 'refs/heads/master' }}
+    if: ${{ github.repository == 'CoderTimZ/RMG' && github.ref == 'refs/heads/master' }}
     needs: [build-linux, build-windows]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v6
       - uses: actions/download-artifact@v8
         with:
           path: artifacts
@@ -232,16 +229,16 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           VERSION: r${{ github.run_number }}
-          # (the pushed commit's date, as the build shows it: RMG_FULL_VERSION)
-          COMMIT_TIME: ${{ github.event.head_commit.timestamp }}
         run: |
+          # (the commit's date, as the build shows it: RMG_FULL_VERSION)
+          date=$(git log -1 --format=%cd --date=short)
           mkdir release
           (cd "artifacts/RMG-Portable-Windows64-$VERSION" && zip -q -r "../../release/RMG-Portable-Windows64-$VERSION.zip" .)
           cp "artifacts/RMG-Setup-Windows64-$VERSION/"*.exe release/
           cp "artifacts/RMG-Portable-Linux64-$VERSION/"*.AppImage release/
           ls -l release
           gh release create "$VERSION" release/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
-            --title "$VERSION • ${COMMIT_TIME::10} • ${GITHUB_SHA::8}" \
+            --title "$VERSION • $date • ${GITHUB_SHA::8}" \
             --notes "Built from ${GITHUB_SHA::8}. RMG updates itself from the latest release (Help > Check for RMG Updates)."
         shell: bash
       - name: Keep the 10 newest releases
