@@ -1,19 +1,16 @@
 name: RMG
 
-# Only by hand: Run workflow, on the Actions tab (pushes and pull requests build nothing). It builds the Release
-# builds, and on the fork's master it's a release (see the release job).
+# Only by hand: Run workflow, on the Actions tab (pushes and pull requests build nothing). It builds what a release
+# has, the Release builds with the features on (Linux x86_64 and Windows), and on the fork's master it's a release (see
+# the release job). The other builds (features off, Debug, aarch64) are built and tested locally instead.
 on: workflow_dispatch
 
 jobs:
   build-linux:
     strategy:
       matrix:
-        architecture: [x86_64, aarch64]
-        features: ['ON', 'OFF']
-        configuration: [Release]
         include:
-          - { architecture: x86_64, os: ubuntu-24.04 }
-          - { architecture: aarch64, os: ubuntu-24.04-arm }
+          - { os: ubuntu-24.04, features: 'ON', architecture: x86_64, configuration: Release }
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v6
@@ -128,8 +125,8 @@ jobs:
     runs-on: windows-2025
     strategy:
       matrix:
-        features: ['ON', 'OFF']
-        configuration: [Release]
+        include:
+          - { features: 'ON', configuration: Release }
     steps:
       - uses: actions/checkout@v6
         with:
