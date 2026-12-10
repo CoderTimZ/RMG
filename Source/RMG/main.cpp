@@ -301,8 +301,17 @@ int main(int argc, char **argv)
         window.OpenROM(args.at(0), parser.value(diskOption), parser.isSet(fullscreenOption), parser.isSet(quitAfterEmulationOption), saveStateSlot);
     }
 
-    // show window
-    window.show();
+    // show window (test mode with N64TEST_WINDOW=minimized: minimized, without taking the focus from the player)
+    const char* testWindow = std::getenv("N64TEST_WINDOW");
+    if (std::getenv("N64TEST") != nullptr && testWindow != nullptr && std::string(testWindow) == "minimized")
+    {
+        window.setAttribute(Qt::WA_ShowWithoutActivating);
+        window.showMinimized();
+    }
+    else
+    {
+        window.show();
+    }
 
     return app.exec();
 }

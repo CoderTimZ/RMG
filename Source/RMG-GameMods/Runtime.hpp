@@ -25,8 +25,13 @@ struct TestHost
     void (*screenshot)(void);              // Takes a screenshot of the next frame
     std::string (*newestScreenshot)(void); // The newest screenshot's file ("" if none)
     void (*speedLimiter)(bool on);
-    void (*stop)(void);                    // Stops the emulator
+    void (*stop)(void);                    // Stops the emulator (or, serving, waits for the next tests)
     void (*log)(const char* line);         // A line for the tests' log file
+    bool (*exists)(const char* path);      // Whether a file exists (relative to RMG's folder)
+    // Starts the scripts over once the frame ends (a new Lua state, the package read again), with these tests and
+    // settings (as N64TEST and N64TEST_CONFIG have them)
+    void (*restart)(const char* names, const char* config);
+    void (*reset)(void);                   // A hard reset of the game
 };
 
 // What the mods use of the emulator
@@ -94,6 +99,8 @@ struct Game
     std::vector<std::string> testModules;
     std::string testNames; // The tests to run, by name, separated by commas (all if empty)
     std::string testArg;   // An argument for the tests
+    std::string testConfig; // The settings the tests run with, over the defaults with every feature off
+                            // ("id=value;id=value", as N64TEST_CONFIG)
     uint32_t profileFrames = 0; // Every this many frames, the time the scripts' handlers took, in the log (0: never)
 };
 
@@ -101,6 +108,8 @@ struct Game
 void Start(const Emulator& emulator, const Game& game);
 // The game ended
 void Stop(void);
+// (test mode) The mods start over while the game runs: their hooks are taken out of the core, and they start again
+void Restart(const Game& game);
 
 // Whether the mods run (they didn't stop with an error, and a game has some)
 bool Running(void);

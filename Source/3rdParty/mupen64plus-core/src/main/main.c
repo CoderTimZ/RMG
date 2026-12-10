@@ -1318,6 +1318,43 @@ void main_switch_plugin_pak(int control_id)
     main_switch_pak(control_id);
 }
 
+/* The running game's save memory (see M64CMD_SAVE_MEMORY), or NULL */
+static struct file_storage* l_SaveStorages[M64SAVE_COUNT];
+
+static void format_mpk_fixed(struct file_storage* fstorage)
+{
+    unsigned int i;
+    for (i = 0; i < GAME_CONTROLLERS_COUNT; ++i) {
+        uint32_t serial[6] = { 0x4E363454, 0x45535431 + i, 0, 0, 0, 0 }; /* (fixed: a test's are the same every time) */
+        format_mempak(fstorage->data + i * MEMPAK_SIZE, serial, DEFAULT_MEMPAK_DEVICEID, DEFAULT_MEMPAK_BANKS,
+                      DEFAULT_MEMPAK_VERSION);
+    }
+}
+
+m64p_error main_save_memory(int op, m64p_save_memory* memory)
+{
+    int k;
+    if (l_SaveStorages[M64SAVE_EEPROM] == NULL)
+        return M64ERR_INVALID_STATE;
+    if (op == M64SAVE_GET) {
+        if (memory == NULL)
+            return M64ERR_INPUT_ASSERT;
+        for (k = 0; k < M64SAVE_COUNT; ++k) {
+            memory->data[k] = l_SaveStorages[k]->data;
+            memory->size[k] = (unsigned int)l_SaveStorages[k]->size;
+        }
+        return M64ERR_SUCCESS;
+    }
+    if (op == M64SAVE_FORMAT) {
+        format_eeprom(l_SaveStorages[M64SAVE_EEPROM]->data, l_SaveStorages[M64SAVE_EEPROM]->size);
+        format_sram(l_SaveStorages[M64SAVE_SRAM]->data);
+        format_flashram(l_SaveStorages[M64SAVE_FLASHRAM]->data);
+        format_mpk_fixed(l_SaveStorages[M64SAVE_MEMPAKS]);
+        return M64ERR_SUCCESS;
+    }
+    return M64ERR_INPUT_INVALID;
+}
+
 static void open_mpk_file(struct file_storage* fstorage)
 {
     unsigned int i;
@@ -1985,6 +2022,10 @@ m64p_error main_run(void)
     open_eep_file(&eep);
     open_fla_file(&fla);
     open_sra_file(&sra);
+    l_SaveStorages[M64SAVE_EEPROM] = &eep;
+    l_SaveStorages[M64SAVE_SRAM] = &sra;
+    l_SaveStorages[M64SAVE_FLASHRAM] = &fla;
+    l_SaveStorages[M64SAVE_MEMPAKS] = &mpk;
 
     /* During the new netplay, everyone plays with the host's saves */
     if (netplay_new_active())
@@ -2317,6 +2358,7 @@ m64p_error main_run(void)
     igbcam_backend->close(gbcam_backend);
     igbcam_backend->release(gbcam_backend);
 
+    memset(l_SaveStorages, 0, sizeof(l_SaveStorages));
     close_file_storage(&sra);
     close_file_storage(&fla);
     close_file_storage(&eep);
@@ -2365,6 +2407,7 @@ on_gfx_open_failure:
     igbcam_backend->release(gbcam_backend);
 
     /* release storage files */
+    memset(l_SaveStorages, 0, sizeof(l_SaveStorages));
     close_file_storage(&sra);
     close_file_storage(&fla);
     close_file_storage(&eep);

@@ -398,6 +398,10 @@ EXPORT m64p_error CALL CoreDoCommand(m64p_command Command, int ParamInt, void *P
             if (ParamPtr != NULL && ParamInt != sizeof(m64p_netplay_new_callbacks))
                 return M64ERR_INPUT_INVALID;
             return netplay_new_set_callbacks((const m64p_netplay_new_callbacks*)ParamPtr);
+        case M64CMD_SAVE_MEMORY:
+            /* ParamInt: M64SAVE_GET (ParamPtr: a m64p_save_memory to fill) or M64SAVE_FORMAT; from the mods' start
+             * on (the storages are open), until the game ends */
+            return main_save_memory(ParamInt, (m64p_save_memory*)ParamPtr);
         case M64CMD_SET_VIDEO_CROP:
             /* ParamPtr is the crop, or NULL for none: the video plugin reads it with VidExt_GetCrop */
             if (ParamPtr != NULL && ParamInt != sizeof(m64p_video_crop))

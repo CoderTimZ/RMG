@@ -29,6 +29,7 @@
 #include "Updates.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cctype>
 #include <cstdio>
 #include <cstdlib>
@@ -39,6 +40,8 @@
 #include <mutex>
 #include <random>
 #include <sstream>
+#include <thread>
+#include <vector>
 
 //
 // Local Variables
@@ -101,12 +104,20 @@ struct l_Package
 
 // the Game Mods folders, in priority order: the user's (their own mods, or a clone of the mods' repository), the
 // downloaded mods (see CoreGetDownloadedGameModsDirectory), then the install's (once each if two are the same, as the
-// user's and the install's are in a portable RMG)
+// user's and the install's are in a portable RMG). In test mode, N64TEST_GAME_MODS names a folder that comes first
+// (a clone of the mods' repository, say, so the tests run its packages as they are).
 static std::vector<std::filesystem::path> game_mods_folders(void)
 {
     std::vector<std::filesystem::path> folders;
-    for (const std::filesystem::path& folder : {CoreGetUserDataDirectory() / "GameMods", CoreGetDownloadedGameModsDirectory(),
-                                                CoreGetSharedDataDirectory() / "GameMods"})
+    std::vector<std::filesystem::path> candidates = {CoreGetUserDataDirectory() / "GameMods",
+                                                     CoreGetDownloadedGameModsDirectory(),
+                                                     CoreGetSharedDataDirectory() / "GameMods"};
+    const char* testFolder = std::getenv("N64TEST_GAME_MODS");
+    if (std::getenv("N64TEST") != nullptr && testFolder != nullptr && testFolder[0] != '\0')
+    {
+        candidates.insert(candidates.begin(), std::filesystem::path(reinterpret_cast<const char8_t*>(testFolder)));
+    }
+    for (const std::filesystem::path& folder : candidates)
     {
         std::error_code error;
         if (std::none_of(folders.begin(), folders.end(), [&](const std::filesystem::path& f) {
@@ -388,11 +399,30 @@ static std::map<std::string, GameMods::Setting> read_settings(const GameMods::Ma
 //
 // Test mode (RMG started with N64TEST set): the package's tests run (see rmg.test). N64TEST names them (separated by
 // commas; all if it's empty), N64TEST_ARG is an argument for them, N64TEST_LOG the log file ("test.log" if not set),
-// and N64TEST_CONFIG sets settings over the player's ("id=value;id=value", a list's choices separated by |).
-// N64TEST_PROFILE=n logs the time the scripts' handlers took every n frames.
+// and N64TEST_CONFIG sets settings over the manifest's defaults with every feature off ("id=value;id=value", a list's
+// choices separated by |): the player's own settings don't matter. N64TEST_PROFILE=n logs the time the scripts'
+// handlers took every n frames. N64TEST_SEED is the scripts' random seed (a fixed one if not set).
+//
+// The scripts can start over while the game runs (test.restart: a new Lua state, the package's files read again, other
+// tests and settings), so one RMG runs tests that need different settings, and picks up edits to the scripts.
+//
+// N64TEST_HEARTBEAT names a file the emulation thread writes its frame count to, 5 times a second: a runner that
+// sees it stop knows the emulator hung. N64TEST_SERVE names a folder: once the tests are done (test.stop), RMG waits
+// for more (the game slowed to about 10 frames a second, so a waiting RMG costs little) instead of stopping. A runner writes them in a file "command" there, one
+// "key=value" a line (names, config, arg, log: as N64TEST, N64TEST_CONFIG, N64TEST_ARG and N64TEST_LOG), and RMG
+// deletes it and starts the scripts over with them. "quit" in it stops RMG; so does waiting N64TEST_SERVE_MINUTES
+// (30 by default) for one.
 //
 
 static std::ofstream l_TestLog;
+static CoreRomHeader l_TestHeader;      // (the game's, for starting the scripts over)
+static CoreRomSettings l_TestRomSettings;
+static bool l_TestRestart = false;      // test.restart asked for a restart, once the frame ends
+static std::string l_TestRestartNames, l_TestRestartConfig, l_TestArg;
+static std::filesystem::path l_TestServe, l_TestHeartbeat;
+static bool l_TestIdle = false;         // (serving: the tests are done)
+static std::chrono::steady_clock::time_point l_TestIdleSince, l_TestBeat;
+static uint64_t l_TestFrames = 0;
 
 static std::string environment(const char* name)
 {
@@ -422,10 +452,20 @@ static bool add_test_modules(const std::filesystem::path& folder, GameMods::Pack
     return true;
 }
 
-static void apply_test_settings(const GameMods::Manifest& manifest, std::map<std::string, GameMods::Setting>& values)
+// the tests' settings: the manifest's defaults with every feature off, then config's ("id=value;id=value")
+static std::map<std::string, GameMods::Setting> test_settings(const GameMods::Manifest& manifest, const std::string& config)
 {
     std::map<std::string, GameMods::SettingInfo> infos = GameMods::SettingsOf(manifest);
-    std::stringstream all(environment("N64TEST_CONFIG"));
+    std::map<std::string, GameMods::Setting> values;
+    for (const auto& [id, info] : infos)
+    {
+        values[id] = info.value;
+    }
+    for (const GameMods::FeatureInfo& f : manifest.features)
+    {
+        values[f.id].on = false;
+    }
+    std::stringstream all(config);
     std::string item;
     while (std::getline(all, item, ';'))
     {
@@ -439,6 +479,11 @@ static void apply_test_settings(const GameMods::Manifest& manifest, std::map<std
         if (info == infos.end())
         {
             log_message(CoreDebugMessageType::Warning, "N64TEST_CONFIG: the package has no setting " + id);
+            if (l_TestLog.is_open())
+            {
+                l_TestLog << "ERROR the package has no setting " << id << '\n';
+                l_TestLog.flush();
+            }
             continue;
         }
         GameMods::Setting value = info->second.value;
@@ -475,16 +520,74 @@ static void apply_test_settings(const GameMods::Manifest& manifest, std::map<std
         }
         values[id] = GameMods::CheckedSetting(info->second, value);
     }
+    return values;
+}
+
+// Test mode's save memory (the cartridge's EEPROM, SRAM and FlashRAM, and the Controller Paks: see
+// M64CMD_SAVE_MEMORY): it starts blank, whatever the save files hold, and each test state has its own, in a file
+// next to it (<state>.save), since save states don't hold it. So a test plays the same with any RMG's save files.
+static const char TEST_SAVE_MAGIC[8] = {'N', '6', '4', 'S', 'A', 'V', 'E', '1'};
+
+static void test_format_saves(void)
+{
+    m64p::Core.DoCommand(M64CMD_SAVE_MEMORY, M64SAVE_FORMAT, nullptr);
+}
+
+static bool test_write_saves(const std::string& path)
+{
+    m64p_save_memory memory{};
+    if (m64p::Core.DoCommand(M64CMD_SAVE_MEMORY, M64SAVE_GET, &memory) != M64ERR_SUCCESS)
+        return false;
+    std::ofstream out(std::filesystem::u8path(path), std::ios::binary | std::ios::trunc);
+    out.write(TEST_SAVE_MAGIC, sizeof(TEST_SAVE_MAGIC));
+    for (int k = 0; k < M64SAVE_COUNT; k++)
+    {
+        uint32_t size = memory.size[k];
+        out.write(reinterpret_cast<const char*>(&size), sizeof(size));
+        out.write(reinterpret_cast<const char*>(memory.data[k]), size);
+    }
+    return static_cast<bool>(out);
+}
+
+// (a state without one, or one that doesn't fit this game's save memory: blank)
+static void test_read_saves(const std::string& path)
+{
+    m64p_save_memory memory{};
+    if (m64p::Core.DoCommand(M64CMD_SAVE_MEMORY, M64SAVE_GET, &memory) != M64ERR_SUCCESS)
+        return;
+    std::ifstream in(std::filesystem::u8path(path), std::ios::binary);
+    char magic[sizeof(TEST_SAVE_MAGIC)] = {};
+    bool ok = in && in.read(magic, sizeof(magic)) && std::equal(magic, magic + sizeof(magic), TEST_SAVE_MAGIC);
+    std::vector<std::vector<char>> data(M64SAVE_COUNT);
+    for (int k = 0; ok && k < M64SAVE_COUNT; k++)
+    {
+        uint32_t size = 0;
+        ok = in.read(reinterpret_cast<char*>(&size), sizeof(size)) && size == memory.size[k];
+        data[k].resize(size);
+        ok = ok && in.read(data[k].data(), size);
+    }
+    if (!ok)
+    {
+        test_format_saves();
+        return;
+    }
+    for (int k = 0; k < M64SAVE_COUNT; k++)
+        std::copy(data[k].begin(), data[k].end(), memory.data[k]);
 }
 
 static bool test_load_state(const char* path)
 {
-    return m64p::Core.DoCommand(M64CMD_STATE_LOAD, 0, const_cast<char*>(path)) == M64ERR_SUCCESS;
+    if (m64p::Core.DoCommand(M64CMD_STATE_LOAD, 0, const_cast<char*>(path)) != M64ERR_SUCCESS)
+        return false;
+    test_read_saves(std::string(path) + ".save");
+    return true;
 }
 
 static bool test_save_state(const char* path)
 {
-    return m64p::Core.DoCommand(M64CMD_STATE_SAVE, 1, const_cast<char*>(path)) == M64ERR_SUCCESS;
+    if (m64p::Core.DoCommand(M64CMD_STATE_SAVE, 1, const_cast<char*>(path)) != M64ERR_SUCCESS)
+        return false;
+    return test_write_saves(std::string(path) + ".save");
 }
 
 static void test_screenshot(void)
@@ -494,8 +597,8 @@ static void test_screenshot(void)
 
 static std::string test_newest_screenshot(void)
 {
+    // (by name: RMG numbers them, and a file's time isn't final while it's being written)
     std::filesystem::path newest;
-    std::filesystem::file_time_type newestTime{};
     std::error_code error;
     for (const auto& entry : std::filesystem::directory_iterator(CoreGetScreenshotDirectory(), error))
     {
@@ -503,11 +606,9 @@ static std::string test_newest_screenshot(void)
         {
             continue;
         }
-        std::filesystem::file_time_type time = entry.last_write_time(error);
-        if (newest.empty() || time > newestTime)
+        if (newest.empty() || entry.path().filename() > newest.filename())
         {
-            newest     = entry.path();
-            newestTime = time;
+            newest = entry.path();
         }
     }
     return newest.empty() ? std::string() : to_string(std::filesystem::absolute(newest, error));
@@ -521,7 +622,15 @@ static void test_speed_limiter(bool on)
 
 static void test_stop(void)
 {
-    m64p::Core.DoCommand(M64CMD_STOP, 0, nullptr);
+    if (l_TestServe.empty())
+    {
+        m64p::Core.DoCommand(M64CMD_STOP, 0, nullptr);
+        return;
+    }
+    // (serving: the game goes on, slowed, while RMG waits for the next tests)
+    l_TestIdle      = true;
+    l_TestIdleSince = std::chrono::steady_clock::now();
+    test_speed_limiter(true);
 }
 
 static void test_log(const char* line)
@@ -533,10 +642,173 @@ static void test_log(const char* line)
     }
 }
 
+static bool test_exists(const char* path)
+{
+    std::error_code error;
+    return std::filesystem::is_regular_file(std::filesystem::u8path(path), error);
+}
+
+static void test_restart(const char* names, const char* config)
+{
+    l_TestRestart       = true;
+    l_TestRestartNames  = names;
+    l_TestRestartConfig = config;
+}
+
+static void test_reset(void)
+{
+    // (the save memory starts from nothing too: see mods_reset)
+    m64p::Core.DoCommand(M64CMD_RESET, 1, nullptr);
+}
+
 static uint64_t new_seed(void)
 {
     std::random_device device;
     return (static_cast<uint64_t>(device()) << 32) ^ device();
+}
+
+// the scripts' random seed in test mode: N64TEST_SEED, else a fixed one, so the tests' random numbers are the same
+// every time
+static uint64_t test_seed(void)
+{
+    std::string text = environment("N64TEST_SEED");
+    return text.empty() ? 0x5EED5EED5EED5EEDull : std::strtoull(text.c_str(), nullptr, 0);
+}
+
+// the game's mods for tests: the package read from its folder again, with its tests and these settings
+static bool make_test_game(const std::string& names, const std::string& config, GameMods::Game& game)
+{
+    GameMods::Package package;
+    GameMods::Manifest manifest;
+    std::filesystem::path folder;
+    std::vector<std::string> testModules;
+    std::string error;
+    bool found = false;
+    game = GameMods::Game();
+    if (!load_package(l_TestHeader, l_TestRomSettings, package, found, &manifest, &folder))
+    {
+        test_log("ERROR the package can't be loaded (RMG's log has why)");
+        return false;
+    }
+    if (!add_test_modules(folder, package, testModules))
+    {
+        test_log("ERROR the package's tests can't be loaded (RMG's log has why)");
+        return false;
+    }
+    package.settings = test_settings(manifest, config);
+    if (!GameMods::GameOfPackage(package, {}, game, error))
+    {
+        test_log(("ERROR manifest.lua: " + error).c_str());
+        game = GameMods::Game();
+        return false;
+    }
+    game.test        = true;
+    game.testModules = testModules;
+    game.features.insert(game.features.end(), testModules.begin(), testModules.end());
+    game.testNames     = names;
+    game.testArg       = l_TestArg;
+    game.testConfig    = config;
+    game.profileFrames = static_cast<uint32_t>(std::strtoul(environment("N64TEST_PROFILE").c_str(), nullptr, 10));
+    game.romName = l_TestHeader.Name.substr(0, l_TestHeader.Name.find_last_not_of(' ') + 1);
+    game.romMd5  = l_TestRomSettings.MD5;
+    game.seed    = test_seed();
+    game.netplay = false;
+    game.host    = true;
+    return true;
+}
+
+// (test mode, once a frame) the heartbeat, the restarts the scripts asked for, and serving's commands
+static void test_frame(void)
+{
+    ++l_TestFrames;
+    const auto now = std::chrono::steady_clock::now();
+    if (!l_TestHeartbeat.empty() && now - l_TestBeat >= std::chrono::milliseconds(200))
+    {
+        l_TestBeat = now;
+        std::ofstream beat(l_TestHeartbeat, std::ios::trunc);
+        beat << l_TestFrames << (l_TestIdle ? " idle" : " running") << '\n';
+    }
+
+    if (l_TestIdle)
+    {
+        std::error_code error;
+        const std::filesystem::path command = l_TestServe / "command";
+        if (std::filesystem::is_regular_file(command, error))
+        {
+            std::ifstream in(command);
+            std::string line, names, config, log;
+            bool quit = false;
+            while (std::getline(in, line))
+            {
+                if (!line.empty() && line.back() == '\r')
+                {
+                    line.pop_back();
+                }
+                size_t equals = line.find('=');
+                std::string key = line.substr(0, equals), value = equals == std::string::npos ? "" : line.substr(equals + 1);
+                if (key == "names") names = value;
+                else if (key == "config") config = value;
+                else if (key == "arg") l_TestArg = value;
+                else if (key == "log") log = value;
+                else if (key == "quit") quit = true;
+            }
+            in.close();
+            std::filesystem::remove(command, error);
+            if (quit)
+            {
+                m64p::Core.DoCommand(M64CMD_STOP, 0, nullptr);
+                return;
+            }
+            if (!log.empty())
+            {
+                l_TestLog.close();
+                l_TestLog.open(std::filesystem::u8path(log), std::ios::trunc);
+            }
+            l_TestIdle = false;
+            test_restart(names.c_str(), config.c_str());
+        }
+        else
+        {
+            std::string minutes = environment("N64TEST_SERVE_MINUTES");
+            int limit = minutes.empty() ? 30 : std::atoi(minutes.c_str());
+            if (now - l_TestIdleSince >= std::chrono::minutes(limit))
+            {
+                m64p::Core.DoCommand(M64CMD_STOP, 0, nullptr);
+            }
+            // (waiting: a frame every 100 ms, which still sees a command at once and keeps the heartbeat going)
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            return;
+        }
+    }
+
+    if (l_TestRestart)
+    {
+        l_TestRestart = false;
+        GameMods::Game game;
+        if (make_test_game(l_TestRestartNames, l_TestRestartConfig, game))
+        {
+            l_Game = game;
+            GameMods::Restart(l_Game);
+        }
+        else
+        {
+            // (the old scripts stop all the same)
+            GameMods::Game none;
+            none.test = true;
+            GameMods::Restart(none);
+        }
+        if (!GameMods::Running())
+        {
+            test_log("ABORT the scripts didn't start (an ERROR line, or RMG's log, has why)");
+            test_stop();
+        }
+    }
+    else if (!GameMods::Running())
+    {
+        // (the scripts stopped with an error: the tests' driver too)
+        test_log("ABORT the scripts stopped");
+        test_stop();
+    }
 }
 
 static void message(int level, const char* text)
@@ -692,6 +964,8 @@ static void mods_start(void)
     emulator.serverSend     = server_send;
     if (l_Game.test)
     {
+        // (before the game reads its saves: it starts from nothing)
+        test_format_saves();
         emulator.test.loadState        = test_load_state;
         emulator.test.saveState        = test_save_state;
         emulator.test.screenshot       = test_screenshot;
@@ -699,6 +973,9 @@ static void mods_start(void)
         emulator.test.speedLimiter     = test_speed_limiter;
         emulator.test.stop             = test_stop;
         emulator.test.log              = test_log;
+        emulator.test.exists           = test_exists;
+        emulator.test.restart          = test_restart;
+        emulator.test.reset            = test_reset;
     }
     GameMods::Start(emulator, l_Game);
     l_ModsStarted = true;
@@ -722,6 +999,10 @@ static void mods_frame(uint32_t)
     GameMods::Frame();
     // (the scripts stopped with an error)
     update_server();
+    if (l_Game.test)
+    {
+        test_frame();
+    }
 }
 
 static void mods_netplay_frame(uint32_t frame, uint32_t final_frames, int flags)
@@ -743,6 +1024,10 @@ static int mods_state_ready(void)
 
 static void mods_reset(int hard)
 {
+    // (test mode: a hard reset boots from nothing, the save memory too. Blanked here, as the reset happens: the core
+    // resets at its next interrupt, and until then the game can still write its saves, as Mario Golf does after a shot)
+    if (hard != 0 && l_Game.test)
+        test_format_saves();
     GameMods::Reset(hard != 0);
 }
 
@@ -769,9 +1054,31 @@ void CoreGameModsGameStarting(bool netplay)
     std::string error;
     bool found = false;
     std::filesystem::path folder;
-    std::vector<std::string> testModules;
     const bool test = !netplay && std::getenv("N64TEST") != nullptr;
-    if (netplay)
+    if (test)
+    {
+        // (test mode: the tests' own settings, and the package read again whenever the scripts start over)
+        l_TestHeader      = header;
+        l_TestRomSettings = settings;
+        l_TestArg         = environment("N64TEST_ARG");
+        l_TestRestart     = false;
+        l_TestIdle        = false;
+        l_TestFrames      = 0;
+        std::string serve = environment("N64TEST_SERVE");
+        std::string beat  = environment("N64TEST_HEARTBEAT");
+        l_TestServe       = serve.empty() ? std::filesystem::path() : std::filesystem::u8path(serve);
+        l_TestHeartbeat   = beat.empty() ? std::filesystem::path() : std::filesystem::u8path(beat);
+        std::string log   = environment("N64TEST_LOG");
+        l_TestLog.close();
+        l_TestLog.open(std::filesystem::u8path(log.empty() ? "test.log" : log), std::ios::trunc);
+        if (!make_test_game(environment("N64TEST"), environment("N64TEST_CONFIG"), l_Game))
+        {
+            l_Game = GameMods::Game();
+            return;
+        }
+        log_message(CoreDebugMessageType::Info, "test mode: " + std::to_string(l_Game.testModules.size()) + " test modules");
+    }
+    else if (netplay)
     {
         if (l_NetplayPackage.empty())
         {
@@ -792,48 +1099,33 @@ void CoreGameModsGameStarting(bool netplay)
     else
     {
         package.settings = read_settings(manifest, false);
-        if (test)
+    }
+    if (!test)
+    {
+        if (!GameMods::GameOfPackage(package, local, l_Game, error))
         {
-            if (!add_test_modules(folder, package, testModules))
-            {
-                return;
-            }
-            apply_test_settings(manifest, package.settings);
+            log_message(CoreDebugMessageType::Error, (netplay ? "the host's manifest: " : "manifest.lua: ") + error);
+            l_Game = GameMods::Game();
+            return;
         }
-    }
-    if (!GameMods::GameOfPackage(package, local, l_Game, error))
-    {
-        log_message(CoreDebugMessageType::Error, (netplay ? "the host's manifest: " : "manifest.lua: ") + error);
-        l_Game = GameMods::Game();
-        return;
-    }
-    if (netplay)
-    {
-        log_message(CoreDebugMessageType::Info, "the host's " + l_Game.package);
-    }
-    if (test)
-    {
-        l_Game.test        = true;
-        l_Game.testModules = testModules;
-        l_Game.features.insert(l_Game.features.end(), testModules.begin(), testModules.end());
-        l_Game.testNames = environment("N64TEST");
-        l_Game.testArg   = environment("N64TEST_ARG");
-        l_Game.profileFrames = static_cast<uint32_t>(std::strtoul(environment("N64TEST_PROFILE").c_str(), nullptr, 10));
-        std::string log  = environment("N64TEST_LOG");
-        l_TestLog.close();
-        l_TestLog.open(log.empty() ? "test.log" : log, std::ios::trunc);
-        log_message(CoreDebugMessageType::Info, "test mode: " + std::to_string(testModules.size()) + " test modules");
+        if (netplay)
+        {
+            log_message(CoreDebugMessageType::Info, "the host's " + l_Game.package);
+        }
     }
     if (l_Game.features.empty())
     {
         l_Game = GameMods::Game();
         return;
     }
-    l_Game.romName = header.Name.substr(0, header.Name.find_last_not_of(' ') + 1);
-    l_Game.romMd5  = settings.MD5;
-    l_Game.seed    = netplay ? l_NetplaySeed : new_seed();
-    l_Game.netplay = netplay;
-    l_Game.host    = !netplay || l_NetplayHost;
+    if (!test)
+    {
+        l_Game.romName = header.Name.substr(0, header.Name.find_last_not_of(' ') + 1);
+        l_Game.romMd5  = settings.MD5;
+        l_Game.seed    = netplay ? l_NetplaySeed : new_seed();
+        l_Game.netplay = netplay;
+        l_Game.host    = !netplay || l_NetplayHost;
+    }
 
     m64p_dynlib_handle handle  = m64p::Core.GetHandle();
     l_DebugGetCPUDataPtr       = reinterpret_cast<ptr_DebugGetCPUDataPtr>(CoreGetLibrarySymbol(handle, "DebugGetCPUDataPtr"));

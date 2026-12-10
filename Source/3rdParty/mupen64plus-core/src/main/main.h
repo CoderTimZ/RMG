@@ -75,6 +75,7 @@ int  main_set_core_defaults(void);
 void main_message(m64p_msg_level level, unsigned int osd_corner, const char *format, ...) ATTR_FMT(3, 4);
 
 m64p_error main_run(void);
+m64p_error main_save_memory(int op, m64p_save_memory* memory);
 void main_stop(void);
 void main_toggle_pause(void);
 void main_advance_one(void);
