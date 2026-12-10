@@ -88,6 +88,8 @@ void main_speedlimiter_toggle(void);
 void main_netplay_new_pacing(int speed_factor, int limiter);
 
 void main_take_next_screenshot(void);
+/* the next frame drawn goes to the callback (see M64CMD_CAPTURE_NEXT_SCREEN); NULL cancels it */
+void main_capture_next_screen(m64p_screen_callback callback);
 
 void main_state_set_slot(int slot);
 void main_state_inc_slot(void);

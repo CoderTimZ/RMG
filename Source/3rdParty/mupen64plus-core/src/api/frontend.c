@@ -338,6 +338,11 @@ EXPORT m64p_error CALL CoreDoCommand(m64p_command Command, int ParamInt, void *P
         case M64CMD_SET_MOD_CALLBACKS:
             plugin_set_mod_callbacks((const m64p_mod_callbacks*)ParamPtr);
             return M64ERR_SUCCESS;
+        case M64CMD_CAPTURE_NEXT_SCREEN:
+            if (!g_EmulatorRunning)
+                return M64ERR_INVALID_STATE;
+            main_capture_next_screen((m64p_screen_callback)ParamPtr);
+            return M64ERR_SUCCESS;
         case M64CMD_TAKE_NEXT_SCREENSHOT:
             if (!g_EmulatorRunning)
                 return M64ERR_INVALID_STATE;

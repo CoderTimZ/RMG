@@ -179,8 +179,15 @@ typedef enum {
                                  the game is paused, with the current frame number (RMG's Lua scripts run on it) */
   M64CMD_SET_INPUT_CALLBACK,  /* a m64p_controller_callback for the controller reads the game gets an answer to */
   M64CMD_SET_MOD_CALLBACKS,   /* a m64p_mod_callbacks (or NULL) for the frontend's game mods */
-  M64CMD_SAVE_MEMORY          /* the game's save memory (see m64p_save_memory) */
+  M64CMD_SAVE_MEMORY,         /* the game's save memory (see m64p_save_memory) */
+  M64CMD_CAPTURE_NEXT_SCREEN  /* a m64p_screen_callback for the next frame the video plugin draws (see below) */
 } m64p_command;
+
+/* M64CMD_CAPTURE_NEXT_SCREEN: the core calls the callback once, with the next frame the video plugin draws, read as a
+ * screenshot is (before the OSD is drawn on it): width x height pixels of 24-bit RGB, rows from the BOTTOM up, valid
+ * only during the call. It's called from the video plugin's render callback (the emulation thread, or the plugin's
+ * own thread for a threaded one). A second request before the frame replaces the first; NULL cancels it. */
+typedef void (*m64p_screen_callback)(const unsigned char* rgb, int width, int height);
 
 /* M64CMD_SET_INPUT_CALLBACK: called on the emulation thread for each controller the game read, with its port (0-3)
  * and the buttons it reads (a BUTTONS, see m64p_plugin.h), which the callback may change; then once with port -1

@@ -57,6 +57,8 @@
  * Manifest.hpp). The scripts send it text with server.send(text), and get what it sends with on_message handlers. During
  * netplay only one machine talks to it (the speaker, the host in RMG's netplay): what it sends reaches every machine's
  * scripts at the same frame (NetplayMessage), and only the speaker's server.send sends, once the frame is final.
+ * A package can also have named servers (its manifest's servers), each its own connection, and the same in netplay:
+ * server.send(text, name) sends to one, and on_server_message(name, handler) gets what it sends.
  */
 #include <algorithm>
 #include <cctype>
@@ -214,6 +216,8 @@ struct Effect
     int level;
     std::string text;
     int slot = -1;     // (a save state to save in this slot, instead of a message)
+    int screenshotWidth = -1; // (with send: a screenshot with the text, this wide (0: as drawn), not a message)
+    std::string server;       // (with send: the named server's name, or empty for the game's server)
     bool send = false; // (text is for the server)
 };
 std::deque<Effect> l_Effects;
@@ -272,20 +276,62 @@ void saveState(int slot)
     l_Effects.push_back({l_NetFrame, ++l_EffectsPlanned, 0, std::string(), slot});
 }
 
-// A message for the server, if the game has one: during netplay only the speaker sends, once the frame is final
-std::vector<std::string> l_TestSent; // (test mode: what the scripts sent, for test.sent())
-void sendToServer(std::string text)
+// Whether the game has the server (a named server's name, or empty for the game's server) and its address is set
+bool serverOn(const std::string& server)
+{
+    if (server.empty())
+        return !l_Game.server.empty();
+    auto named = l_Game.servers.find(server);
+    return named != l_Game.servers.end() && !named->second.empty();
+}
+
+// A message for a server (a named server's name, or empty for the game's), if the game has it: during netplay only the
+// speaker sends, once the frame is final
+struct TestSent
+{
+    std::string server;
+    std::string text;
+};
+std::vector<TestSent> l_TestSent; // (test mode: what the scripts sent, for test.sent())
+void sendToServer(std::string text, std::string server)
 {
     if (l_Game.test)
-        return l_TestSent.push_back(std::move(text));
-    if (l_Game.server.empty() || l_Emulator.serverSend == nullptr)
+        return l_TestSent.push_back({std::move(server), std::move(text)});
+    if (!serverOn(server) || l_Emulator.serverSend == nullptr)
         return;
     if (!l_Netplay)
-        return l_Emulator.serverSend(text.data(), static_cast<uint32_t>(text.size()));
+        return l_Emulator.serverSend(server, text.data(), static_cast<uint32_t>(text.size()));
     if (!l_Speaker || l_NetFrame < l_EffectsDoneBefore)
         return;
     Effect e{l_NetFrame, ++l_EffectsPlanned, 0, std::move(text)};
     e.send = true;
+    e.server = std::move(server);
+    l_Effects.push_back(std::move(e));
+}
+
+// A screenshot for the server, with the text: as sendToServer, but what's sent is the next frame drawn (during
+// netplay, the next one drawn once the frame it was asked in is final, so a few frames later)
+struct TestScreenshot
+{
+    std::string server;
+    std::string text;
+    int width;
+};
+std::vector<TestScreenshot> l_TestScreenshotsSent; // (test mode: for test.sent_screenshots())
+void sendScreenshotToServer(std::string text, int width, std::string server)
+{
+    if (l_Game.test)
+        return l_TestScreenshotsSent.push_back({std::move(server), std::move(text), width});
+    if (!serverOn(server) || l_Emulator.serverScreenshot == nullptr)
+        return;
+    if (!l_Netplay)
+        return l_Emulator.serverScreenshot(server, text.data(), static_cast<uint32_t>(text.size()), width);
+    if (!l_Speaker || l_NetFrame < l_EffectsDoneBefore)
+        return;
+    Effect e{l_NetFrame, ++l_EffectsPlanned, 0, std::move(text)};
+    e.send = true;
+    e.screenshotWidth = width;
+    e.server = std::move(server);
     l_Effects.push_back(std::move(e));
 }
 
@@ -296,10 +342,16 @@ void runFinalEffects()
     {
         Effect e = std::move(l_Effects.front());
         l_Effects.pop_front();
-        if (e.send)
+        if (e.send && e.screenshotWidth >= 0)
+        {
+            if (l_Speaker && l_Emulator.serverScreenshot != nullptr)
+                l_Emulator.serverScreenshot(e.server, e.text.data(), static_cast<uint32_t>(e.text.size()),
+                                            e.screenshotWidth);
+        }
+        else if (e.send)
         {
             if (l_Speaker && l_Emulator.serverSend != nullptr)
-                l_Emulator.serverSend(e.text.data(), static_cast<uint32_t>(e.text.size()));
+                l_Emulator.serverSend(e.server, e.text.data(), static_cast<uint32_t>(e.text.size()));
         }
         else if (e.slot < 0)
             output(e.level, e.text);
@@ -1481,13 +1533,50 @@ int cache_set(lua_State* T)
 // again when rollback runs the frame again); the others' calls do nothing. While there's no connection (before it
 // opens, or while it's down), messages are dropped, as in the D plugins: a server that needs the scripts' state sends
 // them something when they connect (the bingo site sends its cards). (Test mode: test.sent() has them.)
+// server.send(text, name): to the named server instead (a name of the manifests' servers), with its own connection;
+// as with the game's server, nothing is sent while its feature is off or its address is empty.
+//
+// The server's name at index (nil: the game's server; else a named server's, which a manifest has to have)
+std::string serverArg(lua_State* T, int index)
+{
+    if (lua_isnoneornil(T, index))
+        return {};
+    std::string name = luaL_checkstring(T, index);
+    if (l_Game.servers.find(name) == l_Game.servers.end())
+        luaL_argerror(T, index, ("no manifest has a server named " + name + " (its servers)").c_str());
+    return name;
+}
+
 int server_send(lua_State* T)
 {
     size_t size = 0;
     const char* text = luaL_checklstring(T, 1, &size);
+    std::string server = serverArg(T, 2);
     if (l_Phase == Phase::Loading)
         return luaL_error(T, "server.send is for setup and once the game runs");
-    sendToServer(std::string(text, size));
+    sendToServer(std::string(text, size), std::move(server));
+    return 0;
+}
+
+// server.send_screenshot(text, width): sends the game's server the next frame drawn, as one text message, the JSON
+// {"screenshot": text, "width": w, "height": h, "png": "<the frame as a PNG, in base64>"}. The frame is as the video
+// plugin draws it (at its resolution, without the on-screen messages), made width pixels wide if width is given (the
+// height to match); text is the scripts' (to say what it's of). It's sent as server.send sends: only with a server
+// and a connection, in netplay only by the speaker, once the frame it's asked in is final (so the frame sent is a few
+// frames later); it gives the scripts nothing back, so they stay the same on every machine. Several asked in one
+// frame all get the same frame. (Test mode: test.sent_screenshots() has them, without frames.)
+// server.send_screenshot(text, width, name): to the named server instead (width nil: as drawn), as server.send's name.
+int server_send_screenshot(lua_State* T)
+{
+    size_t size = 0;
+    const char* text = luaL_checklstring(T, 1, &size);
+    lua_Integer width = luaL_optinteger(T, 2, 0);
+    if (width < 0 || width > 8192)
+        return luaL_argerror(T, 2, "a width from 1 to 8192 (or none)");
+    std::string server = serverArg(T, 3);
+    if (l_Phase == Phase::Loading)
+        return luaL_error(T, "server.send_screenshot is for setup and once the game runs");
+    sendScreenshotToServer(std::string(text, size), static_cast<int>(width), std::move(server));
     return 0;
 }
 
@@ -1813,6 +1902,24 @@ int api_on_input(lua_State* T) { return onList(T, "input"); }
 // on_message(handler, ...): handler(text, ...) for each message from the game's server (at the end of a frame,
 // the same one on every netplay machine, see "A server"). Setup only.
 int api_on_message(lua_State* T) { return onList(T, "message"); }
+// on_server_message(name, handler, ...): handler(text, ...) for each message from the named server (a name of the
+// manifests' servers), as on_message for the game's server. Setup only.
+int api_on_server_message(lua_State* T)
+{
+    if (l_Phase != Phase::SettingUp)
+        luaL_error(T, "on_server_message is for M.setup()");
+    std::string name = serverArg(T, 1);
+    if (name.empty())
+        luaL_argerror(T, 1, "a named server's name (on_message is the game's server's)");
+    pushEntry(T, 2, 3);
+    pushRef(R_STATIC);
+    pushSubtable(-1, "servermessage");
+    pushSubtable(-1, name.c_str());
+    lua_pushvalue(T, -4);
+    lua_rawseti(T, -2, static_cast<lua_Integer>(lua_rawlen(T, -2)) + 1);
+    lua_pop(T, 4);
+    return 0;
+}
 
 // call(module, name, ...): a module's function by name: module.name(...), and its results (the module found as
 // require finds it)
@@ -2662,26 +2769,60 @@ int test_clock(lua_State* T)
     return 1;
 }
 
-// test.message(text): a message as if from the game's server, for the scripts' on_message handlers at the start of the
-// next frame; test.sent(): the messages the scripts sent the server (server.send) since the last call, in a list
-std::vector<std::string> l_TestMessages;
+// test.message(text, name): a message as if from the game's server (or the named server), for the scripts' on_message
+// (or on_server_message) handlers at the start of the next frame; test.sent(name): the messages the scripts sent the
+// game's server (or the named server: server.send) since the last call, in a list
+std::vector<TestSent> l_TestMessages;
 int test_message(lua_State* T)
 {
     size_t size = 0;
     const char* text = luaL_checklstring(T, 1, &size);
-    l_TestMessages.emplace_back(text, size);
+    std::string server = serverArg(T, 2);
+    l_TestMessages.push_back({std::move(server), std::string(text, size)});
     return 0;
 }
 
 int test_sent(lua_State* T)
 {
-    lua_createtable(T, static_cast<int>(l_TestSent.size()), 0);
-    for (size_t i = 0; i < l_TestSent.size(); ++i)
+    std::string server = serverArg(T, 1);
+    lua_newtable(T);
+    lua_Integer n = 0;
+    std::vector<TestSent> others;
+    for (TestSent& sent : l_TestSent)
     {
-        lua_pushlstring(T, l_TestSent[i].data(), l_TestSent[i].size());
+        if (sent.server != server)
+        {
+            others.push_back(std::move(sent));
+            continue;
+        }
+        lua_pushlstring(T, sent.text.data(), sent.text.size());
+        lua_rawseti(T, -2, ++n);
+    }
+    l_TestSent.swap(others);
+    return 1;
+}
+
+// test.sent_screenshots(): the screenshots the scripts sent the servers (server.send_screenshot) since the last call,
+// in a list of {text = ..., width = ..., server = <the named server's name, or nil>} (test mode sends no frame: only
+// what was asked)
+int test_sent_screenshots(lua_State* T)
+{
+    lua_createtable(T, static_cast<int>(l_TestScreenshotsSent.size()), 0);
+    for (size_t i = 0; i < l_TestScreenshotsSent.size(); ++i)
+    {
+        lua_createtable(T, 0, 3);
+        lua_pushlstring(T, l_TestScreenshotsSent[i].text.data(), l_TestScreenshotsSent[i].text.size());
+        lua_setfield(T, -2, "text");
+        if (!l_TestScreenshotsSent[i].server.empty())
+        {
+            lua_pushstring(T, l_TestScreenshotsSent[i].server.c_str());
+            lua_setfield(T, -2, "server");
+        }
+        lua_pushinteger(T, l_TestScreenshotsSent[i].width);
+        lua_setfield(T, -2, "width");
         lua_rawseti(T, -2, static_cast<lua_Integer>(i + 1));
     }
-    l_TestSent.clear();
+    l_TestScreenshotsSent.clear();
     return 1;
 }
 
@@ -2973,6 +3114,7 @@ bool startScripts()
     l_TestIds = 0;
     l_TestMessages.clear();
     l_TestSent.clear();
+    l_TestScreenshotsSent.clear();
     for (int port = 0; port < 4; ++port)
     {
         l_TestHolding[port] = false;
@@ -3001,7 +3143,8 @@ bool startScripts()
         {"print", api_print}, {"require", api_require}, {"call", api_call},
         {"on_exec", api_on_exec}, {"on_exec_done", api_on_exec_done}, {"on_exec_once", api_on_exec_once},
         {"on_read", api_on_read}, {"on_write", api_on_write}, {"on_frame", api_on_frame}, {"on_input", api_on_input},
-        {"on_message", api_on_message}, {"remove_hook", api_remove_hook},
+        {"on_message", api_on_message}, {"on_server_message", api_on_server_message},
+        {"remove_hook", api_remove_hook},
         {"call_game", api_call_game}, {"start_call", api_start_call},
         {"asset", api_asset}, {"state", api_state}, {"state_of", api_state_of}, {"config_of", api_config_of},
         {nullptr, nullptr}};
@@ -3024,7 +3167,8 @@ bool startScripts()
     static const luaL_Reg emuFunctions[] = {{"pc", emu_pc}, {"frame", emu_frame}, {"jump", emu_jump},
                                             {"save_state", emu_save_state}, {nullptr, nullptr}};
     setFunctions("emu", emuFunctions);
-    static const luaL_Reg serverFunctions[] = {{"send", server_send}, {nullptr, nullptr}};
+    static const luaL_Reg serverFunctions[] = {{"send", server_send}, {"send_screenshot", server_send_screenshot},
+                                               {nullptr, nullptr}};
     setFunctions("server", serverFunctions);
     static const luaL_Reg imageFunctions[] = {{"shrink", image_shrink}, {"remap", image_remap}, {nullptr, nullptr}};
     setFunctions("image", imageFunctions);
@@ -3041,7 +3185,8 @@ bool startScripts()
             {"polls", test_polls}, {"load_state", test_load_state}, {"save_state", test_save_state},
             {"loads", test_loads}, {"screenshot", test_screenshot}, {"newest_screenshot", test_newest_screenshot},
             {"speed_limiter", test_speed_limiter}, {"stop", test_stop}, {"log", test_log}, {"clock", test_clock},
-            {"seed", test_seed}, {"message", test_message}, {"sent", test_sent}, {"exists", test_exists},
+            {"seed", test_seed}, {"message", test_message}, {"sent", test_sent},
+            {"sent_screenshots", test_sent_screenshots}, {"exists", test_exists},
             {"restart", test_restart}, {"reset", test_reset}, {"errors", test_errors}, {nullptr, nullptr}};
         setFunctions("test", testFunctions);
         lua_getglobal(L, "test");
@@ -3238,7 +3383,7 @@ bool startScripts()
     lua_pushnil(L);
     while (lua_next(L, statics) != 0)
     {
-        // exec, done, read, write: address -> list; frame, input, message: list
+        // exec, done, read, write: address -> list; servermessage: name -> list; frame, input, message: list
         bool byAddress = lua_type(L, -2) == LUA_TSTRING && std::strcmp(lua_tostring(L, -2), "frame") != 0 &&
                          std::strcmp(lua_tostring(L, -2), "input") != 0 &&
                          std::strcmp(lua_tostring(L, -2), "message") != 0;
@@ -3737,14 +3882,19 @@ void Input(int port, unsigned int* buttons)
     }
 }
 
-// Hands a message from the server to the on_message handlers
-static void deliverMessage(const char* text, size_t size)
+// Hands a message from a server (a named server's name, or empty for the game's) to its handlers: on_message's, or
+// on_server_message's for that name
+static void deliverMessage(const std::string& server, const char* text, size_t size)
 {
-    message(M64MSG_INFO, format("Game Mods: the server's message at frame %llu: %.*s%s",
+    message(M64MSG_INFO, format("Game Mods: the %s%sserver's message at frame %llu: %.*s%s", server.c_str(),
+                                server.empty() ? "" : " ",
                                 static_cast<unsigned long long>(l_Netplay ? l_NetFrame : l_Frame),
                                 static_cast<int>(std::min<size_t>(size, 60)), text, size > 60 ? "..." : ""));
     pushRef(R_STATIC);
-    if (lua_getfield(L, -1, "message") == LUA_TTABLE)
+    bool found = server.empty() ? lua_getfield(L, -1, "message") == LUA_TTABLE
+                                : lua_getfield(L, -1, "servermessage") == LUA_TTABLE &&
+                                      lua_getfield(L, -1, server.c_str()) == LUA_TTABLE;
+    if (found)
     {
         int list = lua_gettop(L);
         lua_Integer n = static_cast<lua_Integer>(lua_rawlen(L, list));
@@ -3753,14 +3903,24 @@ static void deliverMessage(const char* text, size_t size)
             lua_rawgeti(L, list, i);
             int hook = lua_gettop(L);
             lua_pushlstring(L, text, size);
-            callEntry(hook, 1, 0, "on_message");
+            callEntry(hook, 1, 0, server.empty() ? "on_message" : "on_server_message");
             lua_settop(L, hook - 1);
         }
     }
-    lua_pop(L, 2);
+    lua_pop(L, server.empty() ? 2 : 3);
+}
+
+std::string NetplayServerMessage(const std::string& server, const std::string& text)
+{
+    return server.empty() ? text : '\xFF' + server + '\n' + text;
 }
 
 void ServerMessage(const void* data, uint32_t size)
+{
+    ServerMessage(std::string(), data, size);
+}
+
+void ServerMessage(const std::string& server, const void* data, uint32_t size)
 {
     if (!running() || (data == nullptr && size > 0))
         return;
@@ -3768,7 +3928,7 @@ void ServerMessage(const void* data, uint32_t size)
     {
         Entry entry;
         l_CallThisRun = 0;
-        deliverMessage(static_cast<const char*>(data), size);
+        deliverMessage(server, static_cast<const char*>(data), size);
         std::string error;
         if (l_Phase == Phase::Running && !Sandbox::CheckFrozen(L, error))
             stopScripts(error);
@@ -3792,12 +3952,12 @@ void Frame(void)
         if (l_Game.profileFrames != 0 && l_TestFrame % l_Game.profileFrames == 0)
             reportProfile();
 
-        // (test mode: the messages the tests send as if from the server)
-        std::vector<std::string> messages;
+        // (test mode: the messages the tests send as if from the servers)
+        std::vector<TestSent> messages;
         messages.swap(l_TestMessages);
-        for (const std::string& text : messages)
+        for (const TestSent& m : messages)
             if (l_Phase == Phase::Running)
-                deliverMessage(text.data(), text.size());
+                deliverMessage(m.server, m.text.data(), m.text.size());
         lua_settop(L, entry.top);
 
         // a hook that has waited for more than a frame keeps save states off: an error (it needs start_call or a
@@ -3990,6 +4150,16 @@ void NetplayFrame(uint32_t frame, uint32_t finalFrames, int flags)
 
 void NetplayMessage(const void* data, uint32_t size)
 {
+    // (a named server's: see NetplayServerMessage)
+    const char* text = static_cast<const char*>(data);
+    if (text != nullptr && size > 0 && static_cast<unsigned char>(text[0]) == 0xFF)
+    {
+        const char* end = static_cast<const char*>(std::memchr(text + 1, '\n', size - 1));
+        if (end == nullptr)
+            return;
+        const uint32_t used = static_cast<uint32_t>(end + 1 - text);
+        return ServerMessage(std::string(text + 1, end), end + 1, size - used);
+    }
     ServerMessage(data, size);
 }
 

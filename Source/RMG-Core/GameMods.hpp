@@ -75,16 +75,23 @@ bool CoreReadGameModsPackage(const std::vector<uint8_t>& package, GameMods::Mani
 // scripts save save states).
 void CoreSetNetplayGameMods(std::vector<uint8_t> package, uint64_t seed, bool host);
 
-// the connection to a game's server (a package's manifest names the setting with its address), which the frontend
+// the connections to a game's servers (a package's manifest names the settings with their addresses), which the frontend
 // makes: the core asks it to connect (to the URL; generation: this connection's, for what it passes back),
-// disconnect (from the last one) or send a text message, on the emulation thread. Outside netplay the core connects
+// disconnect (that connection) or send a text message on it, on the emulation thread. Outside netplay the core connects
 // when a game whose package has a server starts; during netplay only the speaker does (see NETPLAY_FRAME_SPEAKER).
 // Not in test mode.
 struct CoreGameModsServer
 {
+    // (a game can have several servers, each its own connection, which its generation names: connect opens one,
+    // disconnect closes it, send sends on it; generations are never used twice)
     void (*connect)(const std::string& url, int generation) = nullptr;
-    void (*disconnect)(void) = nullptr;
-    void (*send)(const std::string& text) = nullptr;
+    void (*disconnect)(int generation) = nullptr;
+    void (*send)(int generation, const std::string& text) = nullptr;
+    // a screenshot for the server (server.send_screenshot): the scripts' text, the frame (width x height pixels of
+    // 24-bit RGB, rows from the bottom up, as the core reads the screen) and the width the scripts want it at (0: as
+    // it is). Called on the video plugin's render thread, so it copies what it keeps.
+    void (*sendScreenshot)(int generation, const std::string& text, int maxWidth, int width, int height,
+                           const std::string& rgb) = nullptr;
 };
 void CoreSetGameModsServer(const CoreGameModsServer& server);
 // from the frontend, on any thread: a text message the server sent, or the connection opened (connected) or closed

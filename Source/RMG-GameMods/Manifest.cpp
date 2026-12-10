@@ -139,6 +139,35 @@ struct Table
         }
         lua_pop(L, 1);
     }
+
+    // calls each(name, text, where) for each name = "text" of the table at key, by name (none if it's missing)
+    template <typename F> void names(const char* key, F each) const
+    {
+        int type = get(key);
+        if (type == LUA_TNIL)
+        {
+            lua_pop(L, 1);
+            return;
+        }
+        if (type != LUA_TTABLE)
+            throw Error(where + "." + key + ": not a table of names");
+        int table = lua_gettop(L);
+        std::map<std::string, std::string> found;
+        lua_pushnil(L);
+        while (lua_next(L, table) != 0)
+        {
+            if (lua_type(L, -2) != LUA_TSTRING || lua_type(L, -1) != LUA_TSTRING)
+                throw Error(where + "." + key + ": not a table of name = \"text\"");
+            size_t nameLength = 0, textLength = 0;
+            const char* name = lua_tolstring(L, -2, &nameLength);
+            const char* text = lua_tolstring(L, -1, &textLength);
+            found[std::string(name, nameLength)] = std::string(text, textLength);
+            lua_pop(L, 1);
+        }
+        lua_pop(L, 1);
+        for (const auto& [name, text] : found)
+            each(name, text, where + "." + key + "." + name);
+    }
 };
 
 std::string textAt(lua_State* L, int index, const std::string& where)
@@ -150,6 +179,20 @@ std::string textAt(lua_State* L, int index, const std::string& where)
     return std::string(s, length);
 }
 
+} // namespace
+
+namespace GameMods
+{
+bool ValidServerName(const std::string& name)
+{
+    return !name.empty() && name.size() <= 32 && std::all_of(name.begin(), name.end(), [](char c) {
+        return std::isalnum(static_cast<unsigned char>(c)) || c == '_';
+    });
+}
+} // namespace GameMods
+
+namespace
+{
 Table tableAt(lua_State* L, int index, const std::string& where)
 {
     if (!lua_istable(L, index))
@@ -386,6 +429,15 @@ bool ReadManifest(const std::string& text, Manifest& manifest, std::string& erro
             if (server == settings.end() || server->second.type != "text")
                 throw Error("manifest.server: " + manifest.server + " isn't one of its text settings");
         }
+        m.names("servers", [&](const std::string& name, const std::string& id, const std::string& w) {
+            if (!ValidServerName(name))
+                throw Error(w + ": a server's name is letters, digits and _ (up to 32)");
+            const std::map<std::string, SettingInfo> settings = SettingsOf(manifest);
+            auto server = settings.find(id);
+            if (server == settings.end() || server->second.type != "text")
+                throw Error(w + ": " + id + " isn't one of its text settings");
+            manifest.servers[name] = id;
+        });
         // the sections: every feature and package setting in one of them
         std::set<std::string> unplaced;
         for (const FeatureInfo& f : manifest.features)
@@ -760,6 +812,8 @@ Manifest MergeManifests(const std::vector<std::pair<std::string, Manifest>>& pac
                 merged.required.push_back(r);
         if (merged.server.empty() && !m.server.empty())
             merged.server = QualifiedId(folder, m.server);
+        for (const auto& [name, id] : m.servers)
+            merged.servers.emplace(name, QualifiedId(folder, id));
         if (sections)
         {
             std::vector<SectionInfo> own = m.sections;
@@ -822,7 +876,9 @@ bool GameOfPackage(const Package& package, const std::map<std::string, Setting>&
     game.packageConfig.clear();
     game.package.clear();
     game.server.clear();
+    game.servers.clear();
     std::string serverPackage;
+    std::map<std::string, std::string> serverPackages; // (each named server's package)
     for (const PackageManifest& p : package.manifests)
     {
         Manifest manifest;
@@ -864,15 +920,32 @@ bool GameOfPackage(const Package& package, const std::map<std::string, Setting>&
         if (!manifest.features.empty() || !manifest.settings.empty())
             game.package += (game.package.empty() ? "" : " + ") + manifest.name;
         // the server: a feature's address only while the feature is on, and one package's only
-        std::function<bool(const std::vector<SettingInfo>&)> hasServer = [&](const std::vector<SettingInfo>& settings) {
-            return std::any_of(settings.begin(), settings.end(), [&](const SettingInfo& s) {
-                return s.id == manifest.server || hasServer(s.settings);
+        std::function<bool(const std::vector<SettingInfo>&, const std::string&)> hasServer =
+            [&](const std::vector<SettingInfo>& settings, const std::string& id) {
+                return std::any_of(settings.begin(), settings.end(), [&](const SettingInfo& s) {
+                    return s.id == id || hasServer(s.settings, id);
+                });
+            };
+        auto serverOn = [&](const std::string& id) {
+            return std::none_of(manifest.features.begin(), manifest.features.end(), [&](const FeatureInfo& f) {
+                return !own.config[f.id].on && hasServer(f.settings, id);
             });
         };
-        if (!manifest.server.empty() &&
-            std::none_of(manifest.features.begin(), manifest.features.end(), [&](const FeatureInfo& f) {
-                return !own.config[f.id].on && hasServer(f.settings);
-            }))
+        // (named servers: each package can have several, and a name is the game's: the first package's)
+        for (const auto& [name, id] : manifest.servers)
+        {
+            auto taken = serverPackages.find(name);
+            if (taken != serverPackages.end())
+            {
+                if (warnings != nullptr)
+                    warnings->push_back(p.folder + " doesn't talk to its server " + name + ": " + taken->second +
+                                        " has a server of that name");
+                continue;
+            }
+            serverPackages[name] = p.folder;
+            game.servers[name] = serverOn(id) ? own.config[id].text : std::string();
+        }
+        if (!manifest.server.empty() && serverOn(manifest.server))
         {
             if (serverPackage.empty())
             {

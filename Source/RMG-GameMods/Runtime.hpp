@@ -47,7 +47,12 @@ struct Emulator
     uint32_t rdramSize;
     void (*message)(int level, const char* text);      // For the log (level: M64MSG_*)
     void (*saveState)(int slot);                       // Saves a save state in the slot (0..9), which it selects
-    void (*serverSend)(const char* text, uint32_t size); // Sends a message to the game's server (see Game::server)
+    // Sends a message to one of the game's servers: server is a named server's name (Game::servers), or empty for
+    // Game::server
+    void (*serverSend)(const std::string& server, const char* text, uint32_t size);
+    // Sends one of the game's servers the next frame drawn, as a PNG with the text, made maxWidth pixels wide (0: as
+    // drawn)
+    void (*serverScreenshot)(const std::string& server, const char* text, uint32_t size, int maxWidth);
     TestHost test;                                     // (test mode only)
 };
 
@@ -96,6 +101,9 @@ struct Game
     // The address of the server the scripts talk to (the setting the manifest's server names; empty: none). RMG-Core
     // connects to it (during netplay, only the speaker does) and hands what it sends to ServerMessage.
     std::string server;
+    // The named servers (the manifests' servers): each one's address by its name (empty: the scripts can name it,
+    // but it isn't on), each its own connection, as server's
+    std::map<std::string, std::string> servers;
 
     // Test mode (RMG started with N64TEST set, never in netplay): the package's tests run, from the modules of its
     // tests folder (the last features), with the `test` functions (see rmg.test, in the standard library)
@@ -132,8 +140,12 @@ void Reset(bool hard);
 void NetplayFrame(uint32_t frame, uint32_t finalFrames, int flags);
 void NetplayMessage(const void* data, uint32_t size);
 // A message from the game's server (outside netplay, at the end of a frame; during netplay, the speaker passes them on
-// to everyone, and they come with NetplayMessage)
+// to everyone, and they come with NetplayMessage): server is a named server's name, or empty for Game::server
 void ServerMessage(const void* data, uint32_t size);
+void ServerMessage(const std::string& server, const void* data, uint32_t size);
+// A server's message as the speaker passes it on in netplay (NetplayMessage takes it apart): the unnamed server's as
+// it is, a named server's after 0xFF (which UTF-8 text never has), its name and a newline
+std::string NetplayServerMessage(const std::string& server, const std::string& text);
 void NetplaySaveState(uint32_t frame);
 void NetplayLoadState(uint32_t frame);
 void NetplayDropState(uint32_t frame);

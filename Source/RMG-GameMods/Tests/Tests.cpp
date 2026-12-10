@@ -554,7 +554,11 @@ std::vector<int> g_SavedSlots;
 void fakeSaveState(int slot) { g_SavedSlots.push_back(slot); }
 std::vector<std::pair<uint32_t, uint32_t>> g_Invalidated;
 std::vector<std::string> g_Sent;
-void fakeServerSend(const char* text, uint32_t size) { g_Sent.emplace_back(text, size); }
+// (a named server's message as "<name>|<text>")
+void fakeServerSend(const std::string& server, const char* text, uint32_t size)
+{
+    g_Sent.push_back((server.empty() ? "" : server + "|") + std::string(text, size));
+}
 void fakeInvalidateCode(uint32_t addr, uint32_t size) { g_Invalidated.push_back({addr, size}); }
 // (test mode's)
 std::vector<std::string> g_TestLog;
@@ -1394,6 +1398,67 @@ void testHostServer()
     startGame("T_SERVER", late2);
     execute(0x80001000);
     CHECK(contains(messagesWith("E:"), "on_message is for M.setup()"));
+
+    // named servers: each one's sends and messages are its own, and the game's server's stay on_message's
+    const std::map<std::string, std::string> named = {
+        {"config.txt", "Named = true\n"},
+        {"Named.lua", "local M = {}\nlocal S = state {n = 0}\n"
+                      "function M.setup()\n"
+                      "  on_server_message('ai', M.got, 'ai')\n  on_message(M.got, 'game')\n"
+                      "  on_exec(0x80001000, M.send)\nend\n"
+                      "function M.got(text, from) S.n = S.n + 1; mem.set_u32(0x80100000, S.n)\n"
+                      "  mem.set_u32(0x80100004, from == 'ai' and #text or 1000 + #text) end\n"
+                      "function M.send() server.send('to ai', 'ai'); server.send('to game'); server.send('off', 'log') end\n"
+                      "return M\n"}};
+    auto freshGame = [&](const std::map<std::string, std::string>& modules, const std::string& server) {
+        Game game;
+        game.romName = "T_SERVER";
+        game.romMd5 = "00000000000000000000000000000000";
+        gameOf(modules, game);
+        game.seed = 0x77;
+        game.server = server;
+        return game;
+    };
+    Game game = freshGame(named, "ws://localhost:1/");
+    game.servers = {{"ai", "ws://localhost:2/"}, {"log", ""}};
+    startGameWith(game);
+    CHECK(messagesWith("E:").empty());
+    execute(0x80001000);
+    CHECK(g_Sent == (std::vector<std::string>{"ai|to ai", "to game"})); // (log's address is empty: not sent)
+    ServerMessage("ai", "abc", 3);
+    CHECK_EQ(ram32(R), 1u);
+    CHECK_EQ(ram32(R + 4), 3u);
+    ServerMessage("de", 2);
+    CHECK_EQ(ram32(R), 2u);
+    CHECK_EQ(ram32(R + 4), 1002u);
+    ServerMessage("log", "x", 1); // (no handlers)
+    CHECK_EQ(ram32(R), 2u);
+    CHECK(!messagesWith("the ai server's message at frame").empty());
+    // (netplay: the speaker passes a named server's message on with its name)
+    CHECK_EQ(NetplayServerMessage("", "t"), std::string("t"));
+    const std::string passed = NetplayServerMessage("ai", "wxyz");
+    CHECK_EQ(passed, std::string("\xFF" "ai\nwxyz"));
+    NetplayMessage(passed.data(), static_cast<uint32_t>(passed.size()));
+    CHECK_EQ(ram32(R), 3u);
+    CHECK_EQ(ram32(R + 4), 4u);
+    NetplayMessage("u", 1);
+    CHECK_EQ(ram32(R + 4), 1001u);
+    // a name no manifest has is an error
+    const std::map<std::string, std::string> unknown = {
+        {"config.txt", "Unknown = true\n"},
+        {"Unknown.lua", "local M = {}\nfunction M.setup() on_exec(0x80001000, M.send) end\n"
+                        "function M.send() server.send('x', 'nope') end\nreturn M\n"}};
+    game = freshGame(unknown, "");
+    startGameWith(game);
+    execute(0x80001000);
+    CHECK(contains(messagesWith("E:"), "no manifest has a server named nope"));
+    const std::map<std::string, std::string> unknown2 = {
+        {"config.txt", "Unknown2 = true\n"},
+        {"Unknown2.lua", "local M = {}\nfunction M.setup() on_server_message('nope', M.got) end\n"
+                         "function M.got() end\nreturn M\n"}};
+    game = freshGame(unknown2, "");
+    startGameWith(game);
+    CHECK(contains(messagesWith("E:"), "no manifest has a server named nope"));
 
     if (g_Failures)
         printMessages();
@@ -2326,6 +2391,28 @@ void testManifestServer()
     CHECK(GameOfPackage(package, {}, game, error, &warnings));
     CHECK_EQ(game.server, std::string("ws://a/"));
     CHECK(warnings.size() == 1 && contains(warnings[0], "t doesn't talk to its server"));
+
+    // named servers: each a text setting; a name is the game's, the first package's
+    CHECK(ReadManifest(base + ", servers = {ai = 'url', log = 'url'}}", manifest, error));
+    CHECK(manifest.servers == (std::map<std::string, std::string>{{"ai", "url"}, {"log", "url"}}));
+    CHECK(!ReadManifest(base + ", servers = {ai = 'n'}}", manifest, error));
+    CHECK(contains(error, "manifest.servers.ai: n isn't one of its text settings"));
+    CHECK(!ReadManifest(base + ", servers = {['a-b'] = 'url'}}", manifest, error));
+    CHECK(contains(error, "a server's name is letters, digits and _"));
+    CHECK(!ReadManifest(base + ", servers = {'url'}}", manifest, error));
+    package.settings.clear();
+    package.manifests = {{"s", base + ", server = 'url', servers = {ai = 'url'}}"},
+                         {"t", "return {api = 1, name = 'T', games = {{name = 'X'}}, features = {{id = 'connect', "
+                               "settings = {{id = 'u', type = 'text', default = 'ws://t/'}}}}, servers = {ai = 'u', "
+                               "log = 'u'}}"}};
+    warnings.clear();
+    CHECK(GameOfPackage(package, {}, game, error, &warnings));
+    CHECK_EQ(game.server, std::string("ws://a/"));
+    CHECK(game.servers == (std::map<std::string, std::string>{{"ai", "ws://a/"}, {"log", ""}})); // (t's feature: off)
+    CHECK(warnings.size() == 1 && contains(warnings[0], "t doesn't talk to its server ai: s has a server of that name"));
+    package.settings["t/connect"] = on;
+    CHECK(GameOfPackage(package, {}, game, error));
+    CHECK_EQ(game.servers["log"], std::string("ws://t/"));
 }
 
 void testManifestPercent()

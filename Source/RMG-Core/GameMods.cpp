@@ -38,6 +38,7 @@
 #include <fstream>
 #include <deque>
 #include <locale>
+#include <map>
 #include <mutex>
 #include <random>
 #include <sstream>
@@ -62,17 +63,35 @@ static ptr_DebugSetPC              l_DebugSetPC              = nullptr;
 static ptr_ExecutionInvalidateCode l_ExecutionInvalidateCode = nullptr;
 static ptr_ExecutionNetplaySendMessage l_ExecutionNetplaySendMessage = nullptr;
 
-// the game's server (see CoreGameModsServer): whether this machine talks to it now, what it sent since the last
-// frame, and its connection's generation (what an old connection sends is dropped)
-static CoreGameModsServer      l_Server;
-static std::mutex              l_ServerMutex;
-static std::deque<std::string> l_ServerInbox;
-static int                     l_ServerGeneration = 0;
-static bool                    l_ServerConnected  = false;
-static bool                    l_ServerFailReported = false;
-static bool                    l_ServerWanted     = false;
+// the game's servers (see CoreGameModsServer), each its own connection: the game's server (named "") and its named
+// servers. Each one's address, what it sent since the last frame, and its connection's generation (unique across them
+// all: it names the connection to the frontend, and what an old connection sends is dropped; 0: not connected)
+struct ServerConnection
+{
+    std::string url;
+    int generation = 0;
+    bool connected = false;
+    bool failReported = false;
+    std::deque<std::string> inbox;
+};
+static CoreGameModsServer                      l_Server;
+static std::mutex                              l_ServerMutex; // (the connections' generation, inbox and status)
+static std::map<std::string, ServerConnection> l_Servers;
+static int                                     l_ServerGeneration = 0;
+static bool                                    l_ServerWanted     = false; // (whether this machine talks to them now)
 static bool                    l_ModsStarted      = false;
 static bool                    l_Speaker          = false;
+
+// the screenshots the scripts asked to send the server (server.send_screenshot), waiting for the next frame drawn:
+// each one's text and the width wanted (they all get the same frame)
+struct PendingScreenshot
+{
+    int generation; // (the server's connection)
+    std::string text;
+    int maxWidth;
+};
+static std::mutex                     l_ScreenshotMutex;
+static std::vector<PendingScreenshot> l_ScreenshotsPending;
 
 //
 // Local Functions
@@ -948,79 +967,189 @@ static void save_state(int slot)
     CoreSaveState();
 }
 
-// connects to the game's server or disconnects, as needed: while the mods run, when the game has one, outside netplay
-// or as the speaker, and not in test mode
+// a server's name for the log
+static std::string server_label(const std::string& name)
+{
+    return name.empty() ? "the server" : "the server " + name;
+}
+
+// connects to the game's servers or disconnects, as needed: while the mods run, for each server the game has (with an
+// address), outside netplay or as the speaker, and not in test mode
 static void update_server(void)
 {
-    const bool want = l_ModsStarted && GameMods::Running() && !l_Game.server.empty() && !l_Game.test &&
-                      (!l_Game.netplay || l_Speaker);
+    const bool want = l_ModsStarted && GameMods::Running() && !l_Game.test && (!l_Game.netplay || l_Speaker);
     if (want == l_ServerWanted)
     {
         return;
     }
     l_ServerWanted = want;
-    int generation;
-    {
-        std::lock_guard<std::mutex> lock(l_ServerMutex);
-        generation         = ++l_ServerGeneration;
-        l_ServerConnected  = false;
-        l_ServerFailReported = false;
-        l_ServerInbox.clear();
-    }
     if (want)
     {
-        log_message(CoreDebugMessageType::Info, "connecting to " + l_Game.server +
-                    (l_Game.netplay ? " (for everyone in the netplay session)" : ""));
-        if (l_Server.connect != nullptr)
+        std::map<std::string, std::string> urls;
+        if (!l_Game.server.empty())
         {
-            l_Server.connect(l_Game.server, generation);
+            urls[""] = l_Game.server;
         }
-        else
+        for (const auto& [name, url] : l_Game.servers)
         {
-            log_message(CoreDebugMessageType::Warning, "this RMG can't connect to servers");
+            if (!url.empty())
+            {
+                urls[name] = url;
+            }
+        }
+        std::map<std::string, int> generations;
+        {
+            std::lock_guard<std::mutex> lock(l_ServerMutex);
+            l_Servers.clear();
+            for (const auto& [name, url] : urls)
+            {
+                ServerConnection& c = l_Servers[name];
+                c.url        = url;
+                c.generation = generations[name] = ++l_ServerGeneration;
+            }
+        }
+        for (const auto& [name, url] : urls)
+        {
+            log_message(CoreDebugMessageType::Info, "connecting to " + url + (name.empty() ? "" : " (" + name + ")") +
+                        (l_Game.netplay ? " (for everyone in the netplay session)" : ""));
+            if (l_Server.connect != nullptr)
+            {
+                l_Server.connect(url, generations[name]);
+            }
+            else
+            {
+                log_message(CoreDebugMessageType::Warning, "this RMG can't connect to servers");
+                break;
+            }
         }
     }
     else
     {
-        if (l_Game.netplay && l_ModsStarted && GameMods::Running())
+        std::vector<std::pair<std::string, int>> closing;
         {
-            log_message(CoreDebugMessageType::Info, "another machine talks to " + l_Game.server + " now");
+            std::lock_guard<std::mutex> lock(l_ServerMutex);
+            for (const auto& [name, c] : l_Servers)
+            {
+                closing.emplace_back(c.url, c.generation);
+            }
+            l_Servers.clear();
         }
-        if (l_Server.disconnect != nullptr)
+        for (const auto& [url, generation] : closing)
         {
-            l_Server.disconnect();
+            if (l_Game.netplay && l_ModsStarted && GameMods::Running())
+            {
+                log_message(CoreDebugMessageType::Info, "another machine talks to " + url + " now");
+            }
+            if (l_Server.disconnect != nullptr)
+            {
+                l_Server.disconnect(generation);
+            }
         }
     }
 }
 
-static void server_send(const char* text, uint32_t size)
+// the generation of a server's connection (0: none)
+static int server_generation(const std::string& name)
 {
-    if (l_ServerWanted && l_Server.send != nullptr)
+    std::lock_guard<std::mutex> lock(l_ServerMutex);
+    auto c = l_Servers.find(name);
+    return c == l_Servers.end() ? 0 : c->second.generation;
+}
+
+static void server_send(const std::string& server, const char* text, uint32_t size)
+{
+    const int generation = l_ServerWanted ? server_generation(server) : 0;
+    if (generation != 0 && l_Server.send != nullptr)
     {
-        l_Server.send(std::string(text, size));
+        l_Server.send(generation, std::string(text, size));
     }
+}
+
+// the core's M64CMD_CAPTURE_NEXT_SCREEN callback (on the video plugin's render thread): the frame goes to the server
+// with each screenshot waiting for it
+static void screen_captured(const unsigned char* rgb, int width, int height)
+{
+    std::vector<PendingScreenshot> pending;
+    {
+        std::lock_guard<std::mutex> lock(l_ScreenshotMutex);
+        pending.swap(l_ScreenshotsPending);
+    }
+    if (pending.empty() || l_Server.sendScreenshot == nullptr)
+    {
+        return;
+    }
+    const std::string pixels(reinterpret_cast<const char*>(rgb), static_cast<size_t>(width) * height * 3);
+    for (const PendingScreenshot& p : pending)
+    {
+        l_Server.sendScreenshot(p.generation, p.text, p.maxWidth, width, height, pixels);
+    }
+}
+
+static void server_screenshot(const std::string& server, const char* text, uint32_t size, int maxWidth)
+{
+    const int generation = l_ServerWanted ? server_generation(server) : 0;
+    if (generation == 0 || l_Server.sendScreenshot == nullptr)
+    {
+        return;
+    }
+    bool first;
+    {
+        std::lock_guard<std::mutex> lock(l_ScreenshotMutex);
+        first = l_ScreenshotsPending.empty();
+        l_ScreenshotsPending.push_back({generation, std::string(text, size), maxWidth});
+    }
+    if (first)
+    {
+        m64p::Core.DoCommand(M64CMD_CAPTURE_NEXT_SCREEN, 0, reinterpret_cast<void*>(screen_captured));
+    }
+}
+
+// the screenshots still waiting are dropped (the game stopped, or the scripts did)
+static void drop_screenshots(void)
+{
+    {
+        std::lock_guard<std::mutex> lock(l_ScreenshotMutex);
+        if (l_ScreenshotsPending.empty())
+        {
+            return;
+        }
+        l_ScreenshotsPending.clear();
+    }
+    m64p::Core.DoCommand(M64CMD_CAPTURE_NEXT_SCREEN, 0, nullptr);
 }
 
 // what the server sent since the last frame: outside netplay the scripts get it now; during netplay the speaker
 // passes it on, and every machine's scripts get it at the same frame (NetplayMessage)
 static void receive_from_server(void)
 {
-    std::deque<std::string> messages;
+    std::vector<std::pair<std::string, std::deque<std::string>>> received;
     {
         std::lock_guard<std::mutex> lock(l_ServerMutex);
-        messages.swap(l_ServerInbox);
-    }
-    for (const std::string& text : messages)
-    {
-        if (!l_Game.netplay)
+        for (auto& [name, c] : l_Servers)
         {
-            GameMods::ServerMessage(text.data(), static_cast<uint32_t>(text.size()));
+            if (!c.inbox.empty())
+            {
+                received.emplace_back(name, std::move(c.inbox));
+                c.inbox.clear();
+            }
         }
-        else if (l_Speaker && (l_ExecutionNetplaySendMessage == nullptr ||
-                               !l_ExecutionNetplaySendMessage(text.data(), static_cast<uint32_t>(text.size()))))
+    }
+    for (const auto& [name, messages] : received)
+    {
+        for (const std::string& text : messages)
         {
-            log_message(CoreDebugMessageType::Warning, "netplay: a message from the server couldn't be passed on to "
-                        "the other players (" + std::to_string(text.size()) + " bytes)");
+            if (!l_Game.netplay)
+            {
+                GameMods::ServerMessage(name, text.data(), static_cast<uint32_t>(text.size()));
+                continue;
+            }
+            const std::string passed = GameMods::NetplayServerMessage(name, text);
+            if (l_Speaker && (l_ExecutionNetplaySendMessage == nullptr ||
+                              !l_ExecutionNetplaySendMessage(passed.data(), static_cast<uint32_t>(passed.size()))))
+            {
+                log_message(CoreDebugMessageType::Warning, "netplay: a message from " + server_label(name) +
+                            " couldn't be passed on to the other players (" + std::to_string(text.size()) + " bytes)");
+            }
         }
     }
 }
@@ -1043,6 +1172,7 @@ static void mods_start(void)
     emulator.message        = message;
     emulator.saveState      = save_state;
     emulator.serverSend     = server_send;
+    emulator.serverScreenshot = server_screenshot;
     if (l_Game.test)
     {
         // (before the game reads its saves: it starts from nothing)
@@ -1066,6 +1196,7 @@ static void mods_start(void)
 static void mods_stop(void)
 {
     l_ModsStarted = false;
+    drop_screenshots();
     update_server();
     GameMods::Stop();
     CoreSetMemoryHookFunctions(CoreMemoryHookOwner::GameMods, nullptr);
@@ -1404,37 +1535,45 @@ CORE_EXPORT void CoreSetGameModsServer(const CoreGameModsServer& server)
 CORE_EXPORT void CoreGameModsServerReceived(int generation, const std::string& text)
 {
     std::lock_guard<std::mutex> lock(l_ServerMutex);
-    if (generation == l_ServerGeneration)
+    for (auto& [name, c] : l_Servers)
     {
-        l_ServerInbox.push_back(text);
+        if (c.generation == generation)
+        {
+            c.inbox.push_back(text);
+            return;
+        }
     }
 }
 
 CORE_EXPORT void CoreGameModsServerStatus(int generation, bool connected, const std::string& why)
 {
     bool was;
+    std::string label;
     {
         std::lock_guard<std::mutex> lock(l_ServerMutex);
-        if (generation != l_ServerGeneration)
+        auto c = std::find_if(l_Servers.begin(), l_Servers.end(),
+                              [generation](const auto& s) { return s.second.generation == generation; });
+        if (c == l_Servers.end())
         {
             return;
         }
-        was = l_ServerConnected;
-        l_ServerConnected = connected;
+        label = server_label(c->first);
+        was = c->second.connected;
+        c->second.connected = connected;
         // (a connection that keeps failing is logged once, until it works)
-        if (!connected && !was && l_ServerFailReported)
+        if (!connected && !was && c->second.failReported)
         {
             return;
         }
-        l_ServerFailReported = !connected;
+        c->second.failReported = !connected;
     }
     if (connected)
     {
-        log_message(CoreDebugMessageType::Info, "connected to the server");
+        log_message(CoreDebugMessageType::Info, "connected to " + label);
     }
     else
     {
-        log_message(CoreDebugMessageType::Warning, std::string(was ? "the connection to the server closed" : "can't connect to the server") +
+        log_message(CoreDebugMessageType::Warning, (was ? "the connection to " + label + " closed" : "can't connect to " + label) +
                     " (" + why + "): trying again every 5 seconds");
     }
 }

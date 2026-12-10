@@ -33,6 +33,10 @@
  *                                               -- to (a WebSocket URL: wss:// or https://, ws:// or http://; see
  *                                               -- server.send; optional; a feature's setting: only while the
  *                                               -- feature is on)
+ *     servers = {ai = "ai_url"},                -- More servers, each with a name (letters, digits and _) and the
+ *                                               -- text setting with its address, each its own connection (optional;
+ *                                               -- server.send(text, name), on_server_message(name, ...)). A name
+ *                                               -- is the game's: a second package with the same one doesn't get it
  *     sections = {                              -- How the settings window shows them: a tab each (optional; without
  *                                               -- sections, the features in order, then the package's settings)
  *       {name = "Mini-games", description = "...", -- (description: optional)
@@ -60,7 +64,8 @@
  * API runs on every RMG with that API or a later one. Whenever packages start using something new, the number goes up.
  * (The one exception: API 2 replaced API 1's saved{...}, saved_of, session{...} and session_of with state{...} and
  * state_of.) API 3 runs several packages for a game: modules named after their package, config as each package sees it
- * (its own settings over the others') and config_of(package).
+ * (its own settings over the others') and config_of(package). API 4 adds server.send_screenshot and named servers
+ * (the manifest's servers, server.send's and server.send_screenshot's name, on_server_message).
  * RMG skips a package that needs a later API than its own (and says it needs a newer RMG).
  */
 #ifndef RMG_GAMEMODS_MANIFEST_HPP
@@ -77,7 +82,7 @@
 namespace GameMods
 {
 // The Game Mods API this RMG has (see above)
-constexpr int GAME_MODS_API = 3;
+constexpr int GAME_MODS_API = 4;
 
 struct SettingInfo
 {
@@ -121,6 +126,7 @@ struct Manifest
     std::vector<FeatureInfo> features;
     std::vector<SettingInfo> settings;
     std::string server; // The id of the text setting with the server's address (empty: none)
+    std::map<std::string, std::string> servers; // The named servers: each one's text setting with its address
     std::vector<SectionInfo> sections;
     // (a merged manifest's: each package's name, by its folder, for the packages with something to show)
     std::map<std::string, std::string> packageNames;
@@ -141,6 +147,8 @@ void DefaultConfig(const Manifest& manifest, Game& game);
 // "<folder>/<id>" (QualifiedId; SplitId undoes it). The merged manifest's sections are the packages' tabs, merged by
 // name in run order (a package without sections has a tab of its own, named after it), and its name the packages'.
 std::string QualifiedId(const std::string& folder, const std::string& id);
+// Whether a named server's name is one (the manifest's servers): 1 to 32 letters, digits and _
+bool ValidServerName(const std::string& name);
 // (false if the id isn't qualified)
 bool SplitId(const std::string& qualified, std::string& folder, std::string& id);
 Manifest MergeManifests(const std::vector<std::pair<std::string, Manifest>>& packages);
@@ -180,8 +188,8 @@ Setting CheckedSetting(const SettingInfo& info, const Setting& value);
 // The game's mods from a package: its modules and assets; each package's manifest's defaults with the package's
 // settings over them (by qualified id, those the manifests have, checked), then this computer's own settings (`local`,
 // by qualified id; only those that are each player's own, host = false); and the features that are on (their modules
-// "<folder>.<id>", in run order). One server: a second package whose server is on doesn't talk to its own (an error in
-// the log). False, with why, if a manifest isn't one.
+// "<folder>.<id>", in run order). One (unnamed) server: a second package whose server is on doesn't talk to its own (an
+// error in the log); and a named server is the first package's of that name. False, with why, if a manifest isn't one.
 bool GameOfPackage(const Package& package, const std::map<std::string, Setting>& local, Game& game, std::string& error,
                    std::vector<std::string>* warnings = nullptr);
 } // namespace GameMods

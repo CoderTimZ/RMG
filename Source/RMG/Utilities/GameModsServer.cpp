@@ -11,28 +11,29 @@
 
 #include <RMG-Core/GameMods.hpp>
 
+#include <QBuffer>
+#include <QImage>
+#include <QJsonDocument>
+#include <QJsonObject>
+
 using namespace Utilities;
 
-// (the core calls on the emulation thread: what it asks for is done on the GUI thread)
+// (the core calls on the emulation thread, or the video plugin's: what it asks for is done on the GUI thread)
 static GameModsServer* l_Instance = nullptr;
 
-GameModsServer::GameModsServer(QObject* parent) : QObject(parent)
+GameModsServerConnection::GameModsServerConnection(QObject* parent, const QString& address, int generation)
+    : QObject(parent), generation(generation)
 {
     this->retry.setSingleShot(true);
     this->retry.setInterval(5000);
-    connect(&this->retry, &QTimer::timeout, this, [this]() {
-        if (this->wanted)
-        {
-            this->socket.open(this->url);
-        }
-    });
+    connect(&this->retry, &QTimer::timeout, this, [this]() { this->socket.open(this->url); });
     connect(&this->socket, &QWebSocket::connected, this, [this]() {
         CoreGameModsServerStatus(this->generation, true, {});
     });
     // (a connection that closes or fails is tried again; some failures, like an address it can't use, are only an
     // error, with no change of state)
     auto failed = [this]() {
-        if (this->socket.state() != QAbstractSocket::UnconnectedState || !this->wanted || this->retry.isActive())
+        if (this->socket.state() != QAbstractSocket::UnconnectedState || this->retry.isActive())
         {
             return;
         }
@@ -51,47 +52,12 @@ GameModsServer::GameModsServer(QObject* parent) : QObject(parent)
     connect(&this->socket, qOverload<QAbstractSocket::SocketError>(&QWebSocket::error), this, failed);
 #endif
     connect(&this->socket, &QWebSocket::textMessageReceived, this, [this](const QString& text) {
-        if (this->wanted)
-        {
-            CoreGameModsServerReceived(this->generation, text.toStdString());
-        }
+        CoreGameModsServerReceived(this->generation, text.toStdString());
     });
 
-    l_Instance = this;
-    CoreGameModsServer server;
-    server.connect = [](const std::string& url, int generation) {
-        QString text = QString::fromStdString(url);
-        QMetaObject::invokeMethod(l_Instance, [text, generation]() { l_Instance->connectTo(text, generation); },
-                                  Qt::QueuedConnection);
-    };
-    server.disconnect = []() {
-        QMetaObject::invokeMethod(l_Instance, []() { l_Instance->disconnectFrom(); }, Qt::QueuedConnection);
-    };
-    server.send = [](const std::string& text) {
-        QString message = QString::fromStdString(text);
-        QMetaObject::invokeMethod(l_Instance, [message]() { l_Instance->send(message); }, Qt::QueuedConnection);
-    };
-    CoreSetGameModsServer(server);
-}
-
-GameModsServer::~GameModsServer()
-{
-    CoreSetGameModsServer({});
-    l_Instance = nullptr;
-    this->wanted = false;
-    this->socket.abort();
-}
-
-void GameModsServer::connectTo(const QString& url, int generation)
-{
-    this->wanted = false;
-    this->retry.stop();
-    this->socket.abort();
-    this->wanted     = true;
-    this->generation = generation;
     // (a site's address, as the site shows it: its WebSocket is at the same address, wss:// for https://, ws:// for
     // http://, and wss:// without one)
-    this->url = QUrl(url.contains("://") ? url : "wss://" + url);
+    this->url = QUrl(address.contains("://") ? address : "wss://" + address);
     if (this->url.scheme() == "https")
     {
         this->url.setScheme("wss");
@@ -103,17 +69,124 @@ void GameModsServer::connectTo(const QString& url, int generation)
     this->socket.open(this->url);
 }
 
-void GameModsServer::disconnectFrom(void)
+GameModsServerConnection::~GameModsServerConnection()
 {
-    this->wanted = false;
     this->retry.stop();
+    // (no more of its signals: it's going)
+    this->socket.disconnect(this);
     this->socket.close();
 }
 
-void GameModsServer::send(const QString& text)
+void GameModsServerConnection::send(const QString& text)
 {
-    if (this->wanted && this->socket.state() == QAbstractSocket::ConnectedState)
+    if (this->socket.state() == QAbstractSocket::ConnectedState)
     {
         this->socket.sendTextMessage(text);
     }
+}
+
+GameModsServer::GameModsServer(QObject* parent) : QObject(parent)
+{
+    l_Instance = this;
+    CoreGameModsServer server;
+    server.connect = [](const std::string& url, int generation) {
+        QString text = QString::fromStdString(url);
+        QMetaObject::invokeMethod(l_Instance, [text, generation]() { l_Instance->connectTo(text, generation); },
+                                  Qt::QueuedConnection);
+    };
+    server.disconnect = [](int generation) {
+        QMetaObject::invokeMethod(l_Instance, [generation]() { l_Instance->disconnectFrom(generation); },
+                                  Qt::QueuedConnection);
+    };
+    server.send = [](int generation, const std::string& text) {
+        QString message = QString::fromStdString(text);
+        QMetaObject::invokeMethod(
+            l_Instance,
+            [generation, message]() {
+                if (GameModsServerConnection* c = l_Instance->connection(generation))
+                {
+                    c->send(message);
+                }
+            },
+            Qt::QueuedConnection);
+    };
+    // (on the video plugin's render thread: the frame is copied, and encoded on the GUI thread)
+    server.sendScreenshot = [](int generation, const std::string& text, int maxWidth, int width, int height,
+                               const std::string& rgb) {
+        QString caption = QString::fromStdString(text);
+        QByteArray pixels(rgb.data(), static_cast<qsizetype>(rgb.size()));
+        QMetaObject::invokeMethod(
+            l_Instance,
+            [generation, caption, maxWidth, width, height, pixels]() {
+                if (GameModsServerConnection* c = l_Instance->connection(generation))
+                {
+                    c->sendScreenshot(caption, maxWidth, width, height, pixels);
+                }
+            },
+            Qt::QueuedConnection);
+    };
+    CoreSetGameModsServer(server);
+}
+
+GameModsServer::~GameModsServer()
+{
+    CoreSetGameModsServer({});
+    l_Instance = nullptr;
+    qDeleteAll(this->connections);
+    this->connections.clear();
+}
+
+void GameModsServer::connectTo(const QString& url, int generation)
+{
+    this->disconnectFrom(generation);
+    this->connections.insert(generation, new GameModsServerConnection(this, url, generation));
+}
+
+void GameModsServer::disconnectFrom(int generation)
+{
+    if (GameModsServerConnection* c = this->connections.take(generation))
+    {
+        delete c;
+    }
+}
+
+GameModsServerConnection* GameModsServer::connection(int generation) const
+{
+    return this->connections.value(generation, nullptr);
+}
+
+// one text message: {"screenshot": text, "width": w, "height": h, "png": base64}, the frame turned the right way up
+// (the core reads it from the bottom row up) and made maxWidth wide (the height to match) if that's given
+void GameModsServerConnection::sendScreenshot(const QString& text, int maxWidth, int width, int height, const QByteArray& rgb)
+{
+    if (this->socket.state() != QAbstractSocket::ConnectedState || width <= 0 || height <= 0 ||
+        rgb.size() < static_cast<qsizetype>(width) * height * 3)
+    {
+        return;
+    }
+    const QImage drawn(reinterpret_cast<const uchar*>(rgb.constData()), width, height, width * 3,
+                       QImage::Format_RGB888);
+#if QT_VERSION >= QT_VERSION_CHECK(6, 9, 0)
+    QImage image = drawn.flipped(Qt::Vertical);
+#else // (Qt 6.4, as Ubuntu 24.04 has: flipped came later)
+    QImage image = drawn.mirrored(false, true);
+#endif
+    if (maxWidth > 0 && maxWidth != width)
+    {
+        const int scaledHeight = qMax(1, qRound(static_cast<double>(height) * maxWidth / width));
+        image = image.scaled(maxWidth, scaledHeight, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+    }
+    QByteArray png;
+    QBuffer buffer(&png);
+    buffer.open(QIODevice::WriteOnly);
+    if (!image.save(&buffer, "PNG"))
+    {
+        return;
+    }
+    QJsonObject json;
+    json["screenshot"] = text;
+    json["width"]      = image.width();
+    json["height"]     = image.height();
+    json["png"]        = QString::fromLatin1(png.toBase64());
+    this->socket.sendTextMessage(QString::fromUtf8(QJsonDocument(json).toJson(QJsonDocument::Compact)));
 }

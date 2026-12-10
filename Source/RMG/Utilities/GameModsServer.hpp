@@ -10,6 +10,8 @@
 #ifndef GAMEMODSSERVER_HPP
 #define GAMEMODSSERVER_HPP
 
+#include <QByteArray>
+#include <QMap>
 #include <QObject>
 #include <QString>
 #include <QTimer>
@@ -18,8 +20,27 @@
 
 namespace Utilities
 {
-// The connection to a game's server for its Game Mods (see CoreGameModsServer in RMG-Core's GameMods.hpp): a
-// WebSocket on the GUI thread, opened again 5 seconds after it closes or fails, for as long as the core wants it
+// One connection to a game's server: a WebSocket on the GUI thread, opened again 5 seconds after it closes or fails,
+// until it's closed
+class GameModsServerConnection : public QObject
+{
+  public:
+    GameModsServerConnection(QObject* parent, const QString& url, int generation);
+    ~GameModsServerConnection();
+
+    void send(const QString& text);
+    // a screenshot for the server (see CoreGameModsServer::sendScreenshot): rgb is the frame as the core read it
+    void sendScreenshot(const QString& text, int maxWidth, int width, int height, const QByteArray& rgb);
+
+  private:
+    QWebSocket socket;
+    QTimer retry;
+    QUrl url;
+    int generation;
+};
+
+// The connections to a game's servers for its Game Mods (see CoreGameModsServer in RMG-Core's GameMods.hpp), each by
+// its generation
 class GameModsServer : public QObject
 {
     Q_OBJECT
@@ -29,15 +50,11 @@ class GameModsServer : public QObject
     ~GameModsServer();
 
   private:
-    QWebSocket socket;
-    QTimer retry;
-    QUrl url;
-    int generation = 0;
-    bool wanted = false;
+    QMap<int, GameModsServerConnection*> connections;
 
     void connectTo(const QString& url, int generation);
-    void disconnectFrom(void);
-    void send(const QString& text);
+    void disconnectFrom(int generation);
+    GameModsServerConnection* connection(int generation) const;
 };
 } // namespace Utilities
 

@@ -128,6 +128,7 @@ int g_gs_vi_counter = 0;
 /** static (local) variables **/
 static int   l_CurrentFrame = 0;         // frame counter
 static int   l_TakeScreenshot = 0;       // Tell OSD Rendering callback to take a screenshot just before drawing the OSD
+static m64p_screen_callback l_ScreenCallback = NULL; // (M64CMD_CAPTURE_NEXT_SCREEN) gets the next frame drawn
 static int   l_SpeedFactor = 100;        // percentage of nominal game speed at which emulator is running
 static int   l_FrameAdvance = 0;         // variable to check if we pause on next frame
 static int   l_MainSpeedLimit = 1;       // insert delay during vi_interrupt to keep speed at real-time
@@ -769,6 +770,28 @@ void main_take_next_screenshot(void)
     l_TakeScreenshot = l_CurrentFrame + 1;
 }
 
+void main_capture_next_screen(m64p_screen_callback callback)
+{
+    l_ScreenCallback = callback;
+}
+
+/* reads the frame just drawn and hands it to the M64CMD_CAPTURE_NEXT_SCREEN callback, once */
+static void capture_screen(void)
+{
+    m64p_screen_callback callback = l_ScreenCallback;
+    l_ScreenCallback = NULL;
+    int width = 0, height = 0;
+    gfx.readScreen(NULL, &width, &height, 0);
+    if (width <= 0 || height <= 0)
+        return;
+    unsigned char *pixels = (unsigned char *) malloc((size_t) width * height * 3);
+    if (pixels == NULL)
+        return;
+    gfx.readScreen(pixels, &width, &height, 0);
+    callback(pixels, width, height);
+    free(pixels);
+}
+
 void main_state_set_slot(int slot)
 {
     if (slot < 0 || slot > 9)
@@ -1064,6 +1087,17 @@ static void video_plugin_render_callback(int bScreenRedrawn)
         {
             TakeScreenshot(l_TakeScreenshot - 1);  // current frame number +1 is in l_TakeScreenshot
             l_TakeScreenshot = 0; // reset flag
+        }
+    }
+
+    // the same for a frontend's capture (M64CMD_CAPTURE_NEXT_SCREEN): without the OSD
+    if (l_ScreenCallback != NULL)
+    {
+#ifdef M64P_OSD
+        if (!bOSD || bScreenRedrawn)
+#endif /* M64P_OSD */
+        {
+            capture_screen();
         }
     }
 
