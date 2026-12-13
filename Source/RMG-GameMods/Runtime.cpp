@@ -3939,6 +3939,9 @@ void ServerMessage(const std::string& server, const void* data, uint32_t size)
     }
 }
 
+// The frame's end (the core's frame callback, at the VI): its on_frame functions see the frame that just ran, and the
+// count moves on to the next one, as the core counts. So a hook or an input read during a frame's code, and a server
+// message delivered at its end, see that frame's number, the same as the on_frame at its end
 void Frame(void)
 {
     if (!running())
@@ -3947,7 +3950,6 @@ void Frame(void)
     {
         Entry entry;
         l_CallThisRun = 0;
-        l_Frame++;
         l_TestFrame++;
         if (l_Game.profileFrames != 0 && l_TestFrame % l_Game.profileFrames == 0)
             reportProfile();
@@ -3986,6 +3988,7 @@ void Frame(void)
     {
         stopScripts(e.what());
     }
+    l_Frame++;
 }
 
 void Execute(uint32_t pc)
