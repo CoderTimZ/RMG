@@ -9,6 +9,7 @@
  */
 #include "GameModsServer.hpp"
 
+#include <RMG-Core/Callback.hpp>
 #include <RMG-Core/GameMods.hpp>
 
 #include <QBuffer>
@@ -21,6 +22,9 @@ using namespace Utilities;
 // (the core calls on the emulation thread, or the video plugin's: what it asks for is done on the GUI thread)
 static GameModsServer* l_Instance = nullptr;
 
+// (the most text that waits for a connection: a server away for minutes, at a log's pace; more is dropped)
+static constexpr qsizetype MaxWaiting = 64 * 1024 * 1024;
+
 GameModsServerConnection::GameModsServerConnection(QObject* parent, const QString& address, int generation)
     : QObject(parent), generation(generation)
 {
@@ -28,6 +32,14 @@ GameModsServerConnection::GameModsServerConnection(QObject* parent, const QStrin
     this->retry.setInterval(5000);
     connect(&this->retry, &QTimer::timeout, this, [this]() { this->socket.open(this->url); });
     connect(&this->socket, &QWebSocket::connected, this, [this]() {
+        // (what waited goes first, in order, before anything the scripts send once they hear it's connected)
+        for (const QString& text : this->waiting)
+        {
+            this->socket.sendTextMessage(text);
+        }
+        this->waiting.clear();
+        this->waitingSize = 0;
+        this->overflowed  = false;
         CoreGameModsServerStatus(this->generation, true, {});
     });
     // (a connection that closes or fails is tried again; some failures, like an address it can't use, are only an
@@ -82,7 +94,20 @@ void GameModsServerConnection::send(const QString& text)
     if (this->socket.state() == QAbstractSocket::ConnectedState)
     {
         this->socket.sendTextMessage(text);
+        return;
     }
+    if (this->waitingSize + text.size() > MaxWaiting)
+    {
+        if (!this->overflowed)
+        {
+            this->overflowed = true;
+            CoreAddCallbackMessage(CoreDebugMessageType::Warning,
+                                   "Game Mods: a server has been away too long: what the scripts send it is dropped until it's back");
+        }
+        return;
+    }
+    this->waiting.append(text);
+    this->waitingSize += text.size();
 }
 
 GameModsServer::GameModsServer(QObject* parent) : QObject(parent)

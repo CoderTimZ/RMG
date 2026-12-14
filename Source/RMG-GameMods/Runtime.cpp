@@ -1530,9 +1530,10 @@ int cache_set(lua_State* T)
 
 // server.send(text): sends the game's server a message (text, as JSON or whatever it takes), if the package has a server
 // and its address is set. It's outside the game: in netplay only the speaker sends it, once the frame is final (not
-// again when rollback runs the frame again); the others' calls do nothing. While there's no connection (before it
-// opens, or while it's down), messages are dropped, as in the D plugins: a server that needs the scripts' state sends
-// them something when they connect (the bingo site sends its cards). (Test mode: test.sent() has them.)
+// again when rollback runs the frame again); the others' calls do nothing. While its connection is down (it hasn't
+// opened yet, or the server went away), messages wait, and go in order once it's back: a server can restart while the
+// game plays and lose nothing (RMG keeps up to 64 MB of them). A server that needs the scripts' state still sends them
+// something when they connect (the bingo site sends its cards). (Test mode: test.sent() has them.)
 // server.send(text, name): to the named server instead (a name of the manifests' servers), with its own connection;
 // as with the game's server, nothing is sent while its feature is off or its address is empty.
 //

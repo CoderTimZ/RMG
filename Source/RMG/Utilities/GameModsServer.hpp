@@ -14,6 +14,7 @@
 #include <QMap>
 #include <QObject>
 #include <QString>
+#include <QStringList>
 #include <QTimer>
 #include <QUrl>
 #include <QWebSocket>
@@ -21,7 +22,8 @@
 namespace Utilities
 {
 // One connection to a game's server: a WebSocket on the GUI thread, opened again 5 seconds after it closes or fails,
-// until it's closed
+// until it's closed. What the scripts send while it isn't connected waits, and goes in order once it is: a server can
+// restart while the game plays on, and loses nothing
 class GameModsServerConnection : public QObject
 {
   public:
@@ -35,6 +37,9 @@ class GameModsServerConnection : public QObject
   private:
     QWebSocket socket;
     QTimer retry;
+    QStringList waiting;      // (sent while not connected, oldest first)
+    qsizetype waitingSize = 0; // (their characters)
+    bool overflowed = false;  // (more came than may wait: the rest was dropped, and the log says so once)
     QUrl url;
     int generation;
 };
