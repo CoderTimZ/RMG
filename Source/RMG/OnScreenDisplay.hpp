@@ -13,7 +13,7 @@
 #include <string>
 
 // attempts to initialize the OSD
-bool OnScreenDisplayInit(void);
+bool OnScreenDisplayInit(bool vulkan);
 
 // shuts down the OSD when initialized
 void OnScreenDisplayShutdown(void);

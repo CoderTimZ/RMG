@@ -614,7 +614,7 @@
                     <number>1</number>
                    </property>
                    <property name="text">
-                    <string>The On-Screen Display will only work with OpenGL video plugins</string>
+                    <string>The On-Screen Display works with GLideN64 and Parallel RDP</string>
                    </property>
                    <property name="textFormat">
                     <enum>Qt::TextFormat::PlainText</enum>

@@ -17,6 +17,7 @@
 #include "Settings.hpp"
 #include "Library.hpp"
 #include "Plugins.hpp"
+#include "Osd.hpp"
 #include "Error.hpp"
 
 #include "m64p/PluginApi.hpp"
@@ -531,6 +532,21 @@ CORE_EXPORT bool CorePluginsHasROMConfig(CorePluginType type)
 CORE_EXPORT bool CorePluginsOpenROMConfig(CorePluginType type, void* parent, std::filesystem::path file)
 {
     return open_plugin_config(type, parent, true, file);
+}
+
+CORE_EXPORT bool CorePluginsSetOsdCallback(RmgOsdCallback callback)
+{
+    auto handle = get_plugin(CorePluginType::Gfx).GetHandle();
+    if (!handle)
+        return false;
+
+    auto setCallback = reinterpret_cast<void (*)(RmgOsdCallback)>(
+        CoreGetLibrarySymbol(handle, "SetRmgOsdCallback"));
+    if (!setCallback)
+        return false;
+
+    setCallback(callback);
+    return true;
 }
 
 CORE_EXPORT bool CoreAttachPlugins(void)

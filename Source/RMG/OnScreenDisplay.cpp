@@ -10,6 +10,10 @@
 #include "OnScreenDisplay.hpp"
 
 #include <RMG-Core/Settings.hpp>
+#include <RMG-Core/Osd.hpp>
+#include <QPainter>
+#include <algorithm>
+#include <mutex>
 
 #include <backends/imgui_impl_opengl3.h>
 #include <imgui.h>
@@ -22,6 +26,11 @@
 static bool l_Initialized     = false;
 static bool l_Enabled         = false;
 static bool l_RenderingPaused = false;
+static bool l_Vulkan = false;
+static std::mutex l_Mutex;
+static QImage l_Overlay;
+static bool l_Dirty = true;
+static QSize l_SurfaceSize;
 
 static std::chrono::time_point<std::chrono::high_resolution_clock> l_MessageTime;
 static std::string l_Message;
@@ -42,11 +51,67 @@ static int         l_MessageDuration = 3;
 // Exported Functions
 //
 
-bool OnScreenDisplayInit(void)
+static bool message_visible()
 {
+    return l_Initialized && l_Enabled && !l_RenderingPaused && !l_Message.empty() &&
+        std::chrono::high_resolution_clock::now() - l_MessageTime < std::chrono::seconds(l_MessageDuration);
+}
+
+static void get_overlay(unsigned width, unsigned height, RmgOsdImage* image)
+{
+    std::lock_guard lock(l_Mutex);
+    *image = {};
+    if (!message_visible() || !width || !height)
+        return;
+
+    // Only the render thread modifies the image, so the plugin can upload
+    // its pixels after releasing the message lock.
+    const QSize size(width, height);
+    if (l_Dirty || l_SurfaceSize != size)
+    {
+        QFont font;
+        font.setPixelSize(13);
+        const QString text = QString::fromStdString(l_Message);
+        const int flags = Qt::AlignLeft | Qt::AlignTop | Qt::TextWrapAnywhere;
+        const QSize bounds = QFontMetrics(font).boundingRect(
+            QRect(0, 0, std::max(1, int(width) - 16), height), flags, text).size();
+        l_Overlay = QImage((bounds + QSize(16, 16)).boundedTo(size), QImage::Format_RGBA8888_Premultiplied);
+        if (l_Overlay.isNull())
+            return;
+        l_Overlay.fill(QColor::fromRgbF(l_BackgroundRed, l_BackgroundGreen, l_BackgroundBlue, l_BackgroundAlpha));
+        QPainter painter(&l_Overlay);
+        painter.setFont(font);
+        painter.setPen(QColor::fromRgbF(l_TextRed, l_TextGreen, l_TextBlue, l_TextAlpha));
+        painter.drawText(l_Overlay.rect().adjusted(8, 8, -8, -8), flags, text);
+        l_SurfaceSize = size;
+        l_Dirty = false;
+    }
+
+    const int maxX = size.width() - l_Overlay.width();
+    const int maxY = size.height() - l_Overlay.height();
+    const bool right = l_MessagePosition == 2 || l_MessagePosition == 3;
+    const bool bottom = l_MessagePosition == 0 || l_MessagePosition == 3;
+    image->pixels = l_Overlay.constBits();
+    image->key = l_Overlay.cacheKey();
+    image->width = l_Overlay.width();
+    image->height = l_Overlay.height();
+    image->x = std::clamp(int(right ? maxX - l_MessagePaddingX : l_MessagePaddingX), 0, maxX);
+    image->y = std::clamp(int(bottom ? maxY - l_MessagePaddingY : l_MessagePaddingY), 0, maxY);
+}
+
+bool OnScreenDisplayInit(bool vulkan)
+{
+    std::lock_guard lock(l_Mutex);
     if (l_Initialized)
     {
         return false;
+    }
+
+    l_Vulkan = vulkan;
+    if (vulkan)
+    {
+        l_Initialized = CorePluginsSetOsdCallback(get_overlay);
+        return l_Initialized;
     }
 
     IMGUI_CHECKVERSION();
@@ -64,13 +129,22 @@ bool OnScreenDisplayInit(void)
 
 void OnScreenDisplayShutdown(void)
 {
+    std::lock_guard lock(l_Mutex);
     if (!l_Initialized)
     {
         return;
     }
 
-    ImGui_ImplOpenGL3_Shutdown();
-    ImGui::DestroyContext();
+    if (l_Vulkan)
+    {
+        CorePluginsSetOsdCallback(nullptr);
+        l_Overlay = {};
+    }
+    else
+    {
+        ImGui_ImplOpenGL3_Shutdown();
+        ImGui::DestroyContext();
+    }
 
     l_Message         = "";
     l_Initialized     = false;
@@ -79,6 +153,8 @@ void OnScreenDisplayShutdown(void)
 
 void OnScreenDisplayLoadSettings(void)
 {
+    std::lock_guard lock(l_Mutex);
+    l_Dirty = true;
     l_Enabled         = CoreSettingsGetBoolValue(SettingsID::GUI_OnScreenDisplayEnabled);
     l_MessagePosition = CoreSettingsGetIntValue(SettingsID::GUI_OnScreenDisplayLocation);
     l_MessagePaddingX = CoreSettingsGetIntValue(SettingsID::GUI_OnScreenDisplayPaddingX);
@@ -105,7 +181,7 @@ void OnScreenDisplayLoadSettings(void)
 
 bool OnScreenDisplaySetDisplaySize(int width, int height)
 {
-    if (!l_Initialized)
+    if (!l_Initialized || l_Vulkan)
     {
         return false;
     }
@@ -118,25 +194,21 @@ bool OnScreenDisplaySetDisplaySize(int width, int height)
 
 void OnScreenDisplaySetMessage(std::string message)
 {
+    std::lock_guard lock(l_Mutex);
     if (!l_Initialized)
     {
         return;
     }
 
-    l_Message     = message;
+    l_Dirty |= l_Message != message;
+    l_Message     = std::move(message);
     l_MessageTime = std::chrono::high_resolution_clock::now();
 }
 
 void OnScreenDisplayRender(void)
 {
-    if (!l_Initialized || !l_Enabled || l_RenderingPaused || l_Message.empty())
-    {
-        return;
-    }
-
-    const auto currentTime  = std::chrono::high_resolution_clock::now();
-    const int secondsPassed = std::chrono::duration_cast<std::chrono::seconds>(currentTime - l_MessageTime).count();
-    if (secondsPassed >= l_MessageDuration)
+    std::lock_guard lock(l_Mutex);
+    if (l_Vulkan || !message_visible())
     {
         return;
     }
@@ -183,10 +255,12 @@ void OnScreenDisplayRender(void)
 
 void OnScreenDisplayPause(void)
 {
+    std::lock_guard lock(l_Mutex);
     l_RenderingPaused = true;
 }
 
 void OnScreenDisplayResume(void)
 {
+    std::lock_guard lock(l_Mutex);
     l_RenderingPaused = false;
 }

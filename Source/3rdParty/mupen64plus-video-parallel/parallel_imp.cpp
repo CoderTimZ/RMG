@@ -9,6 +9,16 @@
 #include "rdp_device.hpp"
 #include "wsi.hpp"
 #include "wsi_platform.hpp"
+#include "../../RMG-Core/Osd.hpp"
+
+static RmgOsdCallback osd_callback;
+static Vulkan::ImageHandle osd_texture;
+static uint64_t osd_key;
+
+extern "C" EXPORT void CALL SetRmgOsdCallback(RmgOsdCallback callback)
+{
+	osd_callback = callback;
+}
 
 static int cmd_cur;
 static int cmd_ptr;
@@ -523,6 +533,19 @@ static void render_frame(Vulkan::Device &device)
 	auto cmd = device.request_command_buffer();
 	{
 		auto rp = device.get_swapchain_render_pass(Vulkan::SwapchainRenderPass::ColorOnly);
+		RmgOsdImage osd = {};
+		if (osd_callback)
+		{
+			auto *surface = rp.color_attachments[0];
+			osd_callback(surface->get_view_width(), surface->get_view_height(), &osd);
+			if (osd.pixels && (!osd_texture || osd.key != osd_key))
+			{
+				auto info = Vulkan::ImageCreateInfo::immutable_2d_image(osd.width, osd.height, VK_FORMAT_R8G8B8A8_UNORM);
+				Vulkan::ImageInitialData data = { osd.pixels, 0, 0 };
+				osd_texture = device.create_image(info, &data);
+				osd_key = osd.key;
+			}
+		}
 		cmd->begin_render_pass(rp);
 		if (image.get() != NULL)
 		{
@@ -565,6 +588,20 @@ static void render_frame(Vulkan::Device &device)
 
 			// The vertices are constants in the shader.
 			// Draws fullscreen quad using oversized triangle.
+			cmd->draw(3);
+		}
+		if (osd.pixels && osd_texture)
+		{
+			// Reuse the scanout shader, positioning the overlay in surface pixels.
+			cmd->set_program(program);
+			cmd->set_opaque_state();
+			cmd->set_depth_test(false, false);
+			cmd->set_cull_mode(VK_CULL_MODE_NONE);
+			cmd->set_blend_enable(true);
+			cmd->set_blend_factors(VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA);
+			cmd->set_blend_op(VK_BLEND_OP_ADD);
+			cmd->set_texture(0, 0, osd_texture->get_view(), Vulkan::StockSampler::NearestClamp);
+			cmd->set_viewport({ float(osd.x), float(osd.y), float(osd.width), float(osd.height), 0.f, 1.f });
 			cmd->draw(3);
 		}
 		cmd->end_render_pass();
@@ -999,6 +1036,7 @@ void vk_destroy()
 	if (wsi)
 		wsi->end_frame();
 
+	osd_texture.reset();
 	processor.reset();
 	wsi.reset();
 	wsi_platform.reset();

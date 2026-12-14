@@ -164,7 +164,7 @@ static m64p_error VidExt_SetMode(int Width, int Height, int BitsPerPixel, int Sc
         if (l_SurfaceFormat.majorVersion() == 3 &&
             !l_OsdInitialized)
         {
-            if (!OnScreenDisplayInit())
+            if (!OnScreenDisplayInit(false))
             {
                 CoreAddCallbackMessage(CoreDebugMessageType::Error, "Failed to initialize OSD");
                 return M64ERR_SYSTEM_FAIL;
@@ -173,6 +173,12 @@ static m64p_error VidExt_SetMode(int Width, int Height, int BitsPerPixel, int Sc
             OnScreenDisplayLoadSettings();
             l_OsdInitialized = true;
         }
+    }
+
+    if (l_RenderMode == M64P_RENDER_VULKAN && !l_OsdInitialized && OnScreenDisplayInit(true))
+    {
+        OnScreenDisplayLoadSettings();
+        l_OsdInitialized = true;
     }
 
     switch (ScreenMode)
