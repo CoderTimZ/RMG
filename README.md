@@ -11,7 +11,7 @@ Builds of this fork are on [GitHub Releases](https://github.com/CoderTimZ/RMG/re
 * **Windows:** the installer or the portable zip
 * **Linux:** the AppImage
 
-Every push to `master` makes a release named `r<number>`. Release builds check this fork's releases for updates at startup, and can be checked by hand with Help > **Check for RMG Updates**.
+A release, `r<number>`, is made by hand: **Run workflow** on the Actions tab, on `master` (pushes don't build anything). Release builds check this fork's releases for updates at startup, and can be checked by hand with Help > **Check for RMG Updates**.
 
 ## What's Different From Upstream
 
@@ -128,3 +128,19 @@ Options that differ from upstream, passed to CMake as `-D<OPTION>=ON` or `OFF`:
 | `GAME_MODS_TESTS` | `OFF` | The Game Mods' unit tests (`RMG-GameMods-Tests`) |
 
 Without `RMG_RELEASE_VERSION` set, the version shown is the commit hash. Netplay requires every player to have the same version.
+
+#### Building Every Way
+
+GitHub only builds what a release has (Windows and Linux x86_64, Release, with the optional features on). `Source/Script/BuildAll.ps1` builds the rest on a Windows computer: Windows (MSYS2) and Linux (WSL), each with the optional features (`VRU`, `USE_ANGRYLION`, `UPDATER`, `NETPLAY`, and on Linux `APPIMAGE_UPDATER`) on and off, in Release and Debug, and runs the Game Mods unit tests in each (with the [N64-Game-Mods](https://github.com/CoderTimZ/N64-Game-Mods) checkout next to RMG's, if there is one). Once, in WSL (Debian 13 or Ubuntu 24.04), install what the Linux builds need:
+
+```bash
+./Source/Script/SetupWSL.sh
+```
+
+Then, in PowerShell:
+
+```powershell
+powershell -File Source\Script\BuildAll.ps1
+```
+
+It prints a table of the builds (built or not, and the unit tests' results) and exits with 1 if one fails. `-Platform Windows` or `Linux`, `-Configuration Release` and `-Features ON` build fewer; `-Clean` starts the builds over. The Windows builds are in `Build/All`, the Linux ones in WSL's `~/rmg-all` (the sources are copied there first, since building from `/mnt/c` is slow), and the logs in `Build/All/logs`.
