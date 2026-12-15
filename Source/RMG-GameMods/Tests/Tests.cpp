@@ -562,6 +562,12 @@ void fakeServerSend(const std::string& server, const char* text, uint32_t size)
 void fakeInvalidateCode(uint32_t addr, uint32_t size) { g_Invalidated.push_back({addr, size}); }
 // (test mode's)
 std::vector<std::string> g_TestLog;
+std::string g_RestartNames, g_RestartConfig;
+void fakeRestart(const char* names, const char* config)
+{
+    g_RestartNames = names;
+    g_RestartConfig = config;
+}
 std::string g_LoadPath, g_SavePath;
 int g_Screenshots = 0, g_Stops = 0;
 bool g_SpeedLimiter = true;
@@ -569,7 +575,10 @@ bool fakeLoadStateFile(const char* path) { g_LoadPath = path; return true; }
 bool fakeExists(const char*) { return true; } // (every state file is there)
 bool fakeSaveStateFile(const char* path) { g_SavePath = path; return true; }
 void fakeScreenshot() { ++g_Screenshots; }
-std::string fakeNewestScreenshot() { return "shot.png"; }
+std::string fakeNewestScreenshot()
+{
+    return g_Screenshots == 0 ? "" : "shot" + std::to_string(g_Screenshots) + ".png";
+}
 void fakeSpeedLimiter(bool on) { g_SpeedLimiter = on; }
 void fakeStop() { ++g_Stops; }
 void fakeTestLog(const char* line) { g_TestLog.push_back(line); }
@@ -667,6 +676,7 @@ void startGameWith(const Game& game, bool clearMessages = true)
     emulator.test.newestScreenshot = fakeNewestScreenshot;
     emulator.test.speedLimiter = fakeSpeedLimiter;
     emulator.test.stop = fakeStop;
+    emulator.test.restart = fakeRestart;
     emulator.test.log = fakeTestLog;
     emulator.test.exists = fakeExists;
     emulator.gpr = g_Gpr;
@@ -1093,6 +1103,7 @@ function M.helper(x)
   return call_game(0x80006000, {x}) + 1
 end
 function M.long()
+  mem.set_u32(R + 36, emu.frame())
   call_game(0x80003100, {})
   mem.set_u32(R + 16, 1)
 end
@@ -1106,6 +1117,7 @@ function M.handler(result)
   mem.set_u32(R + 20, result + call_game(0x80005000, {9}))
 end
 function M.frame()
+  mem.set_u32(R + 40, emu.frame())
   if mem.u32(R + 24) == 1 then call_game(0x80005000, {}) end
 end
 return M
@@ -1878,6 +1890,8 @@ void testHostWaits()
     returnFrom(0x80008000, 100);
     CHECK_EQ(g_JumpedTo, 0x80005000u);
     CHECK(!StateReady());
+    Frame(); // the handler can still resume during the next frame
+    CHECK(!StateReady());
     returnFrom(0x80008000, 5);
     CHECK_EQ(ram32(R + 20), 105u);
     CHECK(StateReady());
@@ -1885,9 +1899,11 @@ void testHostWaits()
     // a wait into the next frame is fine; one that lasts longer is an error, and it's dropped
     execute(0x80003000);
     Frame();
+    CHECK_EQ(ram32(R + 40), ram32(R + 36)); // on_frame sees the same frame as the hook
     CHECK(!StateReady());
     CHECK(messagesWith("E:").empty());
     Frame();
+    CHECK_EQ(ram32(R + 40), ram32(R + 36) + 1);
     CHECK(StateReady());
     CHECK(contains(messagesWith("E:"), "more than a frame"));
     returnFrom(0x80003000, 0); // (the call returns to nothing)
@@ -2913,8 +2929,11 @@ M.tests = {
     t.check(test.vars().got == "hi", "the message")
     t.screenshot("done")
   end},
-  {name = "second", run = function() t.fail("on purpose") end},
-  {name = "third", run = function() t.wait(100) end, timeout = 10},
+  {name = "second", config = {example = true}, run = function()
+    t.check(test.frame() == 1 and not test.vars().first, "expected a fresh driver")
+    t.fail("on purpose")
+  end},
+  {name = "third", run = function() t.wait(100) end, frames = 10},
   {name = "skipped", run = function() end},
 }
 function M.setup() on_message(M.got) end
@@ -2939,7 +2958,9 @@ void testTestMode()
     game.test = true;
     game.testModules = {"t_tests"};
     game.features = {"t_tests"};
-    game.testNames = "first,second,third";
+    game.testNames = "fi*,second,third"; // exercise queue expansion and skip the unselected test
+    g_RestartNames.clear();
+    g_RestartConfig.clear();
     g_TestLog.clear();
     g_LoadPath.clear();
     g_Screenshots = g_Stops = 0;
@@ -2966,17 +2987,36 @@ void testTestMode()
     CHECK_EQ(buttons, 0x0080u | (5u << 16) | (0xFBu << 24));
     buttons = 0x10;
     Input(2, &buttons);
-    CHECK_EQ(buttons, 0x10u);
+    CHECK_EQ(buttons, 0u); // test mode suppresses physical input even on unheld ports
     Frame(); // (4: it asks for a state)
     CHECK_EQ(g_LoadPath, std::string("x.st"));
     StateLoad(saved.data(), static_cast<uint32_t>(saved.size()));
     CHECK(hookOn(M64HOOK_EXECUTE, 0x80001000));
     execute(0x80001000);
-    for (int i = 0; i < 130 && g_Stops == 0; ++i)
-        Frame();
     buttons = 0x10;
     Input(1, &buttons);
-    CHECK_EQ(buttons, 0x10u); // (released)
+    CHECK_EQ(buttons, 0u); // released, before any restart
+
+    // Like RMG-Core, restart the scripts after Frame returns, keeping the emulator running.
+    int restarts = 0;
+    for (int i = 0; i < 130 && g_Stops == 0; ++i)
+    {
+        Frame();
+        if (g_RestartNames.empty())
+            continue;
+        CHECK(!hookOn(M64HOOK_EXECUTE, 0x80001000)); // test.clear ran before the restart
+        CHECK(!hookOn(M64HOOK_READ, 0x80003000));
+        game.testNames = g_RestartNames;
+        game.testConfig = g_RestartConfig;
+        g_RestartNames.clear();
+        g_RestartConfig.clear();
+        CHECK_EQ(game.testNames, std::string(restarts == 0 ? "second,third" : "third"));
+        CHECK_EQ(game.testConfig, std::string(restarts == 0 ? "example=true" : ""));
+        ++restarts;
+        Restart(game);
+        CHECK(Running());
+    }
+    CHECK_EQ(restarts, 2);
     CHECK(!hookOn(M64HOOK_EXECUTE, 0x80001000)); // (the tests' hooks are gone after them)
     CHECK_EQ(g_Stops, 1);
     auto logged = [](const std::string& part) {
@@ -2985,14 +3025,18 @@ void testTestMode()
                 return line;
         return std::string();
     };
-    CHECK(!logged("Tests: first, second, third").empty());
+    CHECK(!logged("QUEUE first,second,third").empty());
     CHECK(!logged("START first").empty());
     CHECK(!logged("PASS first").empty());
-    CHECK(!logged("SCREENSHOT done: shot.png").empty());
+    CHECK(!logged("SCREENSHOT done: shot1.png").empty());
     CHECK(contains(logged("FAIL second"), "on purpose"));
-    CHECK(contains(logged("FAIL third"), "timed out"));
+    CHECK(contains(logged("FAIL third"), "ran out of game time (11 frames)"));
+    CHECK(!logged("SCREENSHOT at the failure: shot2.png").empty());
+    CHECK(!logged("SCREENSHOT at the failure: shot3.png").empty());
     CHECK(logged("skipped").empty());
-    CHECK(!logged("DONE 1 passed, 2 failed").empty());
+    CHECK(logged("ABORT").empty());
+    CHECK_EQ(g_TestLog.size(), 11u); // QUEUE, three START/result/screenshot groups, DONE
+    CHECK(!g_TestLog.empty() && g_TestLog.back() == "DONE");
     CHECK(g_Screenshots == 3); // (one asked for, one for each failure)
     if (g_Failures)
     {

@@ -962,7 +962,7 @@ int api_state_of(lua_State* T)
 int api_config_of(lua_State* T)
 {
     const char* package = luaL_checkstring(T, 1);
-    if (package[0] == ' ')
+    if (package[0] == '\0')
     {
         lua_pushnil(T);
         return 1;
@@ -3966,7 +3966,8 @@ void Frame(void)
         // a hook that has waited for more than a frame keeps save states off: an error (it needs start_call or a
         // hook of its own), and its wait is dropped
         dropWaits([](const Thread& t) {
-            if (t.since + 2 > l_Frame)
+            // This is still the frame that just ran. Allow a return during the next frame, up to its end.
+            if (t.since == l_Frame)
                 return false;
             message(M64MSG_ERROR, format("Game Mods: %s %s waited for %s for more than a frame, which keeps save "
                                          "states off: it's stopped (a wait for frames needs start_call or a hook)",
