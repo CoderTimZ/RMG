@@ -17,7 +17,11 @@
 #include <cstring>
 #include <unordered_set>
 
+#include <string_view>
+
 #include "lua.h"
+#include "lstate.h"
+#include "ltable.h"
 
 namespace Serializer
 {
@@ -32,16 +36,6 @@ enum Tag : uint8_t
     T_FLOAT = 4,
     T_STRING = 5,
     T_TABLE = 6,
-};
-
-// A table's key, for sorting
-struct Key
-{
-    int type; // LUA_TNUMBER or LUA_TSTRING
-    bool isInteger;
-    lua_Integer i;
-    double f;
-    std::string s;
 };
 
 // Whether an integer is less than a float (which is no NaN), exactly
@@ -63,28 +57,39 @@ bool floatLess(double f, lua_Integer i)
     return static_cast<lua_Integer>(std::floor(f)) < i;
 }
 
-bool keyLess(const Key& a, const Key& b)
+// Walk the bundled Lua 5.4 tables directly. There are no Lua calls or GC
+// steps during the walk. All pointers are rooted by the original stack
+// value, and none survive the call. In particular, a save during rollback
+// must see edits at any depth, including keys added to a sparse array.
+struct Field
 {
-    if (a.type != b.type)
-        return a.type == LUA_TNUMBER;
-    if (a.type == LUA_TSTRING)
-        return a.s < b.s; // (byte order: std::string compares as unsigned char)
-    if (a.isInteger && b.isInteger)
-        return a.i < b.i;
-    if (!a.isInteger && !b.isInteger)
-        return a.f < b.f;
-    return a.isInteger ? integerLess(a.i, b.f) : floatLess(a.f, b.i);
+    TValue key;
+    const TValue* value;
+};
+
+bool fieldLess(const Field& a, const Field& b)
+{
+    const TValue* x = &a.key;
+    const TValue* y = &b.key;
+    if (ttype(x) != ttype(y))
+        return ttisnumber(x);
+    if (ttisstring(x))
+        return std::string_view(getstr(tsvalue(x)), tsslen(tsvalue(x))) <
+               std::string_view(getstr(tsvalue(y)), tsslen(tsvalue(y)));
+    if (ttisinteger(x))
+        return ttisinteger(y) ? ivalue(x) < ivalue(y) : integerLess(ivalue(x), fltvalue(y));
+    return ttisinteger(y) ? floatLess(fltvalue(x), ivalue(y)) : fltvalue(x) < fltvalue(y);
 }
 
-std::string describeKey(const Key& k)
+std::string describeKey(const TValue* k)
 {
-    if (k.type == LUA_TSTRING)
-        return "." + k.s;
+    if (ttisstring(k))
+        return "." + std::string(getstr(tsvalue(k)), tsslen(tsvalue(k)));
     char buffer[64];
-    if (k.isInteger)
-        std::snprintf(buffer, sizeof(buffer), "[%lld]", static_cast<long long>(k.i));
+    if (ttisinteger(k))
+        std::snprintf(buffer, sizeof(buffer), "[%lld]", static_cast<long long>(ivalue(k)));
     else
-        std::snprintf(buffer, sizeof(buffer), "[%.17g]", k.f);
+        std::snprintf(buffer, sizeof(buffer), "[%.17g]", fltvalue(k));
     return buffer;
 }
 
@@ -93,142 +98,204 @@ class Writer
   public:
     Writer(lua_State* L, std::vector<uint8_t>& out) : L(L), out(out) {}
 
-    bool value(int index, const std::string& path, int depth, std::string& error)
+    bool value(const TValue* v, int depth, std::string& error)
     {
-        index = lua_absindex(L, index);
-        switch (lua_type(L, index))
+        switch (ttypetag(v))
         {
-        case LUA_TNIL:
-            out.push_back(T_NIL);
-            return true;
-        case LUA_TBOOLEAN:
-            out.push_back(lua_toboolean(L, index) ? T_TRUE : T_FALSE);
-            return true;
-        case LUA_TNUMBER:
-            if (lua_isinteger(L, index))
-            {
-                lua_Integer i = lua_tointeger(L, index);
-                out.push_back(T_INTEGER);
-                uint64_t u = static_cast<uint64_t>(i);
-                PutLength(out, (u << 1) ^ (i < 0 ? ~uint64_t(0) : 0));
-            }
-            else
-            {
-                double f = lua_tonumber(L, index);
-                uint64_t bits;
-                std::memcpy(&bits, &f, sizeof(bits));
-                out.push_back(T_FLOAT);
-                PutU64(out, bits);
-            }
-            return true;
-        case LUA_TSTRING:
+        case LUA_VNIL: out.push_back(T_NIL); break;
+        case LUA_VFALSE: out.push_back(T_FALSE); break;
+        case LUA_VTRUE: out.push_back(T_TRUE); break;
+        case LUA_VNUMINT: integer(ivalue(v)); break;
+        case LUA_VNUMFLT:
         {
-            size_t length = 0;
-            const char* s = lua_tolstring(L, index, &length);
-            out.push_back(T_STRING);
-            PutLength(out, length);
-            out.insert(out.end(), s, s + length);
-            return true;
+            double f = fltvalue(v);
+            uint64_t bits;
+            std::memcpy(&bits, &f, sizeof(bits));
+            out.push_back(T_FLOAT);
+            PutU64(out, bits);
+            break;
         }
-        case LUA_TTABLE:
-            return table(index, path, depth, error);
+        case LUA_VSHRSTR:
+        case LUA_VLNGSTR:
+        {
+            const TString* s = tsvalue(v);
+            out.push_back(T_STRING);
+            PutLength(out, tsslen(s));
+            out.insert(out.end(), getstr(s), getstr(s) + tsslen(s));
+            break;
+        }
+        case LUA_VTABLE:
+            return table(hvalue(v), depth, error);
         default:
-            error = path + " is a " + lua_typename(L, lua_type(L, index)) +
+            error = std::string(" is a ") + lua_typename(L, ttype(v)) +
                     ", which can't be kept (only numbers, strings, booleans and tables of them)";
             return false;
         }
+        return true;
     }
 
   private:
-    bool table(int index, const std::string& path, int depth, std::string& error)
+    void integer(lua_Integer i)
+    {
+        uint64_t u = static_cast<uint64_t>(i);
+        out.push_back(T_INTEGER);
+        PutLength(out, (u << 1) ^ (i < 0 ? ~uint64_t(0) : 0));
+    }
+
+    bool table(const Table* t, int depth, std::string& error)
     {
         if (depth >= MaxDepth)
         {
-            error = path + " is nested more than " + std::to_string(MaxDepth) + " tables deep";
+            error = " is nested more than " + std::to_string(MaxDepth) + " tables deep";
             return false;
         }
-        if (!lua_checkstack(L, 6))
+        if (t->metatable)
         {
-            error = "no room on Lua's stack for " + path;
+            error = " is a table with a metatable (like a view of the game's memory), which can't be kept";
             return false;
         }
-        if (lua_getmetatable(L, index))
+        if (!seen.insert(t).second)
         {
-            lua_pop(L, 1);
-            error = path + " is a table with a metatable (like a view of the game's memory), which can't be kept";
+            error = " is a table that's in it twice (it would come back as two tables)";
             return false;
         }
-        if (!seen.insert(lua_topointer(L, index)).second)
+        // The array is already in order. Merge it with the sorted hash part
+        // (which can also have negative, fractional and sparse numeric keys).
+        size_t first = fields.size();
+        for (int i = 0; i < allocsizenode(t); ++i)
         {
-            error = path + " is a table that's in it twice (it would come back as two tables)";
-            return false;
-        }
-
-        std::vector<Key> keys;
-        lua_pushnil(L);
-        while (lua_next(L, index) != 0)
-        {
-            lua_pop(L, 1);
-            Key k{lua_type(L, -1), false, 0, 0, std::string()};
-            if (k.type == LUA_TNUMBER)
+            const Node* node = gnode(t, i);
+            if (isempty(gval(node)))
+                continue;
+            Field field;
+            getnodekey(L, &field.key, node);
+            if (!ttisnumber(&field.key) && !ttisstring(&field.key))
             {
-                k.isInteger = lua_isinteger(L, -1);
-                if (k.isInteger)
-                    k.i = lua_tointeger(L, -1);
-                else
-                    k.f = lua_tonumber(L, -1);
-            }
-            else if (k.type == LUA_TSTRING)
-            {
-                size_t length = 0;
-                const char* s = lua_tolstring(L, -1, &length);
-                k.s.assign(s, length);
-            }
-            else
-            {
-                lua_pop(L, 1);
-                error = path + " has a key that's a " + lua_typename(L, k.type) + " (keys can only be numbers or strings)";
+                error = std::string(" has a key that's a ") + lua_typename(L, ttype(&field.key)) +
+                        " (keys can only be numbers or strings)";
                 return false;
             }
-            keys.push_back(std::move(k));
+            field.value = gval(node);
+            fields.push_back(field);
         }
-        std::sort(keys.begin(), keys.end(), keyLess);
-
+        size_t end = fields.size();
+        std::sort(fields.begin() + first, fields.end(), fieldLess);
+        unsigned n = luaH_realasize(t);
+        size_t count = end - first;
+        for (unsigned i = 0; i < n; ++i)
+            count += !isempty(&t->array[i]);
         out.push_back(T_TABLE);
-        PutLength(out, keys.size());
-        for (const Key& k : keys)
+        PutLength(out, count);
+
+        unsigned i = 0;
+        size_t j = first;
+        while (i < n || j < end)
         {
-            if (k.type == LUA_TSTRING)
+            // Copy the descriptor before descending: a child may grow fields.
+            if (i < n && isempty(&t->array[i]))
             {
-                lua_pushlstring(L, k.s.data(), k.s.size());
+                ++i;
+                continue;
             }
-            else if (k.isInteger)
+            Field item;
+            if (i < n)
             {
-                lua_pushinteger(L, k.i);
+                setivalue(&item.key, i + 1);
+                item.value = &t->array[i];
             }
+            if (i == n || (j < end && fieldLess(fields[j], item)))
+                item = fields[j++];
             else
+                ++i;
+            if (!value(&item.key, depth + 1, error) || !value(item.value, depth + 1, error))
             {
-                lua_pushnumber(L, k.f);
-            }
-            int key = lua_gettop(L);
-            bool ok = value(key, path, depth + 1, error);
-            if (ok)
-            {
-                lua_pushvalue(L, key);
-                lua_rawget(L, index);
-                ok = value(-1, path + describeKey(k), depth + 1, error);
-                lua_pop(L, 1);
-            }
-            lua_pop(L, 1);
-            if (!ok)
+                error = describeKey(&item.key) + error;
                 return false;
+            }
         }
+        fields.resize(first);
         return true;
     }
 
     lua_State* L;
     std::vector<uint8_t>& out;
-    std::unordered_set<const void*> seen; // (only to find a table that's there twice: it decides nothing in the bytes)
+    std::vector<Field> fields;
+    std::unordered_set<const Table*> seen;
+};
+// A hit avoids sorting and encoding the same tree on consecutive VIs.
+// The comparison is exact. Walk *live* objects from the stack, never
+// dereference a pointer from the previous write. A changed layout simply
+// misses. Compare string contents too, since Lua can recycle addresses.
+// Only a successfully serialized tree can be cached, so a matching layout
+// cannot acquire cycles, aliases or an invalid key. No Lua calls during
+// the walk. Limit scratch space for unusually large or sparse states.
+class Comparison
+{
+  public:
+    explicit Comparison(std::vector<uint8_t>& bytes, bool saving) : bytes(bytes), saving(saving) {}
+
+    bool table(const Table* t)
+    {
+        if (t->metatable)
+            return false;
+        unsigned n = luaH_realasize(t);
+        int m = allocsizenode(t);
+        if (!region(&t, sizeof(t)) || !region(&n, sizeof(n)) || !region(&m, sizeof(m)) ||
+            !region(t->array, sizeof(TValue) * n) || !region(t->node, sizeof(Node) * m))
+            return false;
+        for (unsigned i = 0; i < n; ++i)
+            if (!child(&t->array[i]))
+                return false;
+        for (int i = 0; i < m; ++i)
+        {
+            const Node* node = gnode(t, i);
+            if (isempty(gval(node)))
+                continue;
+            if (keyiscollectable(node) && !string(keystrval(node)))
+                return false;
+            if (!child(gval(node)))
+                return false;
+        }
+        return true;
+    }
+
+  private:
+    bool child(const TValue* v)
+    {
+        if (ttistable(v))
+            return table(hvalue(v));
+        return !ttisstring(v) || string(tsvalue(v));
+    }
+
+    bool string(const TString* s)
+    {
+        size_t len = tsslen(s);
+        return region(&len, sizeof(len)) && region(getstr(s), len);
+    }
+
+    bool region(const void* data, size_t size)
+    {
+        if (size == 0)
+            return true;
+        if (saving)
+        {
+            if (size > (1u << 20) - bytes.size())
+                return false;
+            auto* start = static_cast<const uint8_t*>(data);
+            bytes.insert(bytes.end(), start, start + size);
+        }
+        else
+        {
+            if (size > bytes.size() - pos || std::memcmp(bytes.data() + pos, data, size))
+                return false;
+            pos += size;
+        }
+        return true;
+    }
+
+    std::vector<uint8_t>& bytes;
+    bool saving;
+    size_t pos = 0;
 };
 
 bool readValue(lua_State* L, Reader& r, int depth, bool isKey, std::string& error)
@@ -418,10 +485,34 @@ bool Reader::Value(lua_State* L, std::string& error)
 bool Write(lua_State* L, int index, std::vector<uint8_t>& out, std::string& error, const char* name)
 {
     Writer w(L, out);
-    int top = lua_gettop(L);
-    bool ok = w.value(index, name, 0, error);
-    lua_settop(L, top);
+    lua_pushvalue(L, index);
+    bool ok = w.value(s2v(L->top.p - 1), 0, error);
+    lua_pop(L, 1);
+    if (!ok)
+        error = name + error;
     return ok;
+}
+
+bool Cache::Append(lua_State* L, std::vector<uint8_t>& out, std::string& error, const char* name)
+{
+    const TValue* root = s2v(L->top.p - 1);
+    if (!ttistable(root))
+        return Write(L, -1, out, error, name);
+    const Table* table = hvalue(root);
+    if (!layout.empty() && Comparison(layout, false).table(table))
+    {
+        out.insert(out.end(), encoded.begin(), encoded.end());
+        return true;
+    }
+    layout.clear();
+    size_t start = out.size();
+    if (!Write(L, -1, out, error, name))
+        return false;
+    if (Comparison(layout, true).table(table))
+        encoded.assign(out.begin() + start, out.end());
+    else
+        layout.clear();
+    return true;
 }
 
 size_t Read(lua_State* L, const uint8_t* data, size_t size, std::string& error)

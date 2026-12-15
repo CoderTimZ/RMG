@@ -26,6 +26,7 @@
 #include <functional>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <string>
 #include <vector>
@@ -39,6 +40,8 @@ constexpr uint16_t DefaultPort     = 6420;
 constexpr int MaxPlayers = 8;
 constexpr uint8_t NoPlayer = 0xFF;
 constexpr uint8_t HostPlayer = 0;
+// Maximum input delay in frames for Lockstep and Rollback
+constexpr uint8_t MaxLag = 60;
 // the biggest game the host sends to a guest who doesn't have it (the
 // biggest N64 cartridge); a bigger one isn't sent, or accepted
 constexpr uint32_t MaxGameBytes = 64 * 1024 * 1024;
@@ -90,6 +93,18 @@ constexpr uint32_t MessageDelayFrames = RollbackWindow + 2;
 // "starting to play" in them (the rest, like looking around, don't).
 // Returns false for other games.
 bool IsGolfGame(const std::string& internalName, uint32_t& mask);
+
+// The host's automatic lag for one player. The estimate keeps updating
+// during a manual override so Auto can resume immediately.
+struct LagState
+{
+    uint8_t automatic = 0;
+    int lowerChecks = 0;
+    bool justLowered = false;
+    int retryChecks = 0;
+
+    void Update(uint8_t needed, bool autoLockstep);
+};
 
 struct PlayerInfo
 {
@@ -144,6 +159,8 @@ struct SessionInfo
     std::vector<PlayerInfo> players;
 
     Mode mode = Mode::Lockstep;
+    // Host's session-wide setting. Guests receive the effective delays in PlayerInfo.
+    std::optional<uint8_t> manualLag;
     // in Authority mode: who writes everyone's input
     uint8_t authorityPlayer = HostPlayer;
     // in Golf mode: input that hands the authority over (see IsGolfGame)
@@ -236,6 +253,8 @@ enum class EventType
     Message,
     // something for the log only (desync diagnostics)
     Log,
+    // local performance sample for the log file, outside the session chat
+    Timing,
     // (guest) the game the host sent arrived, and its MD5 is the session's
     // game's; TakeReceivedGame has it
     GameReceived,
@@ -322,11 +341,8 @@ class Session
 
     // host: assigns N64 ports (a bitmask) to a player, taking them from anyone else
     void SetPorts(uint8_t player, uint8_t ports);
-#ifdef NETPLAY_NEW_TESTS
-    // host: fixes a player's input delay in frames, which the automatic lag
-    // then leaves alone (the window doesn't offer this; the tests use it)
-    void SetLag(uint8_t player, uint8_t lag);
-#endif // NETPLAY_NEW_TESTS
+    // Host: fix everyone's delay in Lockstep and Rollback, or pass nullopt for Auto.
+    void SetLag(std::optional<uint8_t> lag);
     // host: who writes input, also during a game; authorityPlayer is for
     // Authority mode: the host or a player with ports (a spectator who
     // closed their game would leave everyone waiting). Returns false, with
@@ -441,15 +457,6 @@ class Session
     uint64_t lastStateBroadcast = 0;
 
     // host: the automatic lag (see AdjustLagLocked)
-    struct LagState
-    {
-#ifdef NETPLAY_NEW_TESTS
-        // SetLag fixed this player's lag
-        bool fixed = false;
-#endif // NETPLAY_NEW_TESTS
-        // how many checks in a row found the lag higher than needed
-        int lowerChecks = 0;
-    };
     std::map<uint8_t, LagState> lagStates;
 
     // Sync: how early each player's input reaches each other player, which
@@ -480,6 +487,19 @@ class Session
     size_t sampleNext = 0;
     uint64_t lastFrameEndUs = 0;
     uint64_t waitedUs = 0;
+    // Local wall time per live VI. The core includes re-runs in the next
+    // live VI's busy time. Count those separately without adding their time twice.
+    struct Timing
+    {
+        Mode mode = Mode::Lockstep;
+        unsigned frames = 0;
+        unsigned reruns = 0;
+        unsigned saves = 0;
+        unsigned peakBusyUs = 0;
+        uint64_t elapsedUs = 0;
+        uint64_t busyUs = 0;
+        uint64_t waitUs = 0;
+    } timing;
     // how many frames this machine can re-run in a frame's spare time (Rollback)
     uint8_t hide = 0;
     // the part of a frame it spends idle, waiting for the next one (Lockstep)
@@ -753,9 +773,11 @@ class Session
 
     // authority
     uint32_t LagLocked(const Stream& stream);
+    void ApplyLagLocked(void);
     void AdjustLagLocked(void);
     void MeasureMarginLocked(Stream& stream, uint32_t frame, bool present, uint64_t waited);
     void SampleFrameLocked(unsigned int busyUs);
+    std::string TimingReportLocked(void) const;
     void SetFrameLocked(Stream& stream, uint32_t frame, const std::vector<uint32_t>& values, const std::vector<uint8_t>& events,
                         std::vector<uint32_t> messages = {});
     // moves the stream's `count` past the frames that arrived, if the bytes

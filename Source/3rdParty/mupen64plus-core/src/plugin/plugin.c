@@ -56,6 +56,7 @@ rsp_plugin_functions rsp;
 
 uint8_t execution_hooks[EXECUTION_HOOK_MAPS][EXECUTION_HOOK_WORDS / 8];
 uint8_t execution_hook_pages[EXECUTION_HOOK_MAPS][EXECUTION_HOOK_PAGES / 8];
+uint8_t execution_hook_regions[EXECUTION_HOOK_MAPS][EXECUTION_HOOK_REGIONS];
 uint8_t execution_hook_page_flags[EXECUTION_HOOK_MAPS][EXECUTION_HOOK_PAGES];
 unsigned int execution_hook_page_count[EXECUTION_HOOK_MAPS];
 int execution_branch_cancelled = 0;
@@ -651,6 +652,7 @@ static void clear_execution_hooks(void)
     memset(l_frontend_hooks, 0, sizeof(l_frontend_hooks));
     l_frontend_hook_count = 0;
     memset(execution_hooks, 0, sizeof(execution_hooks));
+    memset(execution_hook_regions, 0, sizeof(execution_hook_regions));
     memset(execution_hook_pages, 0, sizeof(execution_hook_pages));
     memset(execution_hook_page_flags, 0, sizeof(execution_hook_page_flags));
     memset(execution_hook_page_count, 0, sizeof(execution_hook_page_count));
@@ -792,6 +794,12 @@ static void set_shared_hook(uint32_t addr, int kind, int on)
     else
         execution_hooks[kind][word >> 3] &= (uint8_t)~(1 << (word & 7));
 
+    if (kind != M64HOOK_EXECUTE && was_on != (on != 0))
+    {
+        uint32_t region = word >> 5;
+        const uint8_t* bits = &execution_hooks[kind][region * 4];
+        execution_hook_regions[kind][region] = bits[0] | bits[1] | bits[2] | bits[3];
+    }
     for (i = 0; i < 0x1000 / 4 / 8 && !page_words[i]; ++i);
     page_on = i < 0x1000 / 4 / 8;
     if (page_on)

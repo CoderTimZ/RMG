@@ -66,7 +66,7 @@
  * state_of.) API 3 runs several packages for a game: modules named after their package, config as each package sees it
  * (its own settings over the others') and config_of(package). API 4 adds server.send_screenshot and named servers
  * (the manifest's servers, server.send's and server.send_screenshot's name, on_server_message).
- * API 5 adds sensitive text settings.
+ * API 5 adds sensitive text settings. API 6 adds mem.word_check, mem.reader, mem.column and mem.hex.
  * RMG skips a package that needs a later API than its own (and says it needs a newer RMG).
  */
 #ifndef RMG_GAMEMODS_MANIFEST_HPP
@@ -83,7 +83,7 @@
 namespace GameMods
 {
 // The Game Mods API this RMG has (see above)
-constexpr int GAME_MODS_API = 5;
+constexpr int GAME_MODS_API = 6;
 
 struct SettingInfo
 {

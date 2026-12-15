@@ -179,6 +179,16 @@ struct Thread
     std::string what;                // what it waits for
 };
 std::vector<int> l_ThreadPool;
+
+// A single static hook with no arguments is common in inner loops. Keep its
+// function rooted in the registry and its names ready for profiling and errors.
+struct StaticHook
+{
+    int function;
+    bool done;
+    std::string module, name;
+};
+std::unordered_map<uint32_t, StaticHook> l_StaticHooks;
 std::map<lua_Integer, Thread> l_Waiting;              // The coroutines that wait, by their wait's number
 lua_Integer l_WaitSeq = 0; // (the last wait's number: from 1 again when none waits, so the same on every machine,
                            // also one that ran the frame again after a rollback: the calls' data has them)
@@ -234,6 +244,9 @@ struct Snapshot
 std::map<uint32_t, Snapshot> l_Snapshots;
 std::vector<std::vector<uint8_t>> l_SpareBuffers;
 std::vector<uint8_t> l_SaveBuffer; // (StateSave's)
+// The state just hashed at VI end can also be the next rollback
+// snapshot. Every entry into Lua invalidates it, even within a VI.
+std::vector<uint8_t> l_HashedState;
 bool l_SaveVanilla = false;        // (test mode: the next save state has no scripts' state, see test.save_state)
 std::vector<std::string> l_TestErrors; // (test mode: the scripts' errors since test.errors() last took them)
 
@@ -447,6 +460,7 @@ struct Entry
 #endif
     Entry()
     {
+        l_HashedState.clear();
         top = lua_gettop(L);
         l_Steps = 0;
         Sandbox::LimitReached = false;
@@ -579,7 +593,7 @@ void reportProfile()
 bool pushHandler(int entry)
 {
     entry = lua_absindex(L, entry);
-    if (lua_getfield(L, entry, "f") == LUA_TFUNCTION) // (a test's hook: a closure)
+    if (lua_getfield(L, entry, "f") == LUA_TFUNCTION) // test closure or resolved static handler
         return true;
     lua_pop(L, 1);
     pushRef(R_MODULES);
@@ -603,9 +617,9 @@ bool pushHandler(int entry)
 std::string handlerName(int entry)
 {
     entry = lua_absindex(L, entry);
-    bool closure = lua_getfield(L, entry, "f") == LUA_TFUNCTION;
+    bool named = lua_getfield(L, entry, "h") == LUA_TSTRING;
     lua_pop(L, 1);
-    if (closure)
+    if (!named)
         return "a test hook of " + stringField(entry, "m");
     return stringField(entry, "m") + "." + stringField(entry, "h");
 }
@@ -1005,6 +1019,7 @@ int config_contents(lua_State* T)
 // --- Saving the scripts' state ---
 
 constexpr uint32_t STATE_VERSION = 1;
+Serializer::Cache l_HostCache, l_StateCache;
 
 // The host's data and `state`, as bytes
 bool writeState(std::vector<uint8_t>& out, std::string& error)
@@ -1023,12 +1038,12 @@ bool writeState(std::vector<uint8_t>& out, std::string& error)
     }
     int top = lua_gettop(L);
     pushRef(R_HOST);
-    bool ok = Serializer::Write(L, -1, out, error, "the host's data");
+    bool ok = l_HostCache.Append(L, out, error, "the host's data");
     lua_settop(L, top);
     if (!ok)
         return false;
     pushRef(R_STATE);
-    ok = Serializer::Write(L, -1, out, error, "state");
+    ok = l_StateCache.Append(L, out, error, "state");
     lua_settop(L, top);
     return ok;
 }
@@ -1218,6 +1233,141 @@ int mem_bytes(lua_State* T)
     return 1;
 }
 
+// mem.word_check({{address, expected}, ...}) compiles a read-only predicate.
+// Validate the offsets once, but read the actual instructions on every call:
+// overlays can replace them between two hits of the same hook.
+struct WordCheck
+{
+    uint32_t offset, expected;
+};
+
+int checkWords(lua_State* T)
+{
+    const auto* words = static_cast<const WordCheck*>(lua_touserdata(T, lua_upvalueindex(1)));
+    size_t n = lua_rawlen(T, lua_upvalueindex(1)) / sizeof(WordCheck);
+    for (size_t i = 0; i < n; ++i)
+    {
+        if (ram32(words[i].offset) != words[i].expected)
+        {
+            lua_pushboolean(T, false);
+            return 1;
+        }
+    }
+    lua_pushboolean(T, true);
+    return 1;
+}
+
+int mem_word_check(lua_State* T)
+{
+    luaL_checktype(T, 1, LUA_TTABLE);
+    lua_Integer n = luaL_len(T, 1);
+    luaL_argcheck(T, n >= 0 && n <= 4096, 1, "up to 4096 address/word pairs");
+    auto* words = static_cast<WordCheck*>(lua_newuserdatauv(T, n * sizeof(WordCheck), 0));
+    for (lua_Integer i = 0; i < n; ++i)
+    {
+        lua_geti(T, 1, i + 1);
+        luaL_checktype(T, -1, LUA_TTABLE);
+        lua_geti(T, -1, 1);
+        lua_geti(T, -2, 2);
+        words[i].offset = ramOffset(T, checkAddress(T, -2), 4);
+        words[i].expected = static_cast<uint32_t>(luaL_checkinteger(T, -1));
+        lua_pop(T, 3);
+    }
+    lua_pushcclosure(T, checkWords, 1);
+    return 1;
+}
+
+// mem.reader({{address, length}, ...}) returns a function which samples
+// the same disjoint RDRAM fields in a single call, in the supplied order.
+struct ByteRange
+{
+    uint32_t offset, length;
+};
+
+int sampleRanges(lua_State* T)
+{
+    const auto* ranges = static_cast<const ByteRange*>(lua_touserdata(T, lua_upvalueindex(1)));
+    size_t n = lua_rawlen(T, lua_upvalueindex(1)) / sizeof(ByteRange);
+    size_t size = static_cast<size_t>(lua_tointeger(T, lua_upvalueindex(2)));
+    luaL_Buffer b;
+    char* out = luaL_buffinitsize(T, &b, size);
+    for (size_t i = 0; i < n; ++i)
+        for (uint32_t j = 0; j < ranges[i].length; ++j)
+            *out++ = static_cast<char>(ram8(ranges[i].offset + j));
+    luaL_pushresultsize(&b, size);
+    return 1;
+}
+
+int mem_reader(lua_State* T)
+{
+    luaL_checktype(T, 1, LUA_TTABLE);
+    lua_Integer n = luaL_len(T, 1);
+    luaL_argcheck(T, n >= 0 && n <= 4096, 1, "up to 4096 address/length pairs");
+    auto* ranges = static_cast<ByteRange*>(lua_newuserdatauv(T, n * sizeof(ByteRange), 0));
+    uint32_t size = 0;
+    for (lua_Integer i = 0; i < n; ++i)
+    {
+        lua_geti(T, 1, i + 1);
+        luaL_checktype(T, -1, LUA_TTABLE);
+        lua_geti(T, -1, 1);
+        lua_geti(T, -2, 2);
+        uint32_t offset = ramOffset(T, checkAddress(T, -2), 1);
+        lua_Integer len = luaL_checkinteger(T, -1);
+        luaL_argcheck(T, len >= 0 && len <= l_RdramSize - std::max(offset, size), 1, "a length in RDRAM");
+        ranges[i] = {offset, static_cast<uint32_t>(len)};
+        size += ranges[i].length;
+        lua_pop(T, 3);
+    }
+    lua_pushinteger(T, size);
+    lua_pushcclosure(T, sampleRanges, 2);
+    return 1;
+}
+
+// mem.column(addr, count, stride): one byte from each record, in order.
+int mem_column(lua_State* T)
+{
+    uint32_t addr = checkAddress(T, 1);
+    lua_Integer count = luaL_checkinteger(T, 2);
+    lua_Integer stride = luaL_checkinteger(T, 3);
+    luaL_argcheck(T, count >= 0 && count <= l_RdramSize, 2, "a byte count in RDRAM");
+    luaL_argcheck(T, stride > 0 && stride <= l_RdramSize, 3, "a positive stride in RDRAM");
+    if (!count)
+    {
+        lua_pushliteral(T, "");
+        return 1;
+    }
+    uint32_t offset = ramOffset(T, addr, 1);
+    luaL_argcheck(T, count - 1 <= (l_RdramSize - offset - 1) / stride, 2, "column extends past RDRAM");
+    luaL_Buffer b;
+    char* out = luaL_buffinitsize(T, &b, count);
+    for (lua_Integer i = 0; i < count; ++i)
+    {
+        out[i] = static_cast<char>(ram8(offset));
+        offset += static_cast<uint32_t>(stride);
+    }
+    luaL_pushresultsize(&b, count);
+    return 1;
+}
+
+// mem.hex(addr, count): for sending blocks of N64 memory as text.
+int mem_hex(lua_State* T)
+{
+    uint32_t offset = ramOffset(T, checkAddress(T, 1), 1);
+    lua_Integer n = luaL_checkinteger(T, 2);
+    luaL_argcheck(T, n >= 0 && n <= l_RdramSize - offset, 2, "a length in RDRAM");
+    static constexpr char digits[] = "0123456789ABCDEF";
+    luaL_Buffer b;
+    char* out = luaL_buffinitsize(T, &b, n * 2);
+    for (lua_Integer i = 0; i < n; ++i)
+    {
+        uint8_t v = ram8(offset++);
+        out[2 * i] = digits[v >> 4];
+        out[2 * i + 1] = digits[v & 15];
+    }
+    luaL_pushresultsize(&b, n * 2);
+    return 1;
+}
+
 // mem.invalidate_code(addr, size): after the scripts wrote over the game's code some other way than set_code (as
 // write_bytes), so the emulator runs the new code
 int mem_invalidate_code(lua_State* T)
@@ -1317,8 +1467,20 @@ int registerIndex(lua_State* T, int index, bool fpr)
         if (isInteger && i >= 0 && i < 32)
             return static_cast<int>(i);
     }
-    else if (const char* name = lua_tostring(T, index))
+    else if (lua_type(T, index) == LUA_TSTRING)
     {
+        // The two accessors share a private name-to-index table. Lua
+        // interns these short keys, including the ones in gpr.s0 etc.
+        lua_pushvalue(T, index);
+        lua_rawget(T, lua_upvalueindex(1));
+        int i = static_cast<int>(lua_tointeger(T, -1));
+        bool found = lua_isinteger(T, -1);
+        lua_pop(T, 1);
+        if (found)
+            return i;
+
+        // Keep accepting alternate spellings such as f01.
+        const char* name = lua_tostring(T, index);
         if (fpr && name[0] == 'f')
         {
             char* end = nullptr;
@@ -1326,9 +1488,6 @@ int registerIndex(lua_State* T, int index, bool fpr)
             if (end != name + 1 && *end == 0 && i >= 0 && i < 32)
                 return static_cast<int>(i);
         }
-        for (int i = 0; !fpr && i < 32; ++i)
-            if (std::strcmp(name, REGISTERS[i]) == 0)
-                return i;
     }
     lua_pushvalue(T, index);
     return luaL_error(T, "no register %s", luaL_tolstring(T, -1, nullptr));
@@ -2217,7 +2376,7 @@ void returnFromCalls(uint32_t pc, bool& revisit)
 
 // Runs a coroutine, or goes on with it: nargs values on its stack (and the function under them, the first time). It
 // ends (back to the pool), waits (see waitFor), or fails (reported, and closed).
-void runThread(Thread t, int nargs)
+void runThread(Thread& t, int nargs, const StaticHook* hook = nullptr)
 {
     Thread* previous = l_Coroutine;
     lua_Integer previousYield = l_Yielding;
@@ -2226,12 +2385,12 @@ void runThread(Thread t, int nargs)
     int nresults = 0, status;
     lua_State* main = L;
     {
-        ModuleScope scope(t.module);
+        ModuleScope scope(hook ? hook->module : t.module);
         L = t.co;
         double started = l_Game.profileFrames != 0 ? profileClock() : 0;
         status = lua_resume(t.co, main, nargs, &nresults);
         if (l_Game.profileFrames != 0)
-            addProfile(t.name, started);
+            addProfile(hook ? hook->name : t.name, started);
         L = main;
     }
     lua_Integer wait = l_Yielding;
@@ -2245,24 +2404,55 @@ void runThread(Thread t, int nargs)
             l_WaitSeq = 0;
         return;
     }
+    if (hook)
+    {
+        t.name = hook->name;
+        t.where = hook->done ? "on_exec_done hook" : "exec hook";
+    }
     if (status == LUA_YIELD && wait != 0)
     {
         lua_settop(t.co, 0);
-        l_Waiting[wait] = t;
+        l_Waiting[wait] = std::move(t);
         return;
     }
     if (status == LUA_YIELD)
     {
         lua_pushliteral(t.co, "it waited for something that isn't call_game");
     }
-    const char* text = lua_tostring(t.co, -1);
-    luaL_traceback(L, t.co, text != nullptr ? text : "(an error that isn't a string)", 0);
-    message(M64MSG_ERROR, format("Game Mods: %s %s: %s", t.where.c_str(), t.name.c_str(), lua_tostring(L, -1)));
-    lua_pop(L, 1);
+    // A traceback itself allocates on the main state. At the memory
+    // limit that could panic and stop every other handler as well.
+    if (status == LUA_ERRMEM)
+        message(M64MSG_ERROR, format("Game Mods: %s %s: out of memory", t.where.c_str(), t.name.c_str()));
+    else
+    {
+        const char* text = lua_tostring(t.co, -1);
+        luaL_traceback(L, t.co, text != nullptr ? text : "(an error that isn't a string)", 0);
+        message(M64MSG_ERROR, format("Game Mods: %s %s: %s", t.where.c_str(), t.name.c_str(), lua_tostring(L, -1)));
+        lua_pop(L, 1);
+    }
     lua_closethread(t.co, L);
     luaL_unref(L, LUA_REGISTRYINDEX, t.ref);
+    if (status == LUA_ERRMEM)
+        lua_gc(L, LUA_GCCOLLECT);
     if (l_Waiting.empty())
         l_WaitSeq = 0;
+}
+
+void acquireThread(Thread& t)
+{
+    if (!l_ThreadPool.empty())
+    {
+        t.ref = l_ThreadPool.back();
+        l_ThreadPool.pop_back();
+        lua_rawgeti(L, LUA_REGISTRYINDEX, t.ref);
+        t.co = lua_tothread(L, -1);
+        lua_pop(L, 1);
+    }
+    else
+    {
+        t.co = lua_newthread(L);
+        t.ref = luaL_ref(L, LUA_REGISTRYINDEX);
+    }
 }
 
 // Like callEntry (no results), on a coroutine, so the handler can wait for the game (call_game)
@@ -2297,19 +2487,7 @@ bool callWaiting(int entry, int nprefix, const char* where)
     }
 
     Thread t;
-    if (!l_ThreadPool.empty())
-    {
-        t.ref = l_ThreadPool.back();
-        l_ThreadPool.pop_back();
-        lua_rawgeti(L, LUA_REGISTRYINDEX, t.ref);
-        t.co = lua_tothread(L, -1);
-        lua_pop(L, 1);
-    }
-    else
-    {
-        t.co = lua_newthread(L);
-        t.ref = luaL_ref(L, LUA_REGISTRYINDEX);
-    }
+    acquireThread(t);
     t.module = stringField(entry, "m");
     t.where = where;
     t.name = handlerName(entry);
@@ -3093,6 +3271,81 @@ int rawGetMetatable(lua_State* T)
     return 1;
 }
 
+// Resolve only after setup and freezing. A second handler at the same
+// word (including an alias, a return from call_game or a test hook) needs
+// the full dispatch path until it goes away.
+void indexStaticHooks()
+{
+    pushRef(R_STATIC);
+    // These lists never change after setup. As with the test handlers,
+    // store the resolved closure in the private entry for pushHandler.
+    for (const char* phase : {"frame", "input"})
+    {
+        if (lua_getfield(L, -1, phase) == LUA_TTABLE)
+        {
+            lua_Integer n = static_cast<lua_Integer>(lua_rawlen(L, -1));
+            for (lua_Integer i = 1; i <= n; ++i)
+            {
+                lua_rawgeti(L, -1, i);
+                if (pushHandler(-1))
+                    lua_setfield(L, -2, "f");
+                lua_pop(L, 1);
+            }
+        }
+        lua_pop(L, 1);
+    }
+    for (const char* phase : {"exec", "done"})
+    {
+        if (lua_getfield(L, -1, phase) == LUA_TTABLE)
+        {
+            lua_pushnil(L);
+            while (lua_next(L, -2))
+            {
+                uint32_t pc = static_cast<uint32_t>(lua_tointeger(L, -2));
+                if (lua_rawlen(L, -1) == 1)
+                {
+                    lua_rawgeti(L, -1, 1);
+                    int entry = lua_gettop(L);
+                    lua_getfield(L, entry, "a");
+                    if (intField(-1, "n") == 0 && pushHandler(entry))
+                    {
+                        int fn = luaL_ref(L, LUA_REGISTRYINDEX);
+                        l_StaticHooks.emplace(pc, StaticHook{fn, phase[0] == 'd', stringField(entry, "m"), handlerName(entry)});
+                    }
+                    lua_pop(L, 2);
+                }
+                lua_pop(L, 1);
+            }
+        }
+        lua_pop(L, 1);
+    }
+    lua_pop(L, 1);
+}
+
+bool runStaticHook(uint32_t pc, bool done)
+{
+    auto found = l_StaticHooks.find(pc);
+    if (found == l_StaticHooks.end())
+        return false;
+    auto count = l_HookCounts[M64HOOK_EXECUTE].find(hookWord(pc));
+    if (count == l_HookCounts[M64HOOK_EXECUTE].end() || count->second != 1)
+        return false;
+    const StaticHook& hook = found->second;
+    if (hook.done == done)
+    {
+        Entry entry;
+        Raise inHooks(l_InExecHooks);
+        l_CallThisRun = 0;
+        l_Executing = done ? 0 : pc;
+        Thread t;
+        acquireThread(t);
+        lua_rawgeti(t.co, LUA_REGISTRYINDEX, hook.function);
+        runThread(t, 0, &hook);
+        l_Executing = 0;
+    }
+    return true;
+}
+
 // Makes the Lua state, with the host API and the game's scripts (false if there are none, or they failed)
 bool startScripts()
 {
@@ -3156,6 +3409,7 @@ bool startScripts()
         {"set_f32", mem_set_f32}, {"string", mem_string}, {"set_string", mem_set_string}, {"find", mem_find},
         {"set_code", mem_set_code}, {"f32_bits", mem_f32_bits}, {"bits_f32", mem_bits_f32},
         {"write_bytes", mem_write_bytes}, {"bytes", mem_bytes}, {"invalidate_code", mem_invalidate_code},
+        {"reader", mem_reader}, {"word_check", mem_word_check}, {"column", mem_column}, {"hex", mem_hex},
         {"valid", mem_valid}, {nullptr, nullptr}};
     setFunctions("mem", memFunctions);
     static const luaL_Reg randomFunctions[] = {
@@ -3220,9 +3474,16 @@ bool startScripts()
         bool fpr = name[0] == 'f';
         lua_newtable(L);
         lua_createtable(L, 0, 3);
-        lua_pushcfunction(L, fpr ? fpr_index : gpr_index);
-        lua_setfield(L, -2, "__index");
-        lua_pushcfunction(L, fpr ? fpr_newindex : gpr_newindex);
+        lua_createtable(L, 0, 32);
+        for (int i = 0; i < 32; ++i)
+        {
+            lua_pushinteger(L, i);
+            lua_setfield(L, -2, fpr ? format("f%d", i).c_str() : REGISTERS[i]);
+        }
+        lua_pushvalue(L, -1);
+        lua_pushcclosure(L, fpr ? fpr_index : gpr_index, 1);
+        lua_setfield(L, -3, "__index");
+        lua_pushcclosure(L, fpr ? fpr_newindex : gpr_newindex, 1);
         lua_setfield(L, -2, "__newindex");
         lua_pushstring(L, "registers");
         lua_setfield(L, -2, "__metatable");
@@ -3425,6 +3686,7 @@ bool startScripts()
     }
     lua_settop(L, entry.top);
 
+    indexStaticHooks();
     l_Phase = Phase::Running;
     message(M64MSG_INFO, format("Game Mods: %s: %d features on; the Lua state uses %zu KB", l_RomName.c_str(), features,
                                 l_Memory / 1024));
@@ -3461,6 +3723,9 @@ void closeScripts()
     l_Streams.clear();
     for (auto& counts : l_HookCounts)
         counts.clear();
+    l_HostCache = {};
+    l_StateCache = {};
+    l_StaticHooks.clear();
     l_ThreadPool.clear();
     l_Waiting.clear();
     l_Coroutine = nullptr;
@@ -3477,12 +3742,18 @@ void runList(int list, const char* where, bool wait = false)
     lua_Integer n = static_cast<lua_Integer>(lua_rawlen(L, list));
     if (n == 0)
         return;
-    lua_createtable(L, static_cast<int>(n), 0);
-    int copy = lua_gettop(L);
-    for (lua_Integer i = 1; i <= n; ++i)
+    // Frame handlers are fixed at setup. A single dynamic handler is
+    // pinned on the stack before it can change its own registration.
+    int copy = list;
+    if (wait && n > 1)
     {
-        lua_rawgeti(L, list, i);
-        lua_rawseti(L, copy, i);
+        lua_createtable(L, static_cast<int>(n), 0);
+        copy = lua_gettop(L);
+        for (lua_Integer i = 1; i <= n; ++i)
+        {
+            lua_rawgeti(L, list, i);
+            lua_rawseti(L, copy, i);
+        }
     }
     for (lua_Integer i = 1; i <= n && l_Phase == Phase::Running; ++i)
     {
@@ -3493,7 +3764,8 @@ void runList(int list, const char* where, bool wait = false)
             callEntry(-1, 0, 0, where);
         lua_pop(L, 1);
     }
-    lua_pop(L, 1);
+    if (copy != list)
+        lua_pop(L, 1);
 }
 
 // Runs the static and then the dynamic handlers in table[name][key]
@@ -3545,12 +3817,16 @@ void runMemoryHooks(const char* name, int size, uint64_t* value, uint32_t addr, 
                 continue;
             int list = lua_gettop(L);
             lua_Integer n = static_cast<lua_Integer>(lua_rawlen(L, list));
-            lua_createtable(L, static_cast<int>(n), 0);
-            int copy = lua_gettop(L);
-            for (lua_Integer i = 1; i <= n; ++i)
+            int copy = list;
+            if (n > 1 && ref != R_STATIC)
             {
-                lua_rawgeti(L, list, i);
-                lua_rawseti(L, copy, i);
+                lua_createtable(L, static_cast<int>(n), 0);
+                copy = lua_gettop(L);
+                for (lua_Integer i = 1; i <= n; ++i)
+                {
+                    lua_rawgeti(L, list, i);
+                    lua_rawseti(L, copy, i);
+                }
             }
             for (lua_Integer i = 1; i <= n && l_Phase == Phase::Running; ++i)
             {
@@ -3810,6 +4086,7 @@ void Stop(void)
     l_Snapshots.clear();
     l_SpareBuffers.clear();
     l_SaveBuffer.clear();
+    l_HashedState = {};
     l_Netplay = false;
     l_ErrorsShown.clear();
     l_SaveVanilla = false;
@@ -3999,6 +4276,8 @@ void Execute(uint32_t pc)
         return;
     try
     {
+        if (runStaticHook(pc, false))
+            return;
         Entry entry;
         Raise inHooks(l_InExecHooks);
         l_CallThisRun = 0;
@@ -4043,6 +4322,8 @@ void ExecuteDone(uint32_t pc)
         return;
     try
     {
+        if (runStaticHook(pc, true))
+            return;
         // (a game call from here returns to the instruction after this one: the game's at it already, so its exec
         // hooks run then)
         Entry entry;
@@ -4175,20 +4456,26 @@ void NetplaySaveState(uint32_t frame)
         return;
     try
     {
-        Entry entry;
         Snapshot& s = l_Snapshots[frame];
         if (s.data.capacity() == 0 && !l_SpareBuffers.empty())
         {
             s.data = std::move(l_SpareBuffers.back());
             l_SpareBuffers.pop_back();
         }
-        std::string error;
-        if (!writeState(s.data, error))
+        if (!l_HashedState.empty())
+            s.data.swap(l_HashedState);
+        else
         {
-            l_Snapshots.erase(frame);
-            stopScripts("rollback can't save the scripts' state: " + error);
-            return;
+            Entry entry;
+            std::string error;
+            if (!writeState(s.data, error))
+            {
+                l_Snapshots.erase(frame);
+                stopScripts("rollback can't save the scripts' state: " + error);
+                return;
+            }
         }
+        l_HashedState.clear();
         s.effectsPlanned = l_EffectsPlanned;
     }
     catch (const std::exception& e)
@@ -4242,11 +4529,13 @@ uint64_t NetplayStateHash(void)
     try
     {
         Entry entry;
-        std::vector<uint8_t> bytes;
         std::string error;
-        if (!writeState(bytes, error))
+        if (!writeState(l_HashedState, error))
+        {
+            l_HashedState.clear();
             return 0;
-        return hashBytes(bytes);
+        }
+        return hashBytes(l_HashedState);
     }
     catch (const std::exception& e)
     {

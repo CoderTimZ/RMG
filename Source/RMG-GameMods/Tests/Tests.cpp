@@ -157,6 +157,25 @@ void testSerializer()
     CHECK(error.empty());
     CHECK(!a.empty() && a == b);
 
+    // Reusing bytes must see edits several levels down, sparse keys,
+    // removals and aliases. Compare each hit and miss to a fresh traversal.
+    Serializer::Cache cache;
+    for (const char* change : {"cached = {child = {{1, 2, 3}}, word = 'abc'}", "", "cached.child[1][2] = 4",
+                               "cached.child[1][2] = nil", "cached.child[1][10000] = 'x'",
+                               "cached.child[1][1.5] = true", "cached.word = string.rep('b', 300)",
+                               "cached.child = {{1, 2, 3}}", "", "cached.alias = cached.child",
+                               "cached.alias = nil", "cached.child[1][false] = 1", "cached.child[1][false] = nil"})
+    {
+        CHECK(run(L, change, 0).empty());
+        lua_getglobal(L, "cached");
+        std::vector<uint8_t> fresh, reused;
+        std::string err1, err2;
+        bool valid = Serializer::Write(L, -1, fresh, err1);
+        CHECK(cache.Append(L, reused, err2, "state") == valid);
+        CHECK(err1 == err2 && reused == fresh);
+        lua_pop(L, 1);
+    }
+
     // and comes back as the same data
     CHECK(run(L, "return {z = 1, a = {3, 2, 1}, [5] = 'x', [2.5] = true, [-1] = false, m = 1.5, s = 'a\\0b'}", 1).empty());
     std::vector<uint8_t> bytes;
@@ -911,6 +930,14 @@ void testHostRollback()
     uint64_t savedHash = NetplayStateHash();
     CHECK(hookOn(M64HOOK_EXECUTE, 0x80001400));
     execute(0x80001400);
+    // A hook changed the state since the last hash, within the same VI.
+    NetplaySaveState(4);
+    uint64_t afterHook = NetplayStateHash();
+    CHECK(afterHook != savedHash);
+    Frame();
+    NetplayLoadState(4);
+    CHECK_EQ(NetplayStateHash(), afterHook);
+    NetplayDropState(4);
     Frame();
     CHECK(NetplayStateHash() != savedHash);
     CHECK(!hookOn(M64HOOK_EXECUTE, 0x80001400));
@@ -1150,10 +1177,32 @@ function M.read(value) mem.set_u32(R + 8, emu.pc()) return value end
 function M.write(value) mem.set_u32(R + 12, emu.pc()) end
 function M.save() emu.save_state(3) end
 function M.bytes()
+  local saved = gpr.ra
+  local values = {[0] = 0xDEADBEEF}
+  gpr.ra = values[gpr.r0]
+  assert(gpr[31] == 0xDEADBEEF and gpr.ra == gpr[31])
+  gpr[31] = saved
+  assert(gpr.ra == saved and not pcall(function() return gpr.unknown end))
+  local old = fpr.f1
+  fpr[1] = 2.25
+  assert(fpr.f1 == 2.25 and fpr.f01 == 2.25)
+  fpr.f1 = old
   mem.set_u32(0x80200000, 0x01020000)
   mem.set_u16(0x80200004, 0x0506)
   local b = mem.bytes(0x80200000, 6)
   mem.set_u32(R + 16, (b == "\1\2\0\0\5\6" and #mem.bytes(0x80200000, 0) == 0) and 1 or 2)
+  local matches = mem.word_check({{0x80200000, 0x01020000}, {0xA0200004, mem.u32(0x80200004)}})
+  local read = mem.reader({{0x80200004, 2}, {0xA0200001, 3}})
+  assert(matches() and read() == "\5\6\2\0\0")
+  assert(mem.hex(0x80200000, 6) == "010200000506")
+  assert(mem.column(0x80200001, 3, 2) == "\2\0\6" and mem.column(0, 0, 1) == "")
+  mem.set_u8(0x80200001, 0xab)
+  assert(not matches() and read() == "\5\6\171\0\0" and mem.hex(0x80200001, 1) == "AB")
+  assert(not pcall(mem.word_check, {{0x80000003, 0}}))
+  assert(not pcall(mem.reader, {{0x807FFFFF, 2}}))
+  assert(not pcall(mem.column, 0x807FFFFE, 2, 2))
+  assert(not pcall(mem.hex, 0x80000000, -1))
+  mem.set_u8(0x80200001, 2)
   mem.write_bytes(0x80200010, b)
   mem.invalidate_code(0x80200010, 8)
   mem.set_u32(R + 20, pcall(mem.bytes, 0x807FFFFE, 4) and 2 or 1)
@@ -3383,7 +3432,7 @@ void testUpdates()
     const std::string latest = R"({
   "url": "https://api.github.com/repos/CoderTimZ/N64-Game-Mods/releases/1",
   "tag_name": "r142",
-  "name": "r142 · 2026-12-07 · 3d7aab85",
+  "name": "r142 Â· 2026-12-07 Â· 3d7aab85",
   "author": {"login": "github-actions[bot]"},
   "assets": [
     {"name": "mods.json", "browser_download_url": "https://github.com/CoderTimZ/N64-Game-Mods/releases/download/r142/mods.json"},

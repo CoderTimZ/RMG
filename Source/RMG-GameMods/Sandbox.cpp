@@ -14,6 +14,9 @@
 #include "lauxlib.h"
 #include "lua.h"
 #include "lualib.h"
+#include "lstate.h"
+#include "ltable.h"
+#include "lvm.h"
 
 namespace Sandbox
 {
@@ -603,22 +606,21 @@ bool CheckFrozen(lua_State* L, std::string& error)
     lua_Integer n = static_cast<lua_Integer>(lua_rawlen(L, -1));
     for (lua_Integer i = 1; i <= n; ++i)
     {
-        lua_rawgeti(L, -1, i);
-        lua_rawgeti(L, -1, 1);
-        lua_rawgeti(L, -2, 2);
-        int up = static_cast<int>(lua_tointeger(L, -1));
-        lua_pop(L, 1);
-        lua_getupvalue(L, -1, up);
-        lua_rawgeti(L, -3, 3);
-        if (!lua_rawequal(L, -1, -2))
+        // Only Freezer populates these private records. Inspect the live
+        // Lua closure without pushing four stack values per upvalue per VI.
+        // No allocations or Lua calls while the pointers are in use.
+        Table* check = hvalue(luaH_getint(hvalue(s2v(L->top.p - 1)), i));
+        const LClosure* fn = clLvalue(luaH_getint(check, 1));
+        int up = static_cast<int>(ivalue(luaH_getint(check, 2)));
+        const TValue* actual = fn->upvals[up - 1]->v.p;
+        const TValue* expected = luaH_getint(check, 3);
+        if (!(ttisnil(expected) ? ttisnil(actual) : luaV_rawequalobj(actual, expected)))
         {
-            lua_rawgeti(L, -4, 4);
-            error = std::string(lua_tostring(L, -1)) + " changed after the game started (keep what changes in state{...}: "
+            error = std::string(getstr(tsvalue(luaH_getint(check, 4)))) + " changed after the game started (keep what changes in state{...}: "
                                                         "a rollback or a save state wouldn't bring it back)";
             lua_settop(L, top);
             return false;
         }
-        lua_pop(L, 4);
     }
     lua_settop(L, top);
     return true;

@@ -92,6 +92,7 @@ struct Machine
     // who wrote the host's stream, as this machine saw it at the end of each frame
     std::vector<uint8_t> hostStreamBy;
     std::atomic<int> logEvents{0};
+    std::atomic<int> timingReports{0};
     // pak switches as the core gets them: (frame fetched, port, pak)
     std::vector<std::array<int, 3>> paks;
     // rollback, as the stand-in core saw it
@@ -150,6 +151,10 @@ static void on_event(Machine& m, const Event& event)
     case EventType::Resync:
         m.resyncEvents++;
         std::printf("  [%s] back in sync: %s\n", m.label, event.text.c_str());
+        break;
+    case EventType::Timing:
+        m.timingReports++;
+        std::printf("  [%s] %s\n", m.label, event.text.c_str());
         break;
     case EventType::Log:
     case EventType::ModsReceived:
@@ -773,8 +778,7 @@ struct Scenario
     std::string internalName;
     Mode mode = Mode::Lockstep;
     bool playerIsAuthority = false;
-    uint8_t hostLag = 2;
-    uint8_t playerLag = 3;
+    uint8_t lag = 2;
     // leave the lag to the host's automatic lag instead of fixing it
     bool autoLag = false;
     // how long the player's frames take to emulate
@@ -857,6 +861,11 @@ static bool run(const Scenario& scenario)
         return false;
     }
     host.session->SetGameData(game);
+    if (!scenario.autoLag)
+    {
+        // Set the room delay before the guests arrive.
+        host.session->SetLag(scenario.lag);
+    }
     info.name = "Player";
     if (!player.session->Join(g_address, scenario.port, info, error))
     {
@@ -947,12 +956,7 @@ static bool run(const Scenario& scenario)
     host.session->SetPorts(HostPlayer, 0x1);
     host.session->SetPorts(player.id, 0x4); // port 3
     host.session->SetPorts(spectator.id, 0x0);
-    if (!scenario.autoLag)
-    {
-        host.session->SetLag(HostPlayer, scenario.hostLag);
-        host.session->SetLag(player.id, scenario.playerLag);
-    }
-    else
+    if (scenario.autoLag)
     {
         // the host sets the lag about once a second, from what it measures
         std::this_thread::sleep_for(1500ms);
@@ -1442,7 +1446,7 @@ int main()
                 {
                     continue;
                 }
-                if (host.seen[f][0] != expected(HostPlayer, 2, f) || host.seen[f][2] != expected(player.id, 3, f))
+                if (host.seen[f][0] != expected(HostPlayer, 2, f) || host.seen[f][2] != expected(player.id, 2, f))
                 {
                     std::printf("  WRONG INPUT frame %u\n", f);
                     return false;
@@ -1592,6 +1596,51 @@ int main()
         scenarios.push_back(s);
     }
 
+    // Change everyone's lag during play, then return to the loopback
+    // estimate without waiting for a manual delay to decay one frame at a time.
+    {
+        Scenario s;
+        s.name = "Lockstep with manual lag and a return to Auto";
+        s.port = 47151;
+        s.autoLag = true;
+        s.during = [](Machine& host, Machine& player, Machine&) {
+            wait_frame(host, 150);
+            host.session->SetLag(7);
+            wait_frame(host, 300);
+            player.session->SetLag(1); // only the host can change it
+            wait_frame(host, 500);
+            host.session->SetLag(std::nullopt);
+        };
+        s.check = [](Machine& host, Machine& player, Machine&) {
+            SessionInfo info = host.session->GetInfo();
+            if (info.manualLag || info.Find(HostPlayer)->lag != 0 || info.Find(player.id)->lag != 0)
+            {
+                std::printf("  FAIL: both players should be back on Auto\n");
+                return false;
+            }
+            if (!host.timingReports || !player.timingReports)
+            {
+                std::printf("  FAIL: missing local frame timing reports\n");
+                return false;
+            }
+            for (unsigned f = 350; f < 700; f++)
+            {
+                if ((f >= 480 && f < 550) || host.seen[f][0] == NotRead)
+                {
+                    continue;
+                }
+                unsigned lag = f < 500 ? 7 : 0;
+                if (host.seen[f][0] != default_input(HostPlayer, f - lag) || host.seen[f][2] != default_input(player.id, f - lag))
+                {
+                    std::printf("  FAIL: expected %u frames of shared lag at frame %u\n", lag, f);
+                    return false;
+                }
+            }
+            return true;
+        };
+        scenarios.push_back(s);
+    }
+
     // Lockstep with the automatic lag: on loopback the delay fits in the
     // spare time of every frame, so nobody needs any lag.
     {
@@ -1679,8 +1728,7 @@ int main()
         s.spectatorBlipAt    = 900;
         s.port = 47129;
         s.mode = Mode::Rollback;
-        s.hostLag = 0;
-        s.playerLag = 0;
+        s.lag = 0;
         s.inputOf = changing_input;
         s.during = [](Machine& host, Machine&, Machine&) {
             std::this_thread::sleep_for(5s);
@@ -1733,8 +1781,7 @@ int main()
         s.name = "Rollback, a player leaves mid-game";
         s.port = 47131;
         s.mode = Mode::Rollback;
-        s.hostLag = 0;
-        s.playerLag = 0;
+        s.lag = 0;
         s.inputOf = changing_input;
         s.playerLeavesAt = 400;
         s.check = [rolledBack](Machine& host, Machine& player, Machine& spectator) {
@@ -1762,8 +1809,7 @@ int main()
         s.name = "Rollback, then Lockstep, Authority and Rollback again";
         s.port = 47132;
         s.mode = Mode::Rollback;
-        s.hostLag = 0;
-        s.playerLag = 0;
+        s.lag = 0;
         s.inputOf = changing_input;
         s.during = [](Machine& host, Machine& player, Machine&) {
             std::this_thread::sleep_for(3s);
@@ -1901,8 +1947,7 @@ int main()
         s.port = 47141;
         s.sendGame = true;
         s.mode = Mode::Rollback;
-        s.hostLag = 0;
-        s.playerLag = 0;
+        s.lag = 0;
         s.inputOf = changing_input;
         s.dropPercent = 20;
         scenarios.push_back(s);
@@ -2026,8 +2071,7 @@ int main()
         s.name = "Rollback with 25 ms of delay each way, the host loads states";
         s.port = 47147;
         s.mode = Mode::Rollback;
-        s.hostLag = 0;
-        s.playerLag = 0;
+        s.lag = 0;
         s.delayMs = 25;
         s.inputOf = changing_input;
         s.during = [states](Machine& host, Machine&, Machine&) {
@@ -2047,8 +2091,7 @@ int main()
         s.name = "Rollback with 25 ms of delay and 20% of input packets lost, the host loads states";
         s.port = 47148;
         s.mode = Mode::Rollback;
-        s.hostLag = 0;
-        s.playerLag = 0;
+        s.lag = 0;
         s.delayMs = 25;
         s.dropPercent = 20;
         s.inputOf = changing_input;
@@ -2071,8 +2114,7 @@ int main()
         s.name = "Rollback, a player leaves while a state is on its way";
         s.port = 47149;
         s.mode = Mode::Rollback;
-        s.hostLag = 0;
-        s.playerLag = 0;
+        s.lag = 0;
         s.inputOf = changing_input;
         // (they leave once part of it arrived, see below)
         s.playerLeavesAt = Frames - 1;
@@ -2148,6 +2190,62 @@ int main()
     }
 
     bool ok = true;
+
+    // The host can change the shared override only in the two modes
+    // that delay input. Keep it for the next switch back, including zero.
+    {
+        Session session({});
+        std::string error;
+        if (!session.Host(47152, {"Host", "v1", "rsp", "gfx", ""}, "Test Game", "ABC", "", error))
+        {
+            std::printf("  FAIL: lag test host: %s\n", error.c_str());
+            return 1;
+        }
+        session.SetLag(255);
+        bool valid = session.GetInfo().Find(HostPlayer)->lag == MaxLag;
+        for (Mode mode : {Mode::Authority, Mode::Golf})
+        {
+            set_mode(session, mode, HostPlayer);
+            session.SetLag(3);
+            SessionInfo info = session.GetInfo();
+            valid &= info.manualLag == MaxLag && info.Find(HostPlayer)->lag == 0;
+        }
+        set_mode(session, Mode::Rollback, HostPlayer);
+        valid &= session.GetInfo().Find(HostPlayer)->lag == MaxLag;
+        session.SetPorts(HostPlayer, 0);
+        valid &= session.GetInfo().Find(HostPlayer)->lag == 0;
+        session.SetPorts(HostPlayer, 1);
+        valid &= session.GetInfo().Find(HostPlayer)->lag == MaxLag;
+        session.SetLag(0);
+        valid &= session.GetInfo().manualLag == 0;
+        session.SetLag(std::nullopt);
+        valid &= !session.GetInfo().manualLag;
+        if (!valid)
+        {
+            std::printf("  FAIL: session lag across mode and port changes\n");
+            ok = false;
+        }
+        session.Leave();
+    }
+
+    // A delay Auto had to restore immediately shouldn't be tried again
+    // every few seconds. Increases and larger improvements still get through.
+    {
+        std::printf("=== Lockstep retries a failed lag reduction less often\n");
+        LagState lag{2};
+        auto checks = [&lag](int count, uint8_t needed) {
+            for (int i = 0; i < count; i++)
+            {
+                lag.Update(needed, true);
+            }
+            return lag.automatic;
+        };
+        bool good = checks(2, 1) == 2 && checks(1, 1) == 1 && checks(1, 2) == 2 &&
+                    checks(14, 1) == 2 && checks(1, 1) == 1 && checks(1, 2) == 2 &&
+                    checks(3, 0) == 1 && checks(1, 2) == 2 && checks(1, 3) == 3;
+        std::printf("  %s\n", good ? "PASS" : "FAIL");
+        ok = good && ok;
+    }
 
     // The MD5 the host's game is checked with: the standard's, over the N64's
     // byte order (a .v64 or .n64 ROM hashes like its .z64, as in the core)

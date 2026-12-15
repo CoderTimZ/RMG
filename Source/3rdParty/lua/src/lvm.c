@@ -1145,7 +1145,12 @@ void luaV_finishOp (lua_State *L) {
 /* fetch an instruction and prepare its execution */
 #define vmfetch()	{ \
   if (l_unlikely(trap)) {  /* stack reallocation or hooks? */ \
-    trap = luaG_traceexec(L, pc);  /* handle hooks */ \
+    /* RMG uses a count hook to budget every script instruction. */	\
+    if (L->hookmask == LUA_MASKCOUNT && L->hookcount > 1) { \
+      ci->u.l.savedpc = pc + 1; \
+      --L->hookcount; \
+    } else \
+      trap = luaG_traceexec(L, pc);  /* handle hooks */ \
     updatebase(ci);  /* correct stack */ \
   } \
   i = *(pc++); \

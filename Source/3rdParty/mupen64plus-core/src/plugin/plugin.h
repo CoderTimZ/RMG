@@ -150,8 +150,11 @@ extern const execution_hook_functions execution;
 extern uint8_t execution_hooks[EXECUTION_HOOK_MAPS][EXECUTION_HOOK_WORDS / 8];
 extern uint8_t execution_hook_pages[EXECUTION_HOOK_MAPS][EXECUTION_HOOK_PAGES / 8];
 
-/* The same pages a byte each (nonzero while the page has a hook of the kind), for the dynamic recompiler's code to
- * index, and how many pages have one of each kind */
+/* The recompiler checks a smaller region before jumping to a memory stub.
+ * 128 bytes cover 32 hook bits. The index fits in a zero-extended halfword. */
+#define EXECUTION_HOOK_REGIONS (UINT32_C(0x800000) / 128)
+extern uint8_t execution_hook_regions[EXECUTION_HOOK_MAPS][EXECUTION_HOOK_REGIONS];
+/* A byte for each active page, and a count of those pages per kind. */
 extern uint8_t execution_hook_page_flags[EXECUTION_HOOK_MAPS][EXECUTION_HOOK_PAGES];
 extern unsigned int execution_hook_page_count[EXECUTION_HOOK_MAPS];
 

@@ -30,7 +30,8 @@ A new netplay modeled on [AQZ's](https://github.com/CoderTimZ/NetplayInputPlugin
 
 * **No server needed:** players connect straight to the host over UDP (port 6420 by default). The host's router can be asked to forward the port with UPnP or NAT-PMP.
 * **Four modes,** switchable mid-game: **Lockstep**, **Rollback** (runs ahead on predicted input and rewinds when a guess was wrong), **Authority** (one player writes everyone's input, so only the players who lag fall behind) and **Golf** (like Authority, but whoever starts playing becomes the authority).
-* **Lag is set automatically** from measured round trips, without assuming a frame rate, so it works with the speed limiter off.
+* **Input lag** defaults to Auto, which measures round trips in frames and works with the speed limiter off. In Lockstep and Rollback, the host can set a shared delay of 0–60 frames next to **Mode**, even during play. Step down from 0 to return to **Auto**. The player table shows each player's effective delay.
+* **Troubleshooting slow games** — Each PC writes a `[NETPLAY] Timing` line to its RMG log about every five seconds. Compare the same VI range on both PCs. High busy time points to local work, while input wait can come from the connection or a slower peer. An NTSC game normally runs at about 60 VI/s even when it draws fewer frames.
 * **The host sends what guests are missing:** the game itself and its Game Mods go to guests who don't have them, kept in memory, never written to their disk.
 * **The host is in charge:** its settings apply to everyone, and it can load save states, change the speed and turn the frame limiter on or off for everyone during a game.
 * **Desync detection:** players are told when the games really disagree (not just cosmetic pixels), and the details are logged for debugging.

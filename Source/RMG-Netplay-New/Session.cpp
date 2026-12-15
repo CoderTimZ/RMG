@@ -704,6 +704,7 @@ void Session::SetPorts(uint8_t player, uint8_t ports)
             }
         }
         target->ports = ports;
+        this->ApplyLagLocked();
 
         // a spectator can't be the authority (see SetMode)
         const PlayerInfo* authority = this->info.Find(this->info.authorityPlayer);
@@ -717,29 +718,69 @@ void Session::SetPorts(uint8_t player, uint8_t ports)
     this->Emit(EventType::StateChanged);
 }
 
-#ifdef NETPLAY_NEW_TESTS
-void Session::SetLag(uint8_t player, uint8_t lag)
+void Session::SetLag(std::optional<uint8_t> lag)
 {
     {
         std::lock_guard<std::mutex> lock(this->mutex);
-        if (!this->info.isHost)
+        if (!this->info.isHost || this->ended || !OwnersWrite(this->info.mode))
         {
             return;
         }
-
-        PlayerInfo* target = this->FindPlayerLocked(player);
-        if (target == nullptr)
+        if (lag)
         {
-            return;
+            *lag = std::min(*lag, MaxLag);
         }
-
-        target->lag = std::min<uint8_t>(lag, 60);
-        this->lagStates[player].fixed = true;
+        this->info.manualLag = lag;
+        this->ApplyLagLocked();
         this->BroadcastLocked(this->BuildStateLocked());
     }
     this->Emit(EventType::StateChanged);
 }
-#endif // NETPLAY_NEW_TESTS
+
+// Keep the setting across mode and port changes. Only the effective delay
+// of each controller owner goes on the wire, as it did before.
+void Session::ApplyLagLocked(void)
+{
+    for (PlayerInfo& player : this->info.players)
+    {
+        player.lag = OwnersWrite(this->info.mode) && player.ports != 0
+                         ? this->info.manualLag.value_or(this->lagStates[player.id].automatic)
+                         : 0;
+    }
+}
+
+void LagState::Update(uint8_t needed, bool autoLockstep)
+{
+    // An uneven workload can run smoothly at two frames yet stall every
+    // other VI at one. If a reduction is reversed at the very next check,
+    // wait about 15 seconds before trying that same delay again.
+    if (needed > automatic)
+    {
+        retryChecks = autoLockstep && justLowered && needed == automatic + 1 ? 15 : 0;
+        automatic = needed;
+        lowerChecks = 0;
+        justLowered = false;
+        return;
+    }
+
+    justLowered = false;
+    if (!autoLockstep || needed + 1 < automatic)
+    {
+        retryChecks = 0;
+    }
+    else if (retryChecks > 0)
+    {
+        retryChecks--;
+    }
+
+    lowerChecks = needed < automatic ? lowerChecks + 1 : 0;
+    if (lowerChecks >= 3 && retryChecks == 0)
+    {
+        automatic--;
+        lowerChecks = 0;
+        justLowered = autoLockstep;
+    }
+}
 
 void Session::AdjustLagLocked(void)
 {
@@ -768,6 +809,11 @@ void Session::AdjustLagLocked(void)
     // The lag goes up at once when the network gets slower, and down one
     // frame at a time, only after a few checks in a row say it can, so it
     // doesn't flap. Each step costs a repeated or skipped input frame.
+
+    if (!OwnersWrite(this->info.mode))
+    {
+        return;
+    }
 
     auto hideOf = [this](uint8_t id) -> uint8_t {
         if (id == this->info.myId)
@@ -839,41 +885,18 @@ void Session::AdjustLagLocked(void)
     for (PlayerInfo& player : this->info.players)
     {
         LagState& state = this->lagStates[player.id];
-        bool fixed = false;
-#ifdef NETPLAY_NEW_TESTS
-        fixed = state.fixed;
-#endif // NETPLAY_NEW_TESTS
-        if (player.ports == 0 || fixed)
+        if (player.ports == 0)
         {
-            state.lowerChecks = 0;
+            state = LagState{state.automatic};
             continue;
         }
 
         double frames = this->info.mode == Mode::Rollback ? roundTrip / 2.0 - hideOf(player.id) : lockstepFrames;
-        uint8_t needed = static_cast<uint8_t>(std::clamp(std::ceil(frames - 0.1), 0.0, 60.0));
+        uint8_t needed = static_cast<uint8_t>(std::clamp<double>(std::ceil(frames - 0.1), 0.0, MaxLag));
 
-        uint8_t lag = player.lag;
-        if (needed > lag)
-        {
-            lag = needed;
-            state.lowerChecks = 0;
-        }
-        else if (needed < lag)
-        {
-            if (++state.lowerChecks >= 3)
-            {
-                lag--;
-                state.lowerChecks = 0;
-            }
-        }
-        else
-        {
-            state.lowerChecks = 0;
-        }
-
-        // (shared with everyone in the next state broadcast)
-        player.lag = lag;
+        state.Update(needed, this->info.mode == Mode::Lockstep && !this->info.manualLag);
     }
+    this->ApplyLagLocked();
 
     // players who left
     for (auto it = this->lagStates.begin(); it != this->lagStates.end();)
@@ -935,6 +958,7 @@ bool Session::SetMode(Mode mode, uint8_t authorityPlayer, std::string& error)
         bool golfStarts = mode == Mode::Golf && this->info.mode != Mode::Golf;
         this->info.mode            = mode;
         this->info.authorityPlayer = authorityPlayer;
+        this->ApplyLagLocked();
 
         if (this->gameRunning)
         {
@@ -1398,11 +1422,10 @@ void Session::HandleHostMessage(PeerId peer, uint8_t type, PacketReader& reader,
             }
         }
 
-        // start with the lag the host has
-        const PlayerInfo* host = this->info.Find(HostPlayer);
-        player.lag = host != nullptr ? host->lag : 0;
-
+        // Start with the host's automatic estimate, even if the host chose a fixed lag.
+        this->lagStates[player.id] = LagState{this->lagStates[HostPlayer].automatic};
         this->info.players.push_back(player);
+        this->ApplyLagLocked();
         this->peerPlayers[peer]      = player.id;
         this->playerPeers[player.id] = peer;
 
@@ -2384,6 +2407,12 @@ void Session::OnTick(void)
     // resend what may have been lost, and acknowledge what arrived
     if (this->gameRunning)
     {
+        if (this->timing.elapsedUs >= 5000000)
+        {
+            noticed.push_back({EventType::Timing, this->TimingReportLocked(), {}});
+            this->timing = Timing{this->info.mode};
+        }
+
         if (this->info.isHost)
         {
             for (auto& [player, peer] : this->playerPeers)
@@ -3099,6 +3128,10 @@ void Session::StartGameLocked(Mode mode, const uint8_t owners[4], const std::map
 {
     this->gameRunning    = true;
     this->gameNumber++;
+    for (auto& [id, state] : this->lagStates)
+    {
+        state = LagState{state.automatic};
+    }
     this->margins.clear();
     this->syncReports.clear();
     this->frameSamples.clear();
@@ -3106,6 +3139,7 @@ void Session::StartGameLocked(Mode mode, const uint8_t owners[4], const std::map
     this->sampleNext     = 0;
     this->lastFrameEndUs = 0;
     this->waitedUs       = 0;
+    this->timing         = Timing{mode};
     this->info.playing   = true;
     this->info.mode      = mode;
     this->streams.clear();
@@ -3444,6 +3478,34 @@ void Session::MeasureMarginLocked(Stream& stream, uint32_t frame, bool present, 
     m.samples = std::min<uint32_t>(m.samples + 1, 1000000);
 }
 
+std::string Session::TimingReportLocked(void) const
+{
+    const Timing& t = this->timing;
+    const char* mode = t.mode == Mode::Lockstep ? "Lockstep" : t.mode == Mode::Rollback ? "Rollback" :
+                       t.mode == Mode::Authority ? "Authority" : "Golf";
+    char text[256];
+    std::snprintf(text, sizeof(text),
+                  "Timing through VI %lld (%s): %.1f VI/s over %u VIs, per VI %.2f ms busy (peak %.2f), "
+                  "%.2f ms input wait, %u snapshots, %u re-runs",
+                  static_cast<long long>(this->lastSampled), mode, 1000000.0 * t.frames / t.elapsedUs, t.frames,
+                  t.busyUs / (1000.0 * t.frames), t.peakBusyUs / 1000.0, t.waitUs / (1000.0 * t.frames), t.saves, t.reruns);
+    std::string line = text;
+    for (const PlayerInfo& player : this->info.players)
+    {
+        if (player.ports != 0)
+        {
+            line += ", id " + std::to_string(player.id);
+            if (player.id == this->info.myId)
+                line += " (local)";
+            if (OwnersWrite(t.mode))
+                line += " lag " + std::to_string(player.lag);
+            if (player.id != HostPlayer)
+                line += " ping " + std::to_string(player.ping) + " ms";
+        }
+    }
+    return line;
+}
+
 void Session::SampleFrameLocked(unsigned int busyUs)
 {
     // How long this machine's frames last when it doesn't wait for input,
@@ -3457,6 +3519,15 @@ void Session::SampleFrameLocked(unsigned int busyUs)
     if (this->lastFrameEndUs != 0)
     {
         uint64_t elapsed = now - this->lastFrameEndUs;
+        if (this->timing.mode != this->info.mode)
+        {
+            this->timing = Timing{this->info.mode};
+        }
+        this->timing.frames++;
+        this->timing.elapsedUs += elapsed;
+        this->timing.busyUs += busyUs;
+        this->timing.peakBusyUs = std::max(this->timing.peakBusyUs, busyUs);
+        this->timing.waitUs += this->waitedUs;
         uint32_t frameUs = static_cast<uint32_t>(std::min<uint64_t>(elapsed > this->waitedUs ? elapsed - this->waitedUs : 0, 1000000));
         busyUs = std::min<unsigned int>(busyUs, 1000000);
         if (this->frameSamples.size() < Samples)
@@ -4489,6 +4560,7 @@ int Session::FrameEnd(unsigned int frame, unsigned int busyUs, unsigned int fram
     // a frame re-run after a rollback: nothing waits for it, and it isn't timed
     if (flags & M64P_NETPLAY_NEW_RERUN)
     {
+        this->timing.reruns++;
         return (this->ended || !this->gameRunning) ? -1 : 0;
     }
 
@@ -4796,6 +4868,7 @@ void Session::Snapshot(unsigned int frame, int kept)
     std::lock_guard<std::mutex> lock(this->mutex);
     if (kept)
     {
+        this->timing.saves++;
         this->snapshots.insert(frame);
     }
     else

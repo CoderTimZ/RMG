@@ -27,6 +27,16 @@ constexpr int MaxDepth = 64;
 // can't be written; out then has a part of it.
 bool Write(lua_State* L, int index, std::vector<uint8_t>& out, std::string& error, const char* name = "state");
 
+// Reuse an identical table at the top of the stack between netplay checks.
+class Cache
+{
+  public:
+    bool Append(lua_State* L, std::vector<uint8_t>& out, std::string& error, const char* name);
+
+  private:
+    std::vector<uint8_t> layout, encoded;
+};
+
 // Reads a value Write wrote from data (at most size bytes), pushing it. Returns how many bytes it took, or 0 (pushing
 // nothing) if they aren't one.
 size_t Read(lua_State* L, const uint8_t* data, size_t size, std::string& error);

@@ -20,6 +20,7 @@
 #include <QMap>
 #include <QNetworkReply>
 #include <QPushButton>
+#include <QSpinBox>
 #include <QString>
 #include <QTableWidget>
 
@@ -112,6 +113,8 @@ class NetplaySessionWindow : public QDialog
     QTableWidget* playerTable;
     QLabel* startReasonLabel;
     QComboBox* modeComboBox;
+    QLabel* lagLabel;
+    QSpinBox* lagSpinBox;
     QPushButton* gameModsButton;
     QPushButton* pauseButton;
     QPushButton* startButton;

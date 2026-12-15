@@ -247,7 +247,8 @@ NetplaySessionWindow::NetplaySessionWindow(QWidget* parent, const QMap<QString, 
     {
         this->playerTable->horizontalHeader()->setSectionResizeMode(column, QHeaderView::ResizeToContents);
     }
-    this->playerTable->horizontalHeaderItem(ColumnLag)->setToolTip("Input delay in frames, set automatically from the measured pings (1 frame is about 17 ms)");
+    this->playerTable->horizontalHeaderItem(ColumnLag)->setToolTip(
+        "Current input delay in frames. Auto can use different delays in Rollback.");
     this->playerTable->horizontalHeaderItem(ColumnPing)->setToolTip("Round trip time to the host");
     this->playerTable->horizontalHeaderItem(ColumnInputBy)->setToolTip("Whose computer writes this player's input during the game");
 
@@ -257,6 +258,14 @@ NetplaySessionWindow::NetplaySessionWindow(QWidget* parent, const QMap<QString, 
                                    "game goes back to correct a wrong guess, so there's less input delay.\n"
                                    "Authority: one player sends everyone's input; only players who lag fall behind.\n"
                                    "Golf: like Authority, but whoever starts playing becomes the authority.");
+    this->lagLabel = new QLabel("&Lag:", this);
+    this->lagSpinBox = new QSpinBox(this);
+    this->lagLabel->setBuddy(this->lagSpinBox);
+    this->lagSpinBox->setRange(-1, NetplayNew::MaxLag);
+    this->lagSpinBox->setSpecialValueText("Auto");
+    this->lagSpinBox->setValue(-1);
+    this->lagSpinBox->setKeyboardTracking(false);
+    this->lagSpinBox->setToolTip("Set the input delay in frames for everyone. Step down from 0 for Auto.");
     this->gameModsButton = new QPushButton("Game Mods...", this);
     this->gameModsButton->setToolTip("Everyone plays with the host's Game Mods and settings; the settings that are "
                                      "each player's own stay with each player");
@@ -275,6 +284,8 @@ NetplaySessionWindow::NetplaySessionWindow(QWidget* parent, const QMap<QString, 
     QHBoxLayout* buttons = new QHBoxLayout();
     buttons->addWidget(new QLabel("Mode:", this));
     buttons->addWidget(this->modeComboBox);
+    buttons->addWidget(this->lagLabel);
+    buttons->addWidget(this->lagSpinBox);
     buttons->addWidget(this->startReasonLabel, 1);
     buttons->addWidget(this->gameModsButton);
     buttons->addWidget(this->pauseButton);
@@ -289,6 +300,9 @@ NetplaySessionWindow::NetplaySessionWindow(QWidget* parent, const QMap<QString, 
     layout->addWidget(this->logList);
 
     connect(this->modeComboBox, &QComboBox::activated, this, &NetplaySessionWindow::on_modeComboBox_activated);
+    connect(this->lagSpinBox, &QSpinBox::valueChanged, this, [this](int value) {
+        this->session->SetLag(value < 0 ? std::nullopt : std::optional<uint8_t>(value));
+    });
     connect(this->gameModsButton, &QPushButton::clicked, this, &NetplaySessionWindow::on_gameModsButton_clicked);
     connect(this->pauseButton, &QPushButton::clicked, this, &NetplaySessionWindow::on_pauseButton_clicked);
     connect(this->startButton, &QPushButton::clicked, this, &NetplaySessionWindow::on_startButton_clicked);
@@ -626,6 +640,10 @@ void NetplaySessionWindow::handleEvent(const NetplayNew::Event& event)
         this->log(text);
         break;
 
+    case NetplayNew::EventType::Timing:
+        LogFileWrite("[NETPLAY] " + text);
+        return;
+
     case NetplayNew::EventType::GameReceived:
         this->useReceivedGame(text);
         break;
@@ -820,19 +838,15 @@ void NetplaySessionWindow::refresh(void)
             portItem->setToolTip(QString("N64 controller port %1").arg(i + 1));
         }
 
-        // the lag is set automatically (see Session::AdjustLagLocked); shown for information
+        QTableWidgetItem* lagItem = this->playerTable->item(row, ColumnLag);
+        if (lagItem == nullptr)
         {
-            QTableWidgetItem* lagItem = this->playerTable->item(row, ColumnLag);
-            if (lagItem == nullptr)
-            {
-                lagItem = new QTableWidgetItem();
-                lagItem->setFlags(Qt::ItemIsEnabled);
-                this->playerTable->setItem(row, ColumnLag, lagItem);
-            }
-            bool lagMatters = player.ports != 0 && NetplayNew::OwnersWrite(info.mode);
-            lagItem->setText(lagMatters ? QString::number(player.lag) : QString("-"));
-            lagItem->setToolTip(NetplayNew::OwnersWrite(info.mode) ? QString() : "Lag is only used in Lockstep and Rollback modes");
+            lagItem = new QTableWidgetItem();
+            lagItem->setFlags(Qt::ItemIsEnabled);
+            this->playerTable->setItem(row, ColumnLag, lagItem);
         }
+        bool lagMatters = player.ports != 0 && NetplayNew::OwnersWrite(info.mode);
+        lagItem->setText(lagMatters ? QString::number(player.lag) : QString("-"));
 
         QTableWidgetItem* pingItem = this->playerTable->item(row, ColumnPing);
         if (pingItem == nullptr)
@@ -909,6 +923,16 @@ void NetplaySessionWindow::refresh(void)
     }
 
     this->updatingTable = false;
+
+    bool showLag = isHost && NetplayNew::OwnersWrite(info.mode);
+    this->lagLabel->setVisible(showLag);
+    this->lagSpinBox->setVisible(showLag);
+    int lag = info.manualLag ? *info.manualLag : -1;
+    if (showLag && this->lagSpinBox->value() != lag)
+    {
+        QSignalBlocker blocker(this->lagSpinBox);
+        this->lagSpinBox->setValue(lag);
+    }
 
     // mode: the host can change it at any time, also during a game
     // (not rebuilt while its list is open, which the refresh timer would close)

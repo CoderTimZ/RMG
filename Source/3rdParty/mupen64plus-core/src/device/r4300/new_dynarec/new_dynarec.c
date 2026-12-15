@@ -2185,7 +2185,7 @@ static unsigned int hshift(uint32_t address)
 }
 
 /* Execution hooks: the loads and stores below call the Read and Write hooks as the interpreters do (see
- * mips_instructions.def). The compiled code comes here for RDRAM too when the page has a hook of the kind (see
+ * mips_instructions.def). The compiled code comes here for RDRAM too when the region has a hook of the kind (see
  * emit_execution_hook_check). pcaddr is the address after the instruction, with bit 0 set in a delay slot. If a
  * hook jumps, or the hooks or code change, the block is left after the instruction (see execution_resume). */
 #define EXECUTION_STUB_PC(pcaddr) ((((uint32_t)(pcaddr)) & ~UINT32_C(1)) - 4)
@@ -6809,8 +6809,8 @@ void shift_assemble(int i,struct regstat *i_regs)
 }
 #endif
 
-/* Execution hooks: a jne (for add_stub, to the load or store function, which calls the hooks) taken when the page
- * of the address in r has a hook of the kind. The page is the address's bits 12-22, as execution_hooked() takes them,
+/* Execution hooks: a jne (for add_stub, to the load or store function, which calls the hooks) taken when the region
+ * of the address in r has a hook of the kind. Use bits 7-22, within the low 23 bits used by execution_hooked(),
  * so this works for TLB-mapped addresses too. Uses r13 and r14, which the register allocator never hands out. Emitted
  * only while some page has a hook of the kind (see exec_hooks_read). */
 #if NEW_DYNAREC == NEW_DYNAREC_X64
@@ -6818,21 +6818,21 @@ static intptr_t emit_execution_hook_check(int r,int kind)
 {
   intptr_t jaddr;
   assert(r>=0&&r<8);
-  emit_lea_rip((intptr_t)execution_hook_page_flags[kind],R14);
+  emit_lea_rip((intptr_t)execution_hook_regions[kind],R14);
   assem_debug("mov %%%s,%%r13d",regname[r]);
   output_rex(0,0,0,1);
   output_byte(0x89);
   output_modrm(3,R13&7,r);
-  assem_debug("shr $12,%%r13d");
+  assem_debug("shr $7,%%r13d");
   output_rex(0,0,0,1);
   output_byte(0xC1);
   output_modrm(3,R13&7,5);
-  output_byte(12);
-  assem_debug("and $%d,%%r13d",EXECUTION_HOOK_PAGES-1);
-  output_rex(0,0,0,1);
-  output_byte(0x81);
-  output_modrm(3,R13&7,4);
-  output_w32(EXECUTION_HOOK_PAGES-1);
+  output_byte(7);
+  assem_debug("movzwl %%r13w,%%r13d");
+  output_rex(0,1,0,1);
+  output_byte(0x0F);
+  output_byte(0xB7);
+  output_modrm(3,R13&7,R13&7);
   assem_debug("cmpb $0,(%%r14,%%r13)");
   output_rex(0,0,1,1);
   output_byte(0x80);
