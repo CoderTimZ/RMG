@@ -42,6 +42,7 @@
 #include <mutex>
 #include <random>
 #include <sstream>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -730,8 +731,27 @@ static void test_stop(void)
     test_speed_limiter(true);
 }
 
+static std::mutex l_TestMutex;
+static std::string l_TestName;
+
+CORE_EXPORT std::string CoreGameModsTestName()
+{
+    std::lock_guard lock(l_TestMutex);
+    return l_TestName;
+}
+
 static void test_log(const char* line)
 {
+    // The test runner's START and completion records delimit the test even
+    // when a new save state resets the emulated frame counter.
+    const std::string_view record(line);
+    if (record.starts_with("START ") || record.starts_with("PASS ") ||
+        record.starts_with("FAIL ") || record.starts_with("ABORT ") || record == "DONE")
+    {
+        std::lock_guard lock(l_TestMutex);
+        l_TestName = record.starts_with("START ") ? record.substr(6) : std::string_view{};
+    }
+
     if (l_TestLog.is_open())
     {
         l_TestLog << line << '\n';

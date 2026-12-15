@@ -99,6 +99,9 @@ void CoreSetGameModsServer(const CoreGameModsServer& server);
 void CoreGameModsServerReceived(int generation, const std::string& text);
 void CoreGameModsServerStatus(int generation, bool connected, const std::string& why);
 
+// Current Game Mods test, or empty between tests. Safe on the render thread.
+std::string CoreGameModsTestName();
+
 #ifdef CORE_INTERNAL
 // called on the emulation thread right before a game starts: the core gets
 // the Game Mods' callbacks, and starts them with the game

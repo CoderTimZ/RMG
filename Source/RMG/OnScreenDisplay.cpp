@@ -11,7 +11,12 @@
 
 #include <RMG-Core/Settings.hpp>
 #include <RMG-Core/Osd.hpp>
+#include <RMG-Core/GameMods.hpp>
+#include <QFile>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QPainter>
+#include <QFontDatabase>
 #include <algorithm>
 #include <mutex>
 
@@ -57,11 +62,77 @@ static bool message_visible()
         std::chrono::high_resolution_clock::now() - l_MessageTime < std::chrono::seconds(l_MessageDuration);
 }
 
+// N64TEST_OSD optionally maps test names to {heading, title} in UTF-8 JSON.
+// Test captions last for the whole test, independent of notification settings.
+static QJsonObject l_Captions;
+static QString l_CaptionName;
+static QImage l_Caption;
+static QSize l_CaptionSize;
+
+static bool test_caption(QSize size, RmgOsdImage* image)
+{
+    if (l_Captions.isEmpty())
+        return false;
+    const QString name = QString::fromStdString(CoreGameModsTestName());
+    if (name.isEmpty() || !l_Captions.contains(name))
+        return false;
+    if (name != l_CaptionName || size != l_CaptionSize)
+    {
+        const QJsonObject caption = l_Captions.value(name).toObject();
+        const QString heading = caption.value("heading").toString(name);
+        const QString title = caption.value("title").toString();
+        const int margin = std::max(1, std::min(size.width() / 23, size.height() / 16));
+        const int unit = qRound(0.6 * margin);
+        const int width = std::max(1, size.width() - 2 * margin - unit);
+        QFont small, large;
+        small.setFamilies({QStringLiteral("Cascadia Mono"), QStringLiteral("Consolas"),
+                           QFontDatabase::systemFont(QFontDatabase::FixedFont).family()});
+        small.setPixelSize(std::max(1, unit * 3 / 4));
+        small.setWeight(QFont::DemiBold);
+        large.setPixelSize(unit);
+        large.setBold(true);
+        const int flags = Qt::AlignCenter | Qt::TextWordWrap;
+        const auto measure = [&](const QFont& font, const QString& text) {
+            return QFontMetrics(font).boundingRect(QRect(0, 0, width, size.height()), flags, text).height();
+        };
+        const int top = measure(small, heading);
+        // Leave space for gameplay even on a narrow window with a long title.
+        while (large.pixelSize() > 1 && measure(large, title) > size.height() / 5)
+            large.setPixelSize(large.pixelSize() - 1);
+        const int bottom = measure(large, title);
+        l_Caption = QImage(QSize(width + unit, top + bottom + unit).boundedTo(size),
+                           QImage::Format_RGBA8888_Premultiplied);
+        if (l_Caption.isNull())
+            return false;
+        l_Caption.fill(Qt::transparent);
+        QPainter painter(&l_Caption);
+        painter.setRenderHint(QPainter::Antialiasing);
+        painter.setPen(Qt::NoPen);
+        painter.setBrush(QColor(9, 16, 32, 222));
+        painter.drawRoundedRect(l_Caption.rect(), unit / 2, unit / 2);
+        painter.setFont(small);
+        painter.setPen(QColor(116, 231, 255));
+        painter.drawText(QRect(unit / 2, unit / 3, width, top), flags, heading);
+        painter.setFont(large);
+        painter.setPen(Qt::white);
+        painter.drawText(QRect(unit / 2, unit / 2 + top, width, bottom), flags, title);
+        l_CaptionSize = size;
+        l_CaptionName = name;
+    }
+    image->pixels = l_Caption.constBits();
+    image->key = l_Caption.cacheKey();
+    image->width = l_Caption.width();
+    image->height = l_Caption.height();
+    image->x = (size.width() - l_Caption.width()) / 2;
+    image->y = std::max(0, size.height() - l_Caption.height() - size.height() / 28);
+    return true;
+}
+
 static void get_overlay(unsigned width, unsigned height, RmgOsdImage* image)
 {
     std::lock_guard lock(l_Mutex);
     *image = {};
-    if (!message_visible() || !width || !height)
+    if (!width || !height || test_caption(QSize(width, height), image) || !message_visible())
         return;
 
     // Only the render thread modifies the image, so the plugin can upload
@@ -110,6 +181,12 @@ bool OnScreenDisplayInit(bool vulkan)
     l_Vulkan = vulkan;
     if (vulkan)
     {
+        if (qEnvironmentVariableIsSet("N64TEST") && qEnvironmentVariableIsSet("N64TEST_OSD"))
+        {
+            QFile file(qEnvironmentVariable("N64TEST_OSD"));
+            if (file.open(QIODevice::ReadOnly))
+                l_Captions = QJsonDocument::fromJson(file.readAll()).object();
+        }
         l_Initialized = CorePluginsSetOsdCallback(get_overlay);
         return l_Initialized;
     }
@@ -139,6 +216,9 @@ void OnScreenDisplayShutdown(void)
     {
         CorePluginsSetOsdCallback(nullptr);
         l_Overlay = {};
+        l_Caption = {};
+        l_CaptionName.clear();
+        l_Captions = {};
     }
     else
     {
