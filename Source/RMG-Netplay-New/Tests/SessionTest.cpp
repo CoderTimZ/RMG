@@ -548,7 +548,7 @@ static void emulate(Machine& m, bool isHost, InputFunction inputOf)
 
         // like the core, a frame sometimes can't be saved before the game
         // reads its input (an RSP task was running); it gets no snapshot
-        if (want && frame % 11 != 5)
+        if (want && frame % 11 != 5 && cb->snapshot_needed(cb->context, frame))
         {
             snapshots.push_back({frame, state, m.paks.size()});
             cb->snapshot(cb->context, frame, 1);
@@ -2226,6 +2226,52 @@ int main()
             ok = false;
         }
         session.Leave();
+    }
+
+    // Hold back the guest's input until after the host requests a snapshot.
+    // The host hasn't sampled its own zero-lag input at the safe point.
+    {
+        std::printf("=== Rollback input arrives before the snapshot\n");
+        Session host({}), guest({});
+        std::string error;
+        LocalInfo player{"Guest", "v1", "rsp", "gfx", ""};
+        if (!host.Host(47153, {"Host", "v1", "rsp", "gfx", ""}, "Test Game", "ABC", "", error) ||
+            !guest.Join(g_address, 47153, player, error) ||
+            !wait_for(5, [&]() { return guest.GetInfo().myId != NoPlayer && host.GetInfo().players.size() == 2; }))
+        {
+            std::printf("  FAIL: snapshot test join: %s\n", error.c_str());
+            return 1;
+        }
+        guest.SetHasGame(true, player);
+        host.SetPorts(HostPlayer, 1);
+        host.SetPorts(guest.GetInfo().myId, 2);
+        set_mode(host, Mode::Rollback, HostPlayer);
+        host.SetLag(0);
+        if (!wait_for(5, [&]() { return host.CanStart(error); }) || !host.Start({}, error) ||
+            !wait_for(5, [&]() { return guest.GetInfo().playing; }))
+        {
+            std::printf("  FAIL: snapshot test start: %s\n", error.c_str());
+            return 1;
+        }
+
+        const auto* local = host.GetCallbacks();
+        const auto* remote = guest.GetCallbacks();
+        unsigned confirmed = 0;
+        int want = 0;
+        bool valid = local->rollback(local->context, 0, &confirmed, &want) == -1 && want &&
+                     local->snapshot_needed(local->context, 0);
+        m64p_netplay_new_input input[4]{};
+        remote->sample(remote->context, 0, input);
+        valid &= wait_for(5, [&]() { return !local->snapshot_needed(local->context, 0); });
+        // The next remote frame is still missing. Once it arrives ahead of
+        // the boundary, the host shouldn't request a snapshot at all.
+        local->sample(local->context, 0, input);
+        valid &= local->snapshot_needed(local->context, 1);
+        remote->sample(remote->context, 1, input);
+        valid &= wait_for(5, [&]() { return !local->snapshot_needed(local->context, 1); });
+        valid &= local->rollback(local->context, 1, &confirmed, &want) == -1 && !want && confirmed == 1;
+        std::printf("  %s\n", valid ? "PASS" : "FAIL");
+        ok = valid && ok;
     }
 
     // A delay Auto had to restore immediately shouldn't be tried again

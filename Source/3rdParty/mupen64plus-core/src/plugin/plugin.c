@@ -190,6 +190,9 @@ typedef void (*ptr_LoadRdpState)(const void* data);
 static ptr_RdpStateSize l_rdpStateSize = NULL;
 static ptr_SaveRdpState l_saveRdpState = NULL;
 static ptr_LoadRdpState l_loadRdpState = NULL;
+typedef int (*ptr_RdpSnapshot)(unsigned int slot);
+static ptr_RdpSnapshot l_saveRdpSnapshot = NULL;
+static ptr_RdpSnapshot l_loadRdpSnapshot = NULL;
 
 /* Optional: the same for an RSP plugin's state between tasks (an LLE plugin's
  * registers, the HLE plugin's own state and its fallback's) */
@@ -234,6 +237,18 @@ void plugin_load_rdp_state(const void* data)
         l_loadRdpState(data);
 }
 
+int plugin_save_rdp_snapshot(unsigned int slot)
+{
+    if (l_saveRdpSnapshot == NULL || l_loadRdpSnapshot == NULL)
+        return 0;
+    return l_saveRdpSnapshot(slot) ? 1 : -1;
+}
+
+int plugin_load_rdp_snapshot(unsigned int slot)
+{
+    return l_loadRdpSnapshot != NULL && l_loadRdpSnapshot(slot);
+}
+
 // Handy macro to avoid code bloat when loading symbols
 #define GET_FUNC(type, field, name) \
     ((field = (type)osal_dynlib_getproc(plugin_handle, name)) != NULL)
@@ -262,6 +277,8 @@ static void plugin_disconnect_gfx(void)
     l_rdpStateSize = NULL;
     l_saveRdpState = NULL;
     l_loadRdpState = NULL;
+    l_saveRdpSnapshot = NULL;
+    l_loadRdpSnapshot = NULL;
     l_GfxAttached = 0;
     l_mainRenderCallback = NULL;
 }
@@ -307,6 +324,9 @@ static m64p_error plugin_connect_gfx(m64p_dynlib_handle plugin_handle)
         l_rdpStateSize = (ptr_RdpStateSize)osal_dynlib_getproc(plugin_handle, "RdpStateSize");
         l_saveRdpState = (ptr_SaveRdpState)osal_dynlib_getproc(plugin_handle, "SaveRdpState");
         l_loadRdpState = (ptr_LoadRdpState)osal_dynlib_getproc(plugin_handle, "LoadRdpState");
+
+        l_saveRdpSnapshot = (ptr_RdpSnapshot)osal_dynlib_getproc(plugin_handle, "SaveRdpSnapshot");
+        l_loadRdpSnapshot = (ptr_RdpSnapshot)osal_dynlib_getproc(plugin_handle, "LoadRdpSnapshot");
 
         /* check the version info */
         (*gfx.getVersion)(&PluginType, &PluginVersion, &APIVersion, NULL, NULL);

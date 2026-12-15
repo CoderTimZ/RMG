@@ -375,7 +375,7 @@ typedef struct {
  * same point of the game. Anyone can save one; that changes nothing in the
  * game. */
 
-#define M64P_NETPLAY_NEW_API_VERSION 0x010C00
+#define M64P_NETPLAY_NEW_API_VERSION 0x010D00
 
 /* the largest message send_message() takes */
 #define M64P_NETPLAY_NEW_MAX_MESSAGE 32768
@@ -483,6 +483,11 @@ typedef struct {
    * or a frame to go back to: one the core saved (see snapshot) and hasn't
    * dropped. The frontend forgets the core's saves after that frame. */
   int (*rollback)(void* context, unsigned int next_frame, unsigned int* confirmed, int* snapshot);
+
+  /* Optional, called just before taking a requested snapshot. Return 0
+   * if the input arrived while waiting for a safe point. This query must
+   * not advance the session or consume a pending rollback. */
+  int (*snapshot_needed)(void* context, unsigned int frame);
 
   /* The core saved the machine's state at the start of frame (kept = 1),
    * or dropped that save (kept = 0) */

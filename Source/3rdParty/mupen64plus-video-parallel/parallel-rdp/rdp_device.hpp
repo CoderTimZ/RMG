@@ -149,8 +149,9 @@ public:
 	// saving and restoring the emulated machine. Both wait for the GPU.
 	// The upscaled copies of RDRAM aren't included.
 	size_t get_hidden_state_size() const;
-	void save_hidden_state(void *data);
-	void load_hidden_state(const void *data);
+	// With a snapshot, the bytes stay in its device buffer instead of data.
+	bool save_hidden_state(void *data, Vulkan::BufferHandle *snapshot);
+	void load_hidden_state(const void *data, const Vulkan::BufferHandle *snapshot);
 	// the count the RDP's noise is seeded from (see Renderer); only valid
 	// while nothing is waiting to be drawn (after save/load_hidden_state)
 	uint32_t get_noise_index() const { return renderer.get_base_primitive_index(); }
@@ -214,7 +215,7 @@ private:
 	Vulkan::BufferHandle tmem;
 	// staging for save_hidden_state / load_hidden_state
 	Vulkan::BufferHandle hidden_state;
-	void ensure_hidden_state_buffer();
+	Vulkan::BufferHandle create_hidden_state_buffer(Vulkan::BufferDomain domain);
 	size_t rdram_offset;
 	size_t rdram_size;
 	CommandProcessorFlags flags;

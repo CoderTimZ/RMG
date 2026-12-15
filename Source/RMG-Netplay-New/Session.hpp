@@ -830,6 +830,7 @@ class Session
     // rollback
     bool CanRollbackLocked(std::string& reason);
     uint32_t ConfirmedLocked(void);
+    bool SnapshotNeededLocked(uint32_t frame) const;
     bool CanGuessLocked(uint32_t frame);
     Stream::Used GuessLocked(const Stream& stream, uint32_t frame);
     void CheckUsedLocked(Stream& stream, uint32_t from, uint32_t to);
@@ -848,6 +849,7 @@ class Session
     static int CoreFrameEnd(void* context, unsigned int frame, unsigned int busyUs, unsigned int frameUs, int flags);
     static void CoreFrameHash(void* context, unsigned int frame, uint32_t hash);
     static int CoreRollback(void* context, unsigned int nextFrame, unsigned int* confirmed, int* snapshot);
+    static int CoreSnapshotNeeded(void* context, unsigned int frame);
     static void CoreSnapshot(void* context, unsigned int frame, int kept);
     static int CoreSendPluginMessage(void* context, const void* data, unsigned int size);
     static const void* CoreGetPluginMessage(void* context, unsigned int frame, unsigned int index, unsigned int* size);

@@ -1031,25 +1031,31 @@ size_t CommandProcessor::get_hidden_state_size() const
 	return hidden_rdram->get_create_info().size + tmem->get_create_info().size;
 }
 
-void CommandProcessor::ensure_hidden_state_buffer()
+BufferHandle CommandProcessor::create_hidden_state_buffer(BufferDomain domain)
 {
-	if (hidden_state)
-		return;
 	Vulkan::BufferCreateInfo info = {};
 	info.size = get_hidden_state_size();
 	info.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-	info.domain = Vulkan::BufferDomain::CachedHost;
-	hidden_state = device.create_buffer(info);
+	info.domain = domain;
+	return device.create_buffer(info);
 }
 
-void CommandProcessor::save_hidden_state(void *data)
+bool CommandProcessor::save_hidden_state(void *data, BufferHandle *snapshot)
 {
 	VkDeviceSize hidden_size = hidden_rdram->get_create_info().size;
 	VkDeviceSize tmem_size = tmem->get_create_info().size;
 
 	// everything given to the RDP so far is drawn first
 	wait_for_timeline(signal_timeline());
-	ensure_hidden_state_buffer();
+	auto &target = snapshot ? *snapshot : hidden_state;
+	// A host-visible transfer buffer also works as a slot if device
+	// memory is exhausted. The CPU still never needs to map that slot.
+	if (!target && snapshot)
+		target = create_hidden_state_buffer(BufferDomain::Device);
+	if (!target)
+		target = create_hidden_state_buffer(BufferDomain::CachedHost);
+	if (!target)
+		return false;
 
 	// The command thread submits work of its own when it's idle (more of it
 	// when upscaling); it mustn't use the device at the same time as this
@@ -1058,41 +1064,53 @@ void CommandProcessor::save_hidden_state(void *data)
 	renderer.lock_command_processing();
 	{
 		auto cmd = device.request_command_buffer();
-		cmd->copy_buffer(*hidden_state, 0, *hidden_rdram, 0, hidden_size);
-		cmd->copy_buffer(*hidden_state, hidden_size, *tmem, 0, tmem_size);
-		cmd->barrier(VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
-		             VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
+		cmd->copy_buffer(*target, 0, *hidden_rdram, 0, hidden_size);
+		cmd->copy_buffer(*target, hidden_size, *tmem, 0, tmem_size);
+		if (snapshot)
+			cmd->barrier(VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+			             VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+		else
+			cmd->barrier(VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+			             VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
 		Fence fence;
 		device.submit(cmd, &fence);
 		fence->wait();
 	}
 	renderer.unlock_command_processing();
 
-	auto *mapped = static_cast<const uint8_t *>(device.map_host_buffer(*hidden_state, MEMORY_ACCESS_READ_BIT));
-	memcpy(data, mapped, hidden_size + tmem_size);
-	device.unmap_host_buffer(*hidden_state, MEMORY_ACCESS_READ_BIT);
+	if (!snapshot)
+	{
+		auto *mapped = device.map_host_buffer(*target, MEMORY_ACCESS_READ_BIT);
+		memcpy(data, mapped, hidden_size + tmem_size);
+		device.unmap_host_buffer(*target, MEMORY_ACCESS_READ_BIT);
+	}
+	return true;
 }
 
-void CommandProcessor::load_hidden_state(const void *data)
+void CommandProcessor::load_hidden_state(const void *data, const BufferHandle *snapshot)
 {
 	VkDeviceSize hidden_size = hidden_rdram->get_create_info().size;
 	VkDeviceSize tmem_size = tmem->get_create_info().size;
 
 	// nothing still being drawn may land on top of it
 	wait_for_timeline(signal_timeline());
-	ensure_hidden_state_buffer();
-
-	auto *mapped = static_cast<uint8_t *>(device.map_host_buffer(*hidden_state, MEMORY_ACCESS_WRITE_BIT));
-	memcpy(mapped, data, hidden_size + tmem_size);
-	device.unmap_host_buffer(*hidden_state, MEMORY_ACCESS_WRITE_BIT);
+	if (!snapshot)
+	{
+		if (!hidden_state)
+			hidden_state = create_hidden_state_buffer(BufferDomain::CachedHost);
+		auto *mapped = device.map_host_buffer(*hidden_state, MEMORY_ACCESS_WRITE_BIT);
+		memcpy(mapped, data, hidden_size + tmem_size);
+		device.unmap_host_buffer(*hidden_state, MEMORY_ACCESS_WRITE_BIT);
+	}
+	const auto &source = snapshot ? *snapshot : hidden_state;
 
 	// (see save_hidden_state)
 	drain_command_ring();
 	renderer.lock_command_processing();
 	{
 		auto cmd = device.request_command_buffer();
-		cmd->copy_buffer(*hidden_rdram, 0, *hidden_state, 0, hidden_size);
-		cmd->copy_buffer(*tmem, 0, *hidden_state, hidden_size, tmem_size);
+		cmd->copy_buffer(*hidden_rdram, 0, *source, 0, hidden_size);
+		cmd->copy_buffer(*tmem, 0, *source, hidden_size, tmem_size);
 		cmd->barrier(VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
 		             VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
 		Fence fence;

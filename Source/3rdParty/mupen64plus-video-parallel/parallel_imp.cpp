@@ -979,13 +979,21 @@ unsigned vk_state_size()
 	return unsigned(sizeof(ParserState) + sizeof(rdp_commands) + processor->get_hidden_state_size());
 }
 
-void vk_save_state(void *data)
+// Rollback slots live only as long as this ROM. Debugger states still
+// contain all their bytes, even if the same frame also has a GPU snapshot.
+struct RdpSnapshot
 {
-	if (!processor)
-		return;
-	auto *bytes = static_cast<uint8_t *>(data);
-	// (this waits for the GPU, so everything queued is drawn and counted first)
-	processor->save_hidden_state(bytes + sizeof(ParserState) + sizeof(rdp_commands));
+	uint8_t settings[sizeof(ParserState) + sizeof(rdp_commands)];
+	Vulkan::BufferHandle hidden;
+};
+static std::vector<RdpSnapshot> snapshots;
+
+static bool save_state(uint8_t *bytes, Vulkan::BufferHandle *snapshot)
+{
+	// Wait for the GPU so everything queued is drawn and counted first.
+	void *hidden = snapshot ? nullptr : bytes + sizeof(ParserState) + sizeof(rdp_commands);
+	if (!processor->save_hidden_state(hidden, snapshot))
+		return false;
 	ParserState parser = { cmd_cur, cmd_ptr, last_scissor_area, scissor_area_since_sync, processor->get_noise_index(), {} };
 	const int pending = std::min(cmd_ptr - cmd_cur, pending_max);
 	if (pending > 0)
@@ -993,13 +1001,11 @@ void vk_save_state(void *data)
 	memcpy(bytes, &parser, sizeof(parser));
 	bytes += sizeof(parser);
 	memcpy(bytes, &rdp_commands, sizeof(rdp_commands));
+	return true;
 }
 
-void vk_load_state(const void *data)
+static void load_state(const uint8_t *bytes, const Vulkan::BufferHandle *snapshot)
 {
-	if (!processor)
-		return;
-	auto *bytes = static_cast<const uint8_t *>(data);
 	ParserState parser;
 	memcpy(&parser, bytes, sizeof(parser));
 	cmd_cur = parser.cmd_cur;
@@ -1011,12 +1017,42 @@ void vk_load_state(const void *data)
 		memcpy(&cmd_data[2 * cmd_cur], parser.pending, size_t(pending) * 2 * sizeof(uint32_t));
 	bytes += sizeof(parser);
 	memcpy(&rdp_commands, bytes, sizeof(rdp_commands));
-	bytes += sizeof(rdp_commands);
-	processor->load_hidden_state(bytes);
+	processor->load_hidden_state(snapshot ? nullptr : bytes + sizeof(rdp_commands), snapshot);
 	processor->set_noise_index(parser.noise_index);
 
 	// the RDP's settings as they were
 	replay_rdp_commands();
+}
+
+void vk_save_state(void *data)
+{
+	if (processor)
+		save_state(static_cast<uint8_t *>(data), nullptr);
+}
+
+void vk_load_state(const void *data)
+{
+	if (processor)
+		load_state(static_cast<const uint8_t *>(data), nullptr);
+}
+
+extern "C" EXPORT int CALL SaveRdpSnapshot(unsigned slot)
+{
+	if (!processor)
+		return 0;
+	if (slot >= snapshots.size())
+		snapshots.resize(size_t(slot) + 1);
+	auto &state = snapshots[slot];
+	return save_state(state.settings, &state.hidden);
+}
+
+extern "C" EXPORT int CALL LoadRdpSnapshot(unsigned slot)
+{
+	if (!processor || slot >= snapshots.size() || !snapshots[slot].hidden)
+		return 0;
+	const auto &state = snapshots[slot];
+	load_state(state.settings, &state.hidden);
+	return 1;
 }
 
 void vk_resize()
@@ -1038,6 +1074,7 @@ void vk_destroy()
 
 	osd_texture.reset();
 	processor.reset();
+	snapshots.clear();
 	wsi.reset();
 	wsi_platform.reset();
 

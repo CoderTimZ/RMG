@@ -140,13 +140,14 @@ struct snapshot
     uint8_t* saves[STORAGE_COUNT];
     unsigned int save_generation[STORAGE_COUNT];
     uint8_t* tracked[MAX_TRACKED];
-    /* the video plugin's RDP state outside RDRAM */
+    /* RDP state outside RDRAM, NULL if the video plugin owns this slot */
     uint8_t* rdp_state;
     /* the RSP plugin's state between tasks */
     uint8_t* rsp_state;
     /* (self-test: hashes of the machine when the snapshot was taken, see
      * selftest_hash_machine; NULL when the self-test is off) */
     uint32_t* check;
+    uint64_t rdp_check;
     uint32_t ai_address[2];
     int rdp_busy;
     int pending_pak[4];
@@ -1450,6 +1451,26 @@ static struct snapshot* find_snapshot(unsigned int frame)
     return NULL;
 }
 
+/* The self-test reads the plugin's independent byte representation, so it
+ * also catches a wrong device slot or an incomplete copy of hidden memory. */
+static uint64_t selftest_rdp_hash(const struct snapshot* s)
+{
+    uint64_t hash;
+    void* data;
+    if (l_rdp_state_size == 0 || s->rdp_state != NULL)
+        return 0;
+    data = malloc(l_rdp_state_size);
+    if (data == NULL)
+    {
+        DebugMessage(M64MSG_WARNING, "Rollback test: unable to check the video snapshot");
+        return 0;
+    }
+    plugin_save_rdp_state(data);
+    hash = XXH3_64bits(data, l_rdp_state_size);
+    free(data);
+    return hash;
+}
+
 /* returns 0 if the frame couldn't be saved */
 static int take_snapshot(void)
 {
@@ -1513,18 +1534,24 @@ static int take_snapshot(void)
         if (s->rsp_state == NULL)
             return 0;
     }
-    if (l_rdp_state_size > 0 && s->rdp_state == NULL)
-    {
-        s->rdp_state = malloc(l_rdp_state_size);
-        if (s->rdp_state == NULL)
-            return 0;
-    }
 
     /* a GPU plugin may still be writing RDRAM for commands the RDP was given */
     plugin_wait_rdp_idle();
     savestates_rollback_save(s->state);
     if (l_rdp_state_size > 0)
-        plugin_save_rdp_state(s->rdp_state);
+    {
+        int saved = plugin_save_rdp_snapshot((unsigned int)(s - l_snapshots));
+        if (saved < 0)
+            return 0;
+        if (!saved)
+        {
+            if (s->rdp_state == NULL)
+                s->rdp_state = malloc(l_rdp_state_size);
+            if (s->rdp_state == NULL)
+                return 0;
+            plugin_save_rdp_state(s->rdp_state);
+        }
+    }
     if (l_rsp_state_size > 0)
         plugin_save_rsp_state(s->rsp_state);
     execution_netplay_save_state(l_frame);
@@ -1548,7 +1575,10 @@ static int take_snapshot(void)
     s->frame = l_frame;
     s->kept = 1;
     if (s->check != NULL)
+    {
         selftest_hash_machine(s->check);
+        s->rdp_check = selftest_rdp_hash(s);
+    }
     l_callbacks.snapshot(l_callbacks.context, l_frame, 1);
     return 1;
 }
@@ -1571,8 +1601,16 @@ static void restore_snapshot(struct snapshot* s, int tell)
     /* a GPU plugin may still be writing RDRAM for commands the RDP was given */
     plugin_wait_rdp_idle();
     savestates_rollback_load(s->state);
-    if (l_rdp_state_size > 0 && s->rdp_state != NULL)
-        plugin_load_rdp_state(s->rdp_state);
+    if (l_rdp_state_size > 0)
+    {
+        if (s->rdp_state != NULL)
+            plugin_load_rdp_state(s->rdp_state);
+        else if (!plugin_load_rdp_snapshot((unsigned int)(s - l_snapshots)))
+        {
+            end_session("video plugin lost a rollback snapshot");
+            return;
+        }
+    }
     if (l_rsp_state_size > 0 && s->rsp_state != NULL)
         plugin_load_rsp_state(s->rsp_state);
     /* (after the machine's own state: the mods set their hooks again) */
@@ -1606,6 +1644,8 @@ static void restore_snapshot(struct snapshot* s, int tell)
         int k;
         unsigned int pages = 0;
         selftest_hash_machine(now);
+        if (selftest_rdp_hash(s) != s->rdp_check)
+            DebugMessage(M64MSG_WARNING, "Rollback test: restoring frame %u differs in RDP state", s->frame);
         length = (size_t)snprintf(line, sizeof(line), "Rollback test: restoring frame %u differs:", s->frame);
         for (k = 0; k < 16; ++k)
         {
@@ -1988,11 +2028,17 @@ void netplay_new_interrupt_end(void)
             l_rdp_busy || !mods_state_ready())
             return;
 
+        /* Input may have arrived since rollback_boundary(), including while
+         * the speed limiter waited. A self-test always needs its snapshots. */
+        l_snapshot_wanted = 0;
+        if (l_selftest == 0 && l_callbacks.snapshot_needed != NULL &&
+            !l_callbacks.snapshot_needed(l_callbacks.context, l_frame))
+            return;
+
         if (take_snapshot())
             ++l_snapshots_taken;
         else
             ++l_snapshots_missed;
-        l_snapshot_wanted = 0;
         if ((l_snapshots_taken + l_snapshots_missed) % 600 == 0)
         {
             DebugMessage(M64MSG_VERBOSE, "Netplay: %u frames saved for rollback, %u couldn't be",

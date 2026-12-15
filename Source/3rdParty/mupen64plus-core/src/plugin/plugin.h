@@ -186,6 +186,11 @@ extern unsigned int plugin_rdp_state_size(void);
 extern void plugin_save_rdp_state(void* data);
 extern void plugin_load_rdp_state(const void* data);
 
+/* Optional plugin-owned rollback slots, valid until overwritten or ROM close.
+ * Save returns 1 on success, 0 for the byte-buffer API, -1 on failure. */
+extern int plugin_save_rdp_snapshot(unsigned int slot);
+extern int plugin_load_rdp_snapshot(unsigned int slot);
+
 /* the RSP plugin's state that carries over between tasks, like an LLE
  * plugin's registers (0 if it has none to hand over) */
 extern unsigned int plugin_rsp_state_size(void);

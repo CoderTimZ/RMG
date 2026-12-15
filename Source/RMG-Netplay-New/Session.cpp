@@ -351,6 +351,7 @@ Session::Session(EventHandler handler) : handler(std::move(handler))
     this->callbacks.frame_end       = &Session::CoreFrameEnd;
     this->callbacks.frame_hash      = &Session::CoreFrameHash;
     this->callbacks.rollback        = &Session::CoreRollback;
+    this->callbacks.snapshot_needed = &Session::CoreSnapshotNeeded;
     this->callbacks.snapshot        = &Session::CoreSnapshot;
     this->callbacks.send_message    = &Session::CoreSendPluginMessage;
     this->callbacks.get_message     = &Session::CoreGetPluginMessage;
@@ -4122,6 +4123,13 @@ int Session::CoreRollback(void* context, unsigned int nextFrame, unsigned int* c
     return static_cast<Session*>(context)->Rollback(nextFrame, confirmed, snapshot);
 }
 
+int Session::CoreSnapshotNeeded(void* context, unsigned int frame)
+{
+    auto* session = static_cast<Session*>(context);
+    std::lock_guard<std::mutex> lock(session->mutex);
+    return session->SnapshotNeededLocked(frame);
+}
+
 int Session::CoreSendPluginMessage(void* context, const void* data, unsigned int size)
 {
     return static_cast<Session*>(context)->SendPluginMessage(data, size);
@@ -4636,6 +4644,34 @@ uint32_t Session::ConfirmedLocked(void)
     return confirmed;
 }
 
+bool Session::SnapshotNeededLocked(uint32_t frame) const
+{
+    if (!this->gameRunning || this->ended || this->info.mode != Mode::Rollback || !this->streams.count(this->info.myId))
+    {
+        return false;
+    }
+
+    for (const auto& [player, stream] : this->streams)
+    {
+        // count includes only consecutive frames with all message bodies.
+        if (stream.count > frame)
+        {
+            continue;
+        }
+
+        // At zero lag our input isn't written yet. Sample writes it before
+        // the core asks for input. Never assume that for a gap, a handoff
+        // to another writer, or a re-run (which won't sample again).
+        if (player == this->info.myId && stream.authority == player && stream.count == frame &&
+            stream.nextWrite == frame && this->lastSampled < frame)
+        {
+            continue;
+        }
+        return true;
+    }
+    return false;
+}
+
 bool Session::CanGuessLocked(uint32_t frame)
 {
     // spectators have no input to feel late, so they wait
@@ -4845,17 +4881,7 @@ int Session::Rollback(unsigned int nextFrame, unsigned int* confirmed, int* snap
         }
         this->CheckDumpFinalLocked();
 
-        // a frame that may be guessed needs a saved state to go back to
-        if (target < 0 && this->info.mode == Mode::Rollback && this->streams.count(this->info.myId) != 0)
-        {
-            for (auto& [player, stream] : this->streams)
-            {
-                if (stream.count <= nextFrame)
-                {
-                    *snapshot = 1;
-                }
-            }
-        }
+        *snapshot = target < 0 && this->SnapshotNeededLocked(nextFrame);
 
         this->FinalizeHashesLocked(events);
     }
