@@ -372,6 +372,19 @@ void GameModsDialog::addSettings(QWidget* parent, QFormLayout* form, const std::
         {
             QLineEdit* edit = new QLineEdit(parent);
             widget = edit;
+            if (info.sensitive)
+            {
+                edit->setEchoMode(QLineEdit::Password);
+                widget = new QWidget(parent);
+                auto* row = new QHBoxLayout(widget);
+                row->setContentsMargins(0, 0, 0, 0);
+                row->addWidget(edit);
+                auto* show = new QPushButton(tr("Hold to show"), widget);
+                show->setAutoDefault(false);
+                connect(show, &QPushButton::pressed, edit, [edit]() { edit->setEchoMode(QLineEdit::Normal); });
+                connect(show, &QPushButton::released, edit, [edit]() { edit->setEchoMode(QLineEdit::Password); });
+                row->addWidget(show);
+            }
             this->fields.push_back({id, [edit](const GameMods::Setting& value) { edit->setText(qstring(value.text)); },
                                     [edit]() {
                                         GameMods::Setting value;

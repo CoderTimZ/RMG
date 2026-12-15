@@ -218,6 +218,9 @@ GameMods::SettingInfo readSetting(lua_State* L, int index, const std::string& wh
     s.name = t.text("name");
     s.description = t.text("description");
     s.host = t.flag("host", true);
+    s.sensitive = t.flag("sensitive", false);
+    if (s.sensitive && s.type != "text")
+        throw Error(where + ".sensitive: only text settings can be masked");
     if (s.type == "group")
     {
         // (an id only places it in a section)

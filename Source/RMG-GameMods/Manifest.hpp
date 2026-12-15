@@ -51,7 +51,7 @@
  *              percent = true for a fraction shown as a percentage: its min, max, step and default are in percent,
  *              and config.<id> is the fraction: default = 25 is 0.25, and 0% to 100% is min = 0, max = 100. The
  *              default's default is 0, or the limit nearest it)
- *   "text"
+ *   "text"    (sensitive = true masks the field in the dialog, independently of host and storage)
  *   "choice"  (one of options = {"a", "b", ...}: the text)
  *   "choices" (several of options: a list of texts; options can also be under headings:
  *              options = {{name = "4-player", options = {"a", "b"}}, {name = "1 vs 3", options = {...}}})
@@ -66,6 +66,7 @@
  * state_of.) API 3 runs several packages for a game: modules named after their package, config as each package sees it
  * (its own settings over the others') and config_of(package). API 4 adds server.send_screenshot and named servers
  * (the manifest's servers, server.send's and server.send_screenshot's name, on_server_message).
+ * API 5 adds sensitive text settings.
  * RMG skips a package that needs a later API than its own (and says it needs a newer RMG).
  */
 #ifndef RMG_GAMEMODS_MANIFEST_HPP
@@ -82,13 +83,14 @@
 namespace GameMods
 {
 // The Game Mods API this RMG has (see above)
-constexpr int GAME_MODS_API = 4;
+constexpr int GAME_MODS_API = 5;
 
 struct SettingInfo
 {
     std::string id, name, description;
     std::string type; // "toggle", "number", "text", "choice", "choices" or "group"
     bool host = true;
+    bool sensitive = false; // Mask a text field in the settings dialog.
     Setting value;    // The default (see Setting: Bool, Integer, Number, Text or List)
     double min = 0, max = 0, step = 0;
     bool percent = false; // (a number setting's) shown as a percentage

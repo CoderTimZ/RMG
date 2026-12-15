@@ -2030,6 +2030,8 @@ std::map<std::string, std::string> scriptsOf(const std::string& game, const std:
     std::map<std::string, std::string> files;
     for (auto& entry : std::filesystem::directory_iterator(std::filesystem::path(GAME_MODS_DATA) / game))
     {
+        if (!entry.is_regular_file())
+            continue; // (its tests and assets folders)
         std::ifstream in(entry.path(), std::ios::binary);
         std::string name = entry.path().filename().string();
         files[name == "init.lua" ? game + ".lua" : name] = std::string(std::istreambuf_iterator<char>(in), {});
@@ -2535,6 +2537,16 @@ return {
     CHECK_EQ(m.features[0].name, std::string("Feature A"));
     CHECK_EQ(m.features[1].name, std::string("B"));
     CHECK(!m.settings[0].host);
+    CHECK(!m.settings[0].sensitive);
+    Manifest privateFields;
+    CHECK(ReadManifest(R"(return {api = 5, name = "Private", settings = {
+        {id = "key", type = "text", sensitive = true, host = false},
+        {id = "address", type = "text", sensitive = true}
+    }})", privateFields, error));
+    CHECK(privateFields.settings[0].sensitive && !privateFields.settings[0].host);
+    CHECK(privateFields.settings[1].sensitive && privateFields.settings[1].host);
+    CHECK(contains(manifestError("return {api=5,name='Bad',settings={{id='x',type='toggle',sensitive=true}}}"), "sensitive"));
+    CHECK(contains(manifestError("return {api=5,name='Bad',settings={{id='x',type='text',sensitive=1}}}"), "sensitive"));
     CHECK(m.settings[1].host);
 
     Game game;
