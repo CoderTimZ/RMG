@@ -933,7 +933,10 @@ static void test_frame(void)
 
 static void message(int level, const char* text)
 {
-    CoreAddCallbackMessage(static_cast<CoreDebugMessageType>(level), text);
+    if (level == static_cast<int>(CoreDebugMessageType::Status))
+        CoreDebugCallback(const_cast<char*>("[MOD]   "), level, text);
+    else
+        CoreAddCallbackMessage(static_cast<CoreDebugMessageType>(level), text);
 }
 
 static void set_hook(uint32_t addr, int kind, int on)

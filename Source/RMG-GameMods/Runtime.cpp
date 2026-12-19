@@ -3137,6 +3137,12 @@ int log_at(lua_State* T, int level)
     return 0;
 }
 int api_print(lua_State* T) { return log_at(T, M64MSG_INFO); }
+// Use the normal effects queue so rolled-back notifications are never displayed.
+int log_osd(lua_State* T)
+{
+    message(M64MSG_STATUS, joinArgs(T).substr(0, 512));
+    return 0;
+}
 int log_warn(lua_State* T) { return log_at(T, M64MSG_WARNING); }
 int log_error(lua_State* T) { return log_at(T, M64MSG_ERROR); }
 
@@ -3417,7 +3423,7 @@ bool startScripts()
         {nullptr, nullptr}};
     setFunctions("random", randomFunctions);
     static const luaL_Reg logFunctions[] = {
-        {"info", api_print}, {"warn", log_warn}, {"error", log_error}, {nullptr, nullptr}};
+        {"info", api_print}, {"osd", log_osd}, {"warn", log_warn}, {"error", log_error}, {nullptr, nullptr}};
     setFunctions("log", logFunctions);
     static const luaL_Reg emuFunctions[] = {{"pc", emu_pc}, {"frame", emu_frame}, {"jump", emu_jump},
                                             {"save_state", emu_save_state}, {nullptr, nullptr}};

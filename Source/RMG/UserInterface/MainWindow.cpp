@@ -3028,6 +3028,12 @@ void MainWindow::on_Core_DebugCallback(QList<CoreCallbackMessage> messages)
         return;
     }
 
+    for (const auto& entry : messages)
+    {
+        if (entry.Type == CoreDebugMessageType::Status && entry.Context.startsWith("[MOD]"))
+            OnScreenDisplaySetMessage(entry.Message.toStdString());
+    }
+
     // attempt to find last core message
     CoreCallbackMessage statusbarMessage = {};
     qsizetype i = messages.size() - 1;
