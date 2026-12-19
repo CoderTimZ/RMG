@@ -6,8 +6,8 @@
  * (numbers in increasing order, then strings in byte order), never in the order the table happens to keep them.
  *
  * What can be in it: nil (only as a whole value), booleans, integers, floats, strings, and tables of those whose keys
- * are numbers or strings, with no metatables, nested at most MaxDepth deep. A table can't be in it twice (it would
- * come back as two tables), and nothing else (functions, coroutines, userdata) can be in it at all.
+ * are numbers or strings, with no metatables, nested at most MaxDepth deep on first visit. Shared and cyclic tables
+ * keep their identity within each value. Functions, coroutines and userdata can't be in it.
  */
 #ifndef RMG_GAMEMODS_SERIALIZER_HPP
 #define RMG_GAMEMODS_SERIALIZER_HPP
@@ -35,6 +35,7 @@ class Cache
 
   private:
     std::vector<uint8_t> layout, encoded;
+    bool hasReferences = false;
 };
 
 // Reads a value Write wrote from data (at most size bytes), pushing it. Returns how many bytes it took, or 0 (pushing

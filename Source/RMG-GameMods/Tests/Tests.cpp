@@ -164,6 +164,8 @@ void testSerializer()
                                "cached.child[1][2] = nil", "cached.child[1][10000] = 'x'",
                                "cached.child[1][1.5] = true", "cached.word = string.rep('b', 300)",
                                "cached.child = {{1, 2, 3}}", "", "cached.alias = cached.child",
+                               "", "cached.alias[1][2] = 5", "cached.child.parent = cached", "",
+                               "cached.alias = {{1, 5, 3}}", "cached.child.parent = nil",
                                "cached.alias = nil", "cached.child[1][false] = 1", "cached.child[1][false] = nil"})
     {
         CHECK(run(L, change, 0).empty());
@@ -224,13 +226,37 @@ void testSerializer()
         lua_pop(L, 1);
     }
 
+    // Reference IDs follow sorted keys, independent of allocation and insertion order.
+    auto graph = serialize(L, "(function() local t, w = {}, {3}; t.w = w; t.q = {w}; w.parent = t; return t end)()", error);
+    CHECK(error.empty());
+    CHECK(graph == serialize(L, "(function() local w = {3}; w.parent = {q = {w}, w = w}; return w.parent end)()", error));
+    CHECK(error.empty());
+    CHECK_EQ(Serializer::Read(L, graph.data(), graph.size(), error), graph.size());
+    lua_setglobal(L, "graph");
+    CHECK(run(L, "graph.q[1][1] = 9; assert(graph.w[1] == 9 and graph.w.parent == graph)", 0).empty());
+    auto shared = serialize(L, "(function() local t = {} return {t,t} end)()", error);
+    CHECK(error.empty());
+    // Legacy bytes for {{}, {}} still read as two distinct tables and write back identically.
+    const std::vector<uint8_t> legacy = {6, 2, 3, 2, 6, 0, 3, 4, 6, 0};
+    CHECK(shared != legacy);
+    CHECK_EQ(Serializer::Read(L, legacy.data(), legacy.size(), error), legacy.size());
+    lua_setglobal(L, "legacy");
+    CHECK(run(L, "assert(legacy[1] ~= legacy[2])", 0).empty());
+    CHECK(serialize(L, "legacy", error) == legacy);
+    for (const auto& invalid : std::vector<std::vector<uint8_t>>{
+             {7, 1}, {6, 1, 3, 2, 7, 0}, {6, 1, 3, 2, 7, 2}, {6, 1, 3, 2, 7, 128}, {6, 1, 7, 1, 2},
+             {6, 1, 3, 2, 7, 129, 128, 128, 128, 128, 128, 128, 128, 128, 2}})
+    {
+        int top = lua_gettop(L);
+        CHECK_EQ(Serializer::Read(L, invalid.data(), invalid.size(), error), (size_t)0);
+        CHECK_EQ(lua_gettop(L), top);
+    }
+
     // what can't be in it, with where it is
     serialize(L, "{a = {b = {tostring}}}", error);
     CHECK(contains(error, "state.a.b[1]") && contains(error, "function"));
     serialize(L, "setmetatable({}, {})", error);
     CHECK(contains(error, "metatable"));
-    serialize(L, "(function() local t = {} return {t, t} end)()", error);
-    CHECK(contains(error, "twice"));
     serialize(L, "{[{}] = 1}", error);
     CHECK(contains(error, "key"));
     serialize(L, "{[true] = 1}", error);
@@ -1539,7 +1565,17 @@ function M.setup()
   on_exec(0x80001004, M.check)
   on_exec(0x80001008, M.late)
 end
-function M.count() S.n = S.n + 1 mem.set_u32(R, S.n) end
+function M.count()
+  if S.n == 0 then
+    S.question = {wheel = S.list}
+    S.question.self = S.question
+  end
+  assert(S.question.self == S.question and S.question.wheel == S.list)
+  S.question.wheel[1] = S.question.wheel[1] + 1
+  assert(S.list[1] == S.n + 4)
+  S.n = S.n + 1
+  mem.set_u32(R, S.n)
+end
 function M.check()
   local keys = {}
   for k in pairs(S.map) do keys[#keys + 1] = k end
@@ -1573,16 +1609,22 @@ void testSaved()
     uint32_t size = 0;
     StateSave(&data, &size);
     std::vector<uint8_t> saved(static_cast<const uint8_t*>(data), static_cast<const uint8_t*>(data) + size);
+    uint64_t graphHash = NetplayStateHash();
+    CHECK(graphHash != 0);
     NetplaySaveState(1);
     execute(0x80001000);
     execute(0x80001000);
     CHECK_EQ(ram32(R), 3u);
     NetplayLoadState(1);
+    CHECK_EQ(NetplayStateHash(), graphHash);
     execute(0x80001000);
     CHECK_EQ(ram32(R), 2u);
+    execute(0x80001000);
+    CHECK_EQ(ram32(R), 3u);
     StateLoad(saved.data(), static_cast<uint32_t>(saved.size()));
     execute(0x80001000);
     CHECK_EQ(ram32(R), 2u);
+    CHECK(messagesWith("E:").empty());
     // declared only as a module loads
     g_Messages.clear();
     execute(0x80001008);
