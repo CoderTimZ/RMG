@@ -488,6 +488,15 @@ bool ReadManifest(const std::string& text, Manifest& manifest, std::string& erro
             if (!ValidServerName(name))
                 throw Error(w + ": a server's name is letters, digits and _ (up to 32)");
             const std::map<std::string, SettingInfo> settings = SettingsOf(manifest);
+            std::string folder, rest, field, route;
+            if (SplitId(id, folder, rest))
+            {
+                if (std::find(manifest.required.begin(), manifest.required.end(), folder) == manifest.required.end() ||
+                    !SplitId(rest, field, route) || !ValidServerName(route))
+                    throw Error(w + ": expected dependency/text_setting/route");
+                manifest.servers[name] = id;
+                return;
+            }
             auto server = settings.find(id);
             if (server == settings.end() || server->second.type != "text")
                 throw Error(w + ": " + id + " isn't one of its text settings");
@@ -870,7 +879,7 @@ Manifest MergeManifests(const std::vector<std::pair<std::string, Manifest>>& pac
         if (merged.server.empty() && !m.server.empty())
             merged.server = QualifiedId(folder, m.server);
         for (const auto& [name, id] : m.servers)
-            merged.servers.emplace(name, QualifiedId(folder, id));
+            merged.servers.emplace(name, id.find('/') == std::string::npos ? QualifiedId(folder, id) : id);
         if (sections)
         {
             std::vector<SectionInfo> own = m.sections;
@@ -934,6 +943,7 @@ bool GameOfPackage(const Package& package, const std::map<std::string, Setting>&
     game.package.clear();
     game.server.clear();
     game.servers.clear();
+    std::map<std::string, std::string> addresses, routes;
     std::string serverPackage;
     std::map<std::string, std::string> serverPackages; // (each named server's package)
     for (const PackageManifest& p : package.manifests)
@@ -988,6 +998,9 @@ bool GameOfPackage(const Package& package, const std::map<std::string, Setting>&
                 return !own.config[f.id].on && hasServer(f.settings, id);
             });
         };
+        for (const auto& [id, info] : infos)
+            if (info.type == "text" && !info.sensitive)
+                addresses[QualifiedId(p.folder, id)] = serverOn(id) ? own.config[id].text : std::string();
         // (named servers: each package can have several, and a name is the game's: the first package's)
         for (const auto& [name, id] : manifest.servers)
         {
@@ -1000,7 +1013,15 @@ bool GameOfPackage(const Package& package, const std::map<std::string, Setting>&
                 continue;
             }
             serverPackages[name] = p.folder;
-            game.servers[name] = serverOn(id) ? own.config[id].text : std::string();
+            if (id.find('/') == std::string::npos)
+                game.servers[name] = serverOn(id) ? own.config[id].text : std::string();
+            else
+            {
+                game.servers[name] = {};
+                if (manifest.features.empty() || std::any_of(manifest.features.begin(), manifest.features.end(),
+                        [&](const FeatureInfo& f) { return own.config[f.id].on; }))
+                    routes[name] = id;
+            }
         }
         if (!manifest.server.empty() && serverOn(manifest.server))
         {
@@ -1016,6 +1037,27 @@ bool GameOfPackage(const Package& package, const std::map<std::string, Setting>&
             }
         }
         game.packageConfig[p.folder] = std::move(own.config);
+    }
+    // Resolve after loading all settings, independently of package order.
+    for (const auto& [name, route] : routes)
+    {
+        const size_t slash = route.rfind('/');
+        auto address = addresses.find(route.substr(0, slash));
+        if (address == addresses.end())
+        {
+            error = route + ": expected a non-sensitive text setting";
+            return false;
+        }
+        std::string url = address->second;
+        while (!url.empty() && url.back() == '/')
+            url.pop_back();
+        if (url.empty())
+            continue;
+        if (url.find("://") == std::string::npos)
+            url = "ws://" + url;
+        if (url.rfind("http://", 0) == 0 || url.rfind("https://", 0) == 0)
+            url.replace(0, 4, "ws");
+        game.servers[name] = url + route.substr(slash);
     }
     game.modules = package.modules;
     game.assets  = package.assets;
