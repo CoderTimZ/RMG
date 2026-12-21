@@ -209,7 +209,8 @@ void checkId(const std::string& id, const std::string& where, std::set<std::stri
         throw Error(where + ".id: \"" + id + "\" is used twice");
 }
 
-GameMods::SettingInfo readSetting(lua_State* L, int index, const std::string& where, std::set<std::string>& ids)
+GameMods::SettingInfo readSetting(lua_State* L, int index, const std::string& where, std::set<std::string>& ids,
+                                  const std::vector<GameMods::SettingInfo>& siblings = {})
 {
     using Type = GameMods::Setting::Type;
     Table t = tableAt(L, index, where);
@@ -219,6 +220,23 @@ GameMods::SettingInfo readSetting(lua_State* L, int index, const std::string& wh
     s.description = t.text("description");
     s.host = t.flag("host", true);
     s.sensitive = t.flag("sensitive", false);
+    s.showIf = t.text("show_if");
+    if (!s.showIf.empty())
+    {
+        auto source = std::find_if(siblings.begin(), siblings.end(), [&](const auto& other) {
+            return other.id == s.showIf && (other.type == "toggle" || other.type == "choice");
+        });
+        if (source == siblings.end())
+            throw Error(where + ".show_if: expected an earlier toggle or choice in this group");
+        t.list("show_values", [&](int i, const std::string& at) {
+            auto value = textAt(L, i, at);
+            if (std::find(source->options.begin(), source->options.end(), value) == source->options.end())
+                throw Error(at + ": unknown choice");
+            s.showValues.push_back(value);
+        });
+        if (source->type == "choice" && s.showValues.empty())
+            throw Error(where + ".show_values: expected at least one choice");
+    }
     if (s.sensitive && s.type != "text")
         throw Error(where + ".sensitive: only text settings can be masked");
     if (s.type == "group")
@@ -227,7 +245,7 @@ GameMods::SettingInfo readSetting(lua_State* L, int index, const std::string& wh
         s.id = t.text("id");
         if (!s.id.empty())
             checkId(s.id, where, ids);
-        t.list("settings", [&](int i, const std::string& w) { s.settings.push_back(readSetting(L, i, w, ids)); });
+        t.list("settings", [&](int i, const std::string& w) { s.settings.push_back(readSetting(L, i, w, ids, s.settings)); });
         return s;
     }
     s.id = t.text("id", true);
@@ -262,7 +280,41 @@ GameMods::SettingInfo readSetting(lua_State* L, int index, const std::string& wh
         if (s.options.empty())
             throw Error(where + ".options: missing (a list of texts)");
         if (s.type == "choice")
+        {
             s.headings.clear();
+            auto labels = [&](const Table& source) {
+                std::vector<std::string> names;
+                source.list("labels", [&](int j, const std::string& at) {
+                    auto label = textAt(L, j, at);
+                    if (label.empty() || std::find(names.begin(), names.end(), label) != names.end())
+                        throw Error(at + ": empty or duplicate label");
+                    names.push_back(label);
+                });
+                if (names.size() != s.options.size())
+                    throw Error(source.where + ".labels: expected one label per option");
+                return names;
+            };
+            bool hasLabels = t.get("labels") != LUA_TNIL;
+            lua_pop(L, 1);
+            if (hasLabels) s.labels = labels(t);
+            s.labelsBy = t.text("labels_by");
+            if (!s.labelsBy.empty())
+            {
+                auto ref = std::find_if(siblings.begin(), siblings.end(), [&](const auto& other) {
+                    return other.id == s.labelsBy && other.type == "choice";
+                });
+                if (ref == siblings.end())
+                    throw Error(where + ".labels_by: expected an earlier choice in this group");
+                t.list("variants", [&](int j, const std::string& at) {
+                    Table v = tableAt(L, j, at);
+                    auto value = v.text("value", true);
+                    if (std::find(ref->options.begin(), ref->options.end(), value) == ref->options.end() ||
+                        !s.variants.emplace(value, labels(v)).second)
+                        throw Error(at + ".value: unknown or duplicate choice");
+                });
+                if (s.variants.empty()) throw Error(where + ".variants: missing label variants");
+            }
+        }
     }
     int type = t.get("default");
     std::string w = where + ".default";
@@ -776,6 +828,8 @@ void qualifySettings(const std::string& folder, std::vector<SettingInfo>& settin
         if (s.type == "group" && s.id.empty())
             s.id = "#group" + std::to_string(++groups);
         s.id = QualifiedId(folder, s.id);
+        if (!s.labelsBy.empty()) s.labelsBy = QualifiedId(folder, s.labelsBy);
+        if (!s.showIf.empty()) s.showIf = QualifiedId(folder, s.showIf);
         qualifySettings(folder, s.settings, groups);
     }
 }

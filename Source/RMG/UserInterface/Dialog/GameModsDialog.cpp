@@ -295,6 +295,28 @@ std::string GameModsDialog::packageOf(const std::string& id) const
 
 void GameModsDialog::addSettings(QWidget* parent, QFormLayout* form, const std::vector<GameMods::SettingInfo>& settings)
 {
+    std::map<std::string, QComboBox*> choices;
+    std::map<std::string, QCheckBox*> toggles;
+    auto visibility = [&](const GameMods::SettingInfo& info, QWidget* row) {
+        if (info.showIf.empty()) return;
+        if (info.showValues.empty())
+        {
+            auto* source = toggles.at(info.showIf);
+            auto refresh = [form, row](bool show) { form->setRowVisible(row, show); };
+            connect(source, &QCheckBox::toggled, row, refresh);
+            refresh(source->isChecked());
+        }
+        else
+        {
+            auto* source = choices.at(info.showIf);
+            auto refresh = [form, row, source, values = info.showValues]() {
+                const auto value = source->currentData().toString().toStdString();
+                form->setRowVisible(row, std::find(values.begin(), values.end(), value) != values.end());
+            };
+            connect(source, &QComboBox::currentIndexChanged, row, refresh);
+            refresh();
+        }
+    };
     for (const GameMods::SettingInfo& info : settings)
     {
         if (info.type == "group")
@@ -305,6 +327,7 @@ void GameModsDialog::addSettings(QWidget* parent, QFormLayout* form, const std::
             groupForm->setVerticalSpacing(2);
             this->addSettings(group, groupForm, info.settings);
             form->addRow(group);
+            visibility(info, group);
             continue;
         }
 
@@ -315,6 +338,7 @@ void GameModsDialog::addSettings(QWidget* parent, QFormLayout* form, const std::
         if (info.type == "toggle")
         {
             QCheckBox* box = new QCheckBox(parent);
+            toggles[id] = box;
             widget = box;
             this->fields.push_back({id, [box](const GameMods::Setting& value) { box->setChecked(value.on); },
                                     [box]() {
@@ -398,18 +422,32 @@ void GameModsDialog::addSettings(QWidget* parent, QFormLayout* form, const std::
             QComboBox* box = new QComboBox(parent);
             for (const std::string& option : info.options)
             {
-                box->addItem(qstring(option));
+                box->addItem(qstring(option), qstring(option));
+            }
+            choices[id] = box;
+            if (!info.labels.empty() || !info.labelsBy.empty())
+            {
+                auto* source = info.labelsBy.empty() ? nullptr : choices.at(info.labelsBy);
+                auto refresh = [box, source, labels = info.labels.empty() ? info.options : info.labels,
+                                variants = info.variants]() {
+                    auto it = variants.find(source ? source->currentData().toString().toStdString() : "");
+                    const auto& names = it == variants.end() ? labels : it->second;
+                    for (int i = 0; i < box->count(); ++i)
+                        box->setItemText(i, qstring(names[i]));
+                };
+                if (source) connect(source, &QComboBox::currentIndexChanged, box, refresh);
+                refresh();
             }
             widget = box;
             this->fields.push_back({id,
                                     [box](const GameMods::Setting& value) {
-                                        int index = box->findText(qstring(value.text));
+                                        int index = box->findData(qstring(value.text));
                                         box->setCurrentIndex(index >= 0 ? index : 0);
                                     },
                                     [box]() {
                                         GameMods::Setting value;
                                         value.type = GameMods::Setting::Type::Text;
-                                        value.text = box->currentText().toStdString();
+                                        value.text = box->currentData().toString().toStdString();
                                         return value;
                                     }});
         }
@@ -586,6 +624,7 @@ void GameModsDialog::addSettings(QWidget* parent, QFormLayout* form, const std::
             // (a check box with its name, as a feature's)
             static_cast<QCheckBox*>(widget)->setText(name);
             form->addRow(widget);
+            visibility(info, widget);
             continue;
         }
         QLabel* label = new QLabel(name, parent);
@@ -595,5 +634,6 @@ void GameModsDialog::addSettings(QWidget* parent, QFormLayout* form, const std::
             label->setFixedHeight(labelHeight);
         }
         form->addRow(label, widget);
+        visibility(info, widget);
     }
 }

@@ -238,15 +238,17 @@ NetplaySessionWindow::NetplaySessionWindow(QWidget* parent, const QMap<QString, 
     this->addressLabel->setWordWrap(true);
 
     this->playerTable = new QTableWidget(0, ColumnCount, this);
-    this->playerTable->setHorizontalHeaderLabels({"Player", "P1", "P2", "P3", "P4", "Lag", "Ping", "Input by", "Status"});
+    this->playerTable->setHorizontalHeaderLabels({"Player", "P1", "P2", "P3", "P4", "Lag", "Ping", "Input By", "Status"});
     this->playerTable->verticalHeader()->setVisible(false);
     this->playerTable->setSelectionMode(QAbstractItemView::NoSelection);
-    this->playerTable->horizontalHeader()->setSectionResizeMode(ColumnPlayer, QHeaderView::Stretch);
-    this->playerTable->horizontalHeader()->setSectionResizeMode(ColumnStatus, QHeaderView::Stretch);
-    for (int column = ColumnPort1; column <= ColumnInputBy; column++)
-    {
-        this->playerTable->horizontalHeader()->setSectionResizeMode(column, QHeaderView::ResizeToContents);
-    }
+    auto* header = this->playerTable->horizontalHeader();
+    header->setSectionResizeMode(QHeaderView::Interactive);
+    this->playerTable->resizeColumnsToContents();
+    const auto metrics = this->playerTable->fontMetrics();
+    header->resizeSection(ColumnPlayer, metrics.horizontalAdvance("Player Name (host) (you)") + 24);
+    header->resizeSection(ColumnInputBy, std::max(header->sectionSize(ColumnInputBy), metrics.horizontalAdvance("Player Name") + 24));
+    header->resizeSection(ColumnPing, metrics.horizontalAdvance("999 ms") + 20);
+    header->resizeSection(ColumnStatus, metrics.horizontalAdvance("Waiting for Players") + 24);
     this->playerTable->horizontalHeaderItem(ColumnLag)->setToolTip(
         "Current input delay in frames. Auto can use different delays in Rollback.");
     this->playerTable->horizontalHeaderItem(ColumnPing)->setToolTip("Round trip time to the host");
@@ -856,6 +858,12 @@ void NetplaySessionWindow::refresh(void)
             this->playerTable->setItem(row, ColumnPing, pingItem);
         }
         pingItem->setText(player.id == NetplayNew::HostPlayer ? QString("-") : QString("%1 ms").arg(player.ping));
+        // Keep a wider user setting. Only grow when the current value would be clipped.
+        const int pingWidth = this->playerTable->fontMetrics().horizontalAdvance(pingItem->text()) + 16;
+        if (this->playerTable->columnWidth(ColumnPing) < pingWidth)
+        {
+            this->playerTable->setColumnWidth(ColumnPing, pingWidth);
+        }
 
         QString inputBy = "-";
         auto authority = info.inputBy.find(player.id);

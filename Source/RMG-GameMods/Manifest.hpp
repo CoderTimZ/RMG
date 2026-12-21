@@ -52,7 +52,11 @@
  *              and config.<id> is the fraction: default = 25 is 0.25, and 0% to 100% is min = 0, max = 100. The
  *              default's default is 0, or the limit nearest it)
  *   "text"    (sensitive = true masks the field in the dialog, independently of host and storage)
- *   "choice"  (one of options = {"a", "b", ...}: the text)
+ *   Within a group, show_if = "earlier_toggle_id" shows a row only while checked.
+ *   For an earlier choice, also supply show_values = {"a", "b"}. Hidden values are retained.
+ *   "choice"  (one of options = {"a", "b", ...}: the text). Optional labels replace only the displayed
+ *             text. Within a group, labels_by = "earlier_choice_id" and variants = {{value = "a",
+ *             labels = {"A", "B"}}} can override the labels for a particular selection.
  *   "choices" (several of options: a list of texts; options can also be under headings:
  *              options = {{name = "4-player", options = {"a", "b"}}, {name = "1 vs 3", options = {...}}})
  *   "group"   (settings = {...} shown together, with a name; no value of its own; an id only to place it in a section)
@@ -95,6 +99,11 @@ struct SettingInfo
     double min = 0, max = 0, step = 0;
     bool percent = false; // (a number setting's) shown as a percentage
     std::vector<std::string> options;
+    std::vector<std::string> labels;
+    std::string labelsBy;
+    std::string showIf;
+    std::vector<std::string> showValues;
+    std::map<std::string, std::vector<std::string>> variants;
     std::vector<std::string> headings; // (a choices setting's) each option's heading (empty: none)
     std::vector<SettingInfo> settings; // (a group's)
 };

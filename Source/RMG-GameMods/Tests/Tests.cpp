@@ -2645,6 +2645,23 @@ return {
     CHECK_EQ(m.features[1].name, std::string("B"));
     CHECK(!m.settings[0].host);
     CHECK(!m.settings[0].sensitive);
+    Manifest labeled;
+    CHECK(ReadManifest(R"(return {api=5,name="Labels",settings={{type="group",settings={
+        {id="service",type="choice",options={"a","b"},labels={"One","Two"}},
+        {id="size",type="choice",options={"L","S"},show_if="service",show_values={"b"},labels_by="service",variants={{value="b",labels={"Big","Little"}}}}
+    }}}})", labeled, error));
+    if (!labeled.settings.empty()) {
+        const auto& group = labeled.settings[0].settings;
+        auto merged = MergeManifests({{"test", labeled}});
+        CHECK(merged.settings[0].settings[1].labelsBy == merged.settings[0].settings[0].id);
+        CHECK(merged.settings[0].settings[1].showIf == merged.settings[0].settings[0].id);
+        CHECK(group[1].showValues[0] == "b");
+        CHECK(group[0].labels[1] == "Two" && group[0].value.text == "a");
+        CHECK(group[1].variants.at("b")[0] == "Big" && group[1].value.text == "L");
+    }
+    CHECK(contains(manifestError("return {api=5,name='Bad',settings={{id='x',type='choice',options={'a'},labels={'a','b'}}}}"), "labels"));
+    CHECK(contains(manifestError("return {api=5,name='Bad',settings={{id='x',type='choice',options={'a'},labels_by='y'}}}"), "labels_by"));
+    CHECK(contains(manifestError("return {api=5,name='Bad',settings={{id='x',type='toggle',show_if='missing'}}}"), "show_if"));
     Manifest privateFields;
     CHECK(ReadManifest(R"(return {api = 5, name = "Private", settings = {
         {id = "key", type = "text", sensitive = true, host = false},
