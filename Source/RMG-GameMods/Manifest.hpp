@@ -40,7 +40,6 @@
  *     sections = {                              -- How the settings window shows them: a tab each (optional; without
  *                                               -- sections, the features in order, then the package's settings)
  *       {name = "Mini-games", description = "...", -- (description: optional)
- *        last = true,                          -- Optional: place these items after other packages' on this tab
  *        items = {"auto_swing", "bingo_url"}},  -- Ids of features and of the package's settings (a group needs an id
  *     },                                        -- to be placed), in the order shown. Each is in one section.
  *   }
@@ -115,7 +114,6 @@ struct SectionInfo
 {
     std::string name, description;
     std::vector<std::string> items; // Ids of features and of the package's settings
-    bool last = false;
 };
 
 struct FeatureInfo

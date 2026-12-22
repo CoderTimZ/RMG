@@ -2594,17 +2594,6 @@ void testManifestSections()
     CHECK_EQ(m.sections[0].description, std::string("d"));
     CHECK(m.sections[0].items == (std::vector<std::string>{"url", "b"}));
     CHECK(m.sections[1].items == (std::vector<std::string>{"teams", "a"}));
-    Manifest tail;
-    CHECK(ReadManifest(head + ", sections = {{name = 'One', last = true, items = {'a', 'b', 'teams', 'url'}}}}",
-                       tail, error));
-    for (bool first : {true, false})
-    {
-        auto combined = first ? MergeManifests({{"tail", tail}, {"base", m}})
-                              : MergeManifests({{"base", m}, {"tail", tail}});
-        CHECK(combined.sections[0].items == (std::vector<std::string>{
-            "base/url", "base/b", "tail/a", "tail/b", "tail/teams", "tail/url"}));
-        CHECK_EQ(combined.features[0].id, std::string(first ? "tail/a" : "base/a"));
-    }
     // (a group's id is only its place: it has no value)
     Game game;
     DefaultConfig(m, game);
