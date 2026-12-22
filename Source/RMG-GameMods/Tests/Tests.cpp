@@ -2524,15 +2524,20 @@ void testManifestServer()
     CHECK_EQ(game.servers["log"], std::string("ws://t/"));
 
     CHECK(!ReadManifest(base + ", servers = {ai = 'missing/url/decide'}}", manifest, error));
-    package.manifests = {{"t", "return {api = 7, name = 'T', requires = {'s'}, games = {{name = 'X'}}, "
-                               "features = {{id = 'connect'}}, servers = {log = 's/url/log'}}"},
-                         {"s", base + "}"},
-                         {"u", "return {api = 7, name = 'U', requires = {'s'}, games = {{name = 'X'}}, "
-                               "features = {{id = 'play'}}, servers = {decide = 's/url/decide'}}"}};
+    const std::string shared = "return {api = 8, name = 'S', games = {{name = 'X'}}, "
+                               "features = {{id = 'connect'}, {id = 'play'}}, "
+                               "servers = {log = 'connect/url', decide = 'play/url'}, "
+                               "settings = {{id = 'url', type = 'text', default = 'ws://a/'";
+    CHECK(!ReadManifest(shared + ", sensitive = true}}}", manifest, error));
+    package.manifests = {{"s", shared + "}}}"}};
+    package.settings.clear();
+    CHECK(GameOfPackage(package, {}, game, error));
+    CHECK(game.servers["log"].empty() && game.servers["decide"].empty());
+    package.settings["s/connect"] = on;
     CHECK(GameOfPackage(package, {}, game, error));
     CHECK_EQ(game.servers["log"], std::string("ws://a/log"));
     CHECK(game.servers["decide"].empty());
-    package.settings["u/play"] = on;
+    package.settings["s/play"] = on;
     auto& address = package.settings["s/url"];
     address.type = Setting::Type::Text;
     address.text = "host:8770";
@@ -2540,7 +2545,7 @@ void testManifestServer()
     CHECK_EQ(game.servers["log"], std::string("ws://host:8770/log"));
     CHECK_EQ(game.servers["decide"], std::string("ws://host:8770/decide"));
     address.text = "https://host/path/";
-    package.settings.erase("t/connect");
+    package.settings.erase("s/connect");
     CHECK(GameOfPackage(package, {}, game, error));
     CHECK(game.servers["log"].empty());
     CHECK_EQ(game.servers["decide"], std::string("wss://host/path/decide"));

@@ -256,11 +256,15 @@ void GameModsDialog::addFeature(QWidget* parent, QVBoxLayout* layout, const Game
     }
     if (!feature.settings.empty())
     {
-        QFormLayout* form = new QFormLayout();
+        // Disable the whole form so labels follow the switch and netplay locks survive re-enabling.
+        auto* controls = new QWidget(parent);
+        auto* form = new QFormLayout(controls);
         form->setContentsMargins(24, 0, 0, 4);
         form->setVerticalSpacing(2);
-        layout->addLayout(form);
-        this->addSettings(parent, form, feature.settings);
+        layout->addWidget(controls);
+        this->addSettings(controls, form, feature.settings);
+        controls->setEnabled(box->isChecked());
+        connect(box, &QCheckBox::toggled, controls, &QWidget::setEnabled);
     }
 
     const std::string id = feature.id;
