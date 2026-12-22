@@ -111,7 +111,8 @@ GameModsDialog::GameModsDialog(QWidget* parent, const std::string& game, const G
         layout->addWidget(newPage(content, contentLayout));
         for (const GameMods::FeatureInfo& feature : manifest.features)
         {
-            this->addFeature(content, contentLayout, feature, true);
+            if (feature.parent.empty())
+                this->addFeature(content, contentLayout, feature, true);
         }
         if (!manifest.settings.empty())
         {
@@ -254,15 +255,27 @@ void GameModsDialog::addFeature(QWidget* parent, QVBoxLayout* layout, const Game
         line->addWidget(note);
         layout->addLayout(line);
     }
-    if (!feature.settings.empty())
+    if (!feature.settings.empty() || !feature.children.empty())
     {
         // Disable the whole form so labels follow the switch and netplay locks survive re-enabling.
         auto* controls = new QWidget(parent);
-        auto* form = new QFormLayout(controls);
-        form->setContentsMargins(24, 0, 0, 4);
-        form->setVerticalSpacing(2);
+        auto* nested = new QVBoxLayout(controls);
+        nested->setContentsMargins(24, 0, 0, 4);
         layout->addWidget(controls);
-        this->addSettings(controls, form, feature.settings);
+        if (!feature.settings.empty())
+        {
+            auto* form = new QFormLayout();
+            form->setVerticalSpacing(2);
+            nested->addLayout(form);
+            this->addSettings(controls, form, feature.settings);
+        }
+        for (const auto& id : feature.children)
+        {
+            auto child = std::find_if(manifest.features.begin(), manifest.features.end(),
+                                      [&](const GameMods::FeatureInfo& f) { return f.id == id; });
+            if (child != manifest.features.end())
+                this->addFeature(controls, nested, *child, false);
+        }
         controls->setEnabled(box->isChecked());
         connect(box, &QCheckBox::toggled, controls, &QWidget::setEnabled);
     }

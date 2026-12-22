@@ -71,6 +71,8 @@
  * (its own settings over the others') and config_of(package). API 4 adds server.send_screenshot and named servers
  * (the manifest's servers, server.send's and server.send_screenshot's name, on_server_message).
  * API 5 adds sensitive text settings. API 6 adds mem.word_check, mem.reader, mem.column and mem.hex.
+ * API 9 adds children = {"child_id", ...} to features. Only roots appear in sections. A disabled
+ * ancestor suppresses its descendants without changing saved settings or module load order.
  * API 8 replaces API 7's cross-package routes with local "feature/text_setting" entries in servers.
  * For example, servers = {log = "record/address"} uses address + "/log" only when record is enabled.
  * RMG skips a package that needs a later API than its own (and says it needs a newer RMG).
@@ -89,7 +91,7 @@
 namespace GameMods
 {
 // The Game Mods API this RMG has (see above)
-constexpr int GAME_MODS_API = 8;
+constexpr int GAME_MODS_API = 9;
 
 struct SettingInfo
 {
@@ -121,6 +123,8 @@ struct FeatureInfo
     std::string id, name, description;
     bool on = false;
     std::vector<SettingInfo> settings;
+    std::vector<std::string> children;
+    std::string parent;
 };
 
 struct GameMatch

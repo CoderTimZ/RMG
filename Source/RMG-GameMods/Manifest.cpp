@@ -472,10 +472,28 @@ bool ReadManifest(const std::string& text, Manifest& manifest, std::string& erro
             feature.name = f.text("name", false, feature.id);
             feature.description = f.text("description");
             feature.on = f.flag("on", false);
+            f.list("children", [&](int j, const std::string& cw) { feature.children.push_back(textAt(L, j, cw)); });
             f.list("settings", [&](int j, const std::string& sw) { feature.settings.push_back(readSetting(L, j, sw, ids)); });
             manifest.features.push_back(feature);
         });
         m.list("settings", [&](int i, const std::string& w) { manifest.settings.push_back(readSetting(L, i, w, ids)); });
+        std::map<std::string, FeatureInfo*> features;
+        for (auto& f : manifest.features)
+            features.emplace(f.id, &f);
+        for (const auto& f : manifest.features)
+            for (const auto& id : f.children)
+            {
+                if (!features.count(id) || !features.at(id)->parent.empty())
+                    throw Error("manifest.features: unknown or repeated child " + id);
+                features.at(id)->parent = f.id;
+            }
+        for (const auto& f : manifest.features)
+        {
+            std::set<std::string> seen;
+            for (auto p = &f; !p->parent.empty(); p = features.at(p->parent))
+                if (!seen.insert(p->id).second)
+                    throw Error("manifest.features: circular dependency at " + p->id);
+        }
         manifest.server = m.text("server");
         if (!manifest.server.empty())
         {
@@ -503,7 +521,8 @@ bool ReadManifest(const std::string& text, Manifest& manifest, std::string& erro
         // the sections: every feature and package setting in one of them
         std::set<std::string> unplaced;
         for (const FeatureInfo& f : manifest.features)
-            unplaced.insert(f.id);
+            if (f.parent.empty())
+                unplaced.insert(f.id);
         bool groupWithoutId = false;
         for (const SettingInfo& s : manifest.settings)
         {
@@ -552,7 +571,7 @@ bool ManifestMatches(const Manifest& manifest, const std::string& md5, const std
     return false;
 }
 
-void DefaultConfig(const Manifest& manifest, Game& game)
+static void rawDefaults(const Manifest& manifest, Game& game)
 {
     game.features.clear();
     game.featuresOff.clear();
@@ -562,13 +581,34 @@ void DefaultConfig(const Manifest& manifest, Game& game)
         Setting on;
         on.on = f.on;
         game.config[f.id] = on;
-        if (f.on)
-            game.features.push_back(f.id);
-        else
-            game.featuresOff.insert(f.id);
         addDefaults(f.settings, game);
     }
     addDefaults(manifest.settings, game);
+}
+
+static void applyFeatures(const Manifest& manifest, std::map<std::string, Setting>& config, Game& game,
+                          const std::string& prefix)
+{
+    // Resolve switches only after applying user and host settings. Preserve the manifest's hook order.
+    std::map<std::string, const FeatureInfo*> features;
+    for (const auto& f : manifest.features)
+        features.emplace(f.id, &f);
+    for (const auto& f : manifest.features)
+    {
+        auto& enabled = config.at(f.id).on;
+        for (auto p = &f; enabled && !p->parent.empty(); p = features.at(p->parent))
+            enabled = config.at(p->parent).on;
+        if (enabled)
+            game.features.push_back(prefix + f.id);
+        else
+            game.featuresOff.insert(prefix + f.id);
+    }
+}
+
+void DefaultConfig(const Manifest& manifest, Game& game)
+{
+    rawDefaults(manifest, game);
+    applyFeatures(manifest, game.config, game, "");
 }
 } // namespace GameMods
 
@@ -861,6 +901,10 @@ Manifest MergeManifests(const std::vector<std::pair<std::string, Manifest>>& pac
         for (FeatureInfo& f : m.features)
         {
             f.id = QualifiedId(folder, f.id);
+            if (!f.parent.empty())
+                f.parent = QualifiedId(folder, f.parent);
+            for (auto& child : f.children)
+                child = QualifiedId(folder, child);
             qualifySettings(folder, f.settings, groups);
         }
         qualifySettings(folder, m.settings, groups);
@@ -889,7 +933,8 @@ Manifest MergeManifests(const std::vector<std::pair<std::string, Manifest>>& pac
                 SectionInfo s;
                 s.name = m.name;
                 for (const FeatureInfo& f : m.features)
-                    s.items.push_back(f.id);
+                    if (f.parent.empty())
+                        s.items.push_back(f.id);
                 for (const SettingInfo& setting : m.settings)
                     s.items.push_back(setting.id);
                 own.push_back(s);
@@ -953,7 +998,7 @@ bool GameOfPackage(const Package& package, const std::map<std::string, Setting>&
         }
         // (its own settings: the defaults, the package's over them, then this computer's own over those)
         Game own;
-        DefaultConfig(manifest, own);
+        rawDefaults(manifest, own);
         const std::map<std::string, SettingInfo> infos = SettingsOf(manifest);
         for (const auto& [qualified, setting] : package.settings)
         {
@@ -973,14 +1018,7 @@ bool GameOfPackage(const Package& package, const std::map<std::string, Setting>&
             if (info != infos.end() && !info->second.host)
                 own.config[id] = CheckedSetting(info->second, setting);
         }
-        for (const FeatureInfo& f : manifest.features)
-        {
-            const std::string module = p.folder + "." + f.id;
-            if (own.config[f.id].on)
-                game.features.push_back(module);
-            else
-                game.featuresOff.insert(module);
-        }
+        applyFeatures(manifest, own.config, game, p.folder + ".");
         if (!manifest.features.empty() || !manifest.settings.empty())
             game.package += (game.package.empty() ? "" : " + ") + manifest.name;
         // the server: a feature's address only while the feature is on, and one package's only

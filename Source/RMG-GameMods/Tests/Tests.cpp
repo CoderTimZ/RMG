@@ -2552,6 +2552,36 @@ void testManifestServer()
     address.text.clear();
     CHECK(GameOfPackage(package, {}, game, error));
     CHECK(game.servers["decide"].empty());
+
+    const std::string group = "return {api=9,name='Nested',games={{name='X'}},features={{id='play',on=true},"
+                              "{id='connect',children={'play'},on=true},{id='server',children={'connect'},"
+                              "settings={{id='url',type='text',default='host:8770'}}}},servers={decide='play/url'},"
+                              "sections={{name='Bingo',items={'server'}}}}";
+    CHECK(ReadManifest(group, manifest, error));
+    DefaultConfig(manifest, game);
+    CHECK(game.features.empty() && !game.config.at("play").on);
+    const auto merged = MergeManifests({{"s", manifest}});
+    CHECK_EQ(merged.features[0].parent, std::string("s/connect"));
+    CHECK_EQ(merged.features[2].children.front(), std::string("s/connect"));
+    package.manifests = {{"s", group}};
+    package.settings.clear();
+    package.settings["s/play"] = on;
+    CHECK(GameOfPackage(package, {}, game, error));
+    CHECK(game.features.empty() && game.servers["decide"].empty());
+    CHECK(!game.packageConfig.at("s").at("play").on && package.settings.at("s/play").on);
+    package.settings["s/server"] = on;
+    CHECK(GameOfPackage(package, {}, game, error));
+    CHECK(game.features.size() == 3 && game.features.front() == "s.play");
+    CHECK_EQ(game.servers["decide"], std::string("ws://host:8770/decide"));
+    package.settings["s/connect"].on = false;
+    CHECK(GameOfPackage(package, {}, game, error));
+    CHECK(game.features.size() == 1 && game.servers["decide"].empty());
+    for (const std::string child : {"missing", "play", "server"})
+    {
+        auto bad = group;
+        bad.replace(bad.find("{'connect'}"), 11, "{'" + child + "'}");
+        CHECK(!ReadManifest(bad, manifest, error));
+    }
 }
 
 void testManifestPercent()

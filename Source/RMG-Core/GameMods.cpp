@@ -551,6 +551,7 @@ static std::map<std::string, GameMods::Setting> test_settings(const GameMods::Ma
     {
         values[f.id].on = false;
     }
+    std::set<std::string> specified;
     std::stringstream all(config);
     std::string item;
     while (std::getline(all, item, ';'))
@@ -616,8 +617,21 @@ static std::map<std::string, GameMods::Setting> test_settings(const GameMods::Ma
             }
             }
             values[target] = GameMods::CheckedSetting(info, value);
+            specified.insert(target);
         }
     }
+    // Tests start with every feature off. Include parents of requested features unless explicitly disabled.
+    std::map<std::string, std::string> parents;
+    for (const auto& f : manifest.features)
+        if (!f.parent.empty())
+            parents.emplace(f.id, f.parent);
+    for (auto id : specified)
+        while (values.at(id).on && parents.count(id))
+        {
+            id = parents.at(id);
+            if (!specified.count(id))
+                values.at(id).on = true;
+        }
     return values;
 }
 
