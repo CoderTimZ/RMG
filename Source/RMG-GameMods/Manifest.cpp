@@ -519,6 +519,7 @@ bool ReadManifest(const std::string& text, Manifest& manifest, std::string& erro
             SectionInfo section;
             section.name = s.text("name", true);
             section.description = s.text("description");
+            section.last = s.flag("last", false);
             s.list("items", [&](int j, const std::string& iw) {
                 const std::string id = textAt(L, j, iw);
                 if (unplaced.erase(id) == 0)
@@ -847,6 +848,7 @@ void qualifySettings(const std::string& folder, std::vector<SettingInfo>& settin
 Manifest MergeManifests(const std::vector<std::pair<std::string, Manifest>>& packages)
 {
     Manifest merged;
+    std::map<std::string, std::vector<std::string>> trailing;
     // (sections when more than one package has something to show, or one has its own)
     int shown = 0;
     bool anySections = false;
@@ -896,8 +898,15 @@ Manifest MergeManifests(const std::vector<std::pair<std::string, Manifest>>& pac
                     s.items.push_back(setting.id);
                 own.push_back(s);
             }
-            for (const SectionInfo& s : own)
+            for (SectionInfo& s : own)
             {
+                if (s.last)
+                {
+                    auto& items = trailing[s.name];
+                    items.insert(items.end(), s.items.begin(), s.items.end());
+                    s.items.clear();
+                    s.last = false;
+                }
                 auto same = std::find_if(merged.sections.begin(), merged.sections.end(),
                                          [&](const SectionInfo& other) { return other.name == s.name; });
                 if (same == merged.sections.end())
@@ -912,6 +921,13 @@ Manifest MergeManifests(const std::vector<std::pair<std::string, Manifest>>& pac
         }
         merged.features.insert(merged.features.end(), m.features.begin(), m.features.end());
         merged.settings.insert(merged.settings.end(), m.settings.begin(), m.settings.end());
+    }
+    // Only the presentation changes. Keep tab order and package execution order intact.
+    for (SectionInfo& section : merged.sections)
+    {
+        auto it = trailing.find(section.name);
+        if (it != trailing.end())
+            section.items.insert(section.items.end(), it->second.begin(), it->second.end());
     }
     return merged;
 }

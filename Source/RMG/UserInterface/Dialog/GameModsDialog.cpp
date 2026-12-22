@@ -403,7 +403,8 @@ void GameModsDialog::addSettings(QWidget* parent, QFormLayout* form, const std::
                 auto* row = new QHBoxLayout(widget);
                 row->setContentsMargins(0, 0, 0, 0);
                 row->addWidget(edit);
-                auto* show = new QPushButton(tr("Hold to show"), widget);
+                auto* show = new QPushButton(tr("Show"), widget);
+                show->setToolTip(tr("Press and hold to reveal the value."));
                 show->setAutoDefault(false);
                 connect(show, &QPushButton::pressed, edit, [edit]() { edit->setEchoMode(QLineEdit::Normal); });
                 connect(show, &QPushButton::released, edit, [edit]() { edit->setEchoMode(QLineEdit::Password); });
