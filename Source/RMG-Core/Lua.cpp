@@ -25,7 +25,7 @@
 // answering its client instead of the client giving up on it.
 //
 // Memory domains: "RDRAM" (mainmemory), "ROM" (the cartridge, as a .z64 file has
-// it) and "System Bus". Their bytes are in the N64's (big-endian) order, as in
+// it), cartridge "SRAM" and "System Bus". Their bytes are in the N64's (big-endian) order, as in
 // BizHawk; the core keeps them as 32-bit words in host order, hence the address ^ 3.
 
 #define CORE_INTERNAL
@@ -52,6 +52,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <deque>
 #include <fstream>
@@ -59,6 +60,7 @@
 #include <memory>
 #include <mutex>
 #include <sstream>
+#include <tuple>
 
 //
 // Local Defines
@@ -79,6 +81,7 @@ enum class l_Domain
 {
     RDRAM,
     ROM,
+    SRAM,
     SystemBus,
 };
 
@@ -101,6 +104,7 @@ struct l_Script
     l_Domain Domain       = l_Domain::RDRAM; // memory.usememorydomain
     int NextEventId       = 1;
     bool WarnedHooks      = false;
+    std::vector<CoreLuaDrawing> Drawings;
 
     // the log leaves out a line repeated right after itself, and counts it
     std::string LastLogLine;
@@ -115,12 +119,17 @@ static std::mutex l_Mutex;
 static std::vector<std::shared_ptr<l_Script>> l_Scripts;
 static int  l_NextScriptId = 1;
 static bool l_InGame       = false; // scripts run in this game (l_Mutex)
+static CoreLuaGraphics l_Graphics;
+static CoreLuaMouse l_Mouse, l_Press;
+static bool l_UsesMouse = false;
 
 static std::function<void(int, std::string)>                     l_OutputCallback;
 static std::function<void(int, CoreLuaScriptState, std::string)> l_StateCallback;
 static std::function<void(std::string)>                          l_MessageCallback;
 
 // the emulation thread's
+static CoreLuaMouse l_FrameMouse;
+static bool l_MouseRead = false;
 static ptr_DebugMemGetPointer      l_DebugMemGetPointer      = nullptr;
 static ptr_DebugMemGetSize         l_DebugMemGetSize         = nullptr;
 static ptr_ExecutionInvalidateCode l_ExecutionInvalidateCode = nullptr;
@@ -128,6 +137,8 @@ static uint8_t*     l_Rdram     = nullptr;
 static uint32_t     l_RdramSize = 0;
 static uint8_t*     l_Rom       = nullptr;
 static uint32_t     l_RomSize   = 0;
+static uint8_t*     l_Sram      = nullptr;
+static uint32_t     l_SramSize  = 0;
 static unsigned int l_Frame     = 0;
 static bool         l_Paused    = false;
 static std::string  l_RomHash;
@@ -263,6 +274,18 @@ static void refresh_memory(void)
     l_RdramSize = (l_Rdram != nullptr && l_DebugMemGetSize) ? l_DebugMemGetSize(M64P_DBG_PTR_RDRAM) : 0;
     l_Rom       = l_DebugMemGetPointer ? static_cast<uint8_t*>(l_DebugMemGetPointer(M64P_DBG_PTR_CART_ROM)) : nullptr;
     l_RomSize   = (l_Rom != nullptr && l_DebugMemGetSize) ? l_DebugMemGetSize(M64P_DBG_PTR_CART_ROM) : 0;
+
+    // The same word-swapped buffer the cartridge uses for DMA. The core
+    // opens it before the first frame and owns it until emulation ends.
+    if (l_Sram == nullptr)
+    {
+        m64p_save_memory saves{};
+        if (m64p::Core.DoCommand(M64CMD_SAVE_MEMORY, M64SAVE_GET, &saves) == M64ERR_SUCCESS)
+        {
+            l_Sram = saves.data[M64SAVE_SRAM];
+            l_SramSize = saves.size[M64SAVE_SRAM];
+        }
+    }
 }
 
 //
@@ -278,6 +301,8 @@ static const char* domain_name(l_Domain domain)
         return "RDRAM";
     case l_Domain::ROM:
         return "ROM";
+    case l_Domain::SRAM:
+        return "SRAM";
     case l_Domain::SystemBus:
         return "System Bus";
     }
@@ -292,6 +317,8 @@ static lua_Integer domain_size(l_Domain domain)
         return l_RdramSize;
     case l_Domain::ROM:
         return l_RomSize;
+    case l_Domain::SRAM:
+        return l_SramSize;
     case l_Domain::SystemBus:
         return INT64_C(0x100000000);
     }
@@ -306,6 +333,10 @@ static bool parse_domain(const std::string& name, l_Domain& domain)
     else if (name == "ROM")
     {
         domain = l_Domain::ROM;
+    }
+    else if (name == "SRAM")
+    {
+        domain = l_Domain::SRAM;
     }
     else if (name == "System Bus")
     {
@@ -330,7 +361,7 @@ static l_Domain get_domain(lua_State* L, int index)
     l_Domain domain;
     if (!parse_domain(luaL_checkstring(L, index), domain))
     {
-        luaL_error(L, "unknown memory domain \"%s\" (RMG has RDRAM, ROM and System Bus)", lua_tostring(L, index));
+        luaL_error(L, "unknown memory domain \"%s\" (RMG has RDRAM, ROM, SRAM and System Bus)", lua_tostring(L, index));
     }
     return domain;
 }
@@ -372,9 +403,8 @@ static uint8_t* byte_pointer(l_Domain domain, lua_Integer address)
         }
     }
 
-    uint8_t* base = (domain == l_Domain::RDRAM) ? l_Rdram : l_Rom;
-    uint32_t size = (domain == l_Domain::RDRAM) ? l_RdramSize : l_RomSize;
-    if (base == nullptr || static_cast<uint64_t>(address) >= size)
+    uint8_t* base = domain == l_Domain::RDRAM ? l_Rdram : domain == l_Domain::SRAM ? l_Sram : l_Rom;
+    if (base == nullptr || address >= domain_size(domain))
     {
         return nullptr;
     }
@@ -609,13 +639,15 @@ static int memory_getmemorydomainsize(lua_State* L)
 
 static int memory_getmemorydomainlist(lua_State* L)
 {
-    lua_createtable(L, 3, 0);
+    lua_createtable(L, 4, 0);
     lua_pushstring(L, "RDRAM");
     lua_rawseti(L, -2, 1);
     lua_pushstring(L, "ROM");
     lua_rawseti(L, -2, 2);
     lua_pushstring(L, "System Bus");
     lua_rawseti(L, -2, 3);
+    lua_pushstring(L, "SRAM");
+    lua_rawseti(L, -2, 4);
     return 1;
 }
 
@@ -1110,7 +1142,7 @@ static int gui_addmessage(lua_State* L)
     return 0;
 }
 
-// gui.text / drawText / pixelText(x, y, message, ...): only the message, as an OSD message
+// gui.text / pixelText(x, y, message, ...): only the message, as an OSD message
 static int gui_text(lua_State* L)
 {
     size_t length = 0;
@@ -1119,8 +1151,69 @@ static int gui_text(lua_State* L)
     return 0;
 }
 
-// gui's other functions draw on the screen, which RMG has no feature for: they do
-// nothing (and succeed)
+static std::string gui_color(lua_State* L, int index, const char* fallback)
+{
+    if (lua_isnumber(L, index))
+    {
+        char color[10];
+        std::snprintf(color, sizeof(color), "#%08x", static_cast<unsigned>(check_integer(L, index)));
+        return color;
+    }
+    const char* name = lua_tostring(L, index);
+    return name ? name : fallback;
+}
+
+// gui.drawText(x, y, message [, foreground, background, size])
+static int gui_draw_text(lua_State* L)
+{
+    CoreLuaDrawing draw;
+    draw.X = check_integer(L, 1);
+    draw.Y = check_integer(L, 2);
+    draw.FontSize = lua_isnumber(L, 6) ? std::clamp<lua_Integer>(check_integer(L, 6), 1, 480) : 12;
+    draw.Foreground = gui_color(L, 4, "white");
+    draw.Background = gui_color(L, 5, "transparent");
+    draw.Text = luaL_tolstring(L, 3, nullptr);
+    get_script(L)->Drawings.push_back(std::move(draw));
+    return 0;
+}
+
+static int gui_draw_rectangle(lua_State* L)
+{
+    CoreLuaDrawing draw;
+    draw.X = check_integer(L, 1);
+    draw.Y = check_integer(L, 2);
+    draw.Width = check_integer(L, 3);
+    draw.Height = check_integer(L, 4);
+    draw.Foreground = gui_color(L, 5, "white");
+    draw.Background = gui_color(L, 6, "transparent");
+    get_script(L)->Drawings.push_back(std::move(draw));
+    return 0;
+}
+
+static int gui_clear_graphics(lua_State* L)
+{
+    get_script(L)->Drawings.clear();
+    return 0;
+}
+
+static int input_getmouse(lua_State* L)
+{
+    l_MouseRead = true;
+    lua_createtable(L, 0, 5);
+    lua_pushinteger(L, l_FrameMouse.X);
+    lua_setfield(L, -2, "X");
+    lua_pushinteger(L, l_FrameMouse.Y);
+    lua_setfield(L, -2, "Y");
+    lua_pushboolean(L, l_FrameMouse.Left);
+    lua_setfield(L, -2, "Left");
+    lua_pushboolean(L, l_FrameMouse.Right);
+    lua_setfield(L, -2, "Right");
+    lua_pushboolean(L, l_FrameMouse.Middle);
+    lua_setfield(L, -2, "Middle");
+    return 1;
+}
+
+// Other drawing functions do nothing.
 static int gui_index(lua_State* L)
 {
     lua_pushcfunction(L, push_nothing);
@@ -1500,7 +1593,7 @@ static bool hook_address(lua_Integer address, l_Domain domain, uint32_t& physica
         return false;
     }
     physical = static_cast<uint32_t>(address);
-    if (domain == l_Domain::ROM)
+    if (domain != l_Domain::RDRAM && domain != l_Domain::SystemBus)
     {
         return false;
     }
@@ -1824,10 +1917,10 @@ local function missing(name, library)
     end})
 end
 for _, name in ipairs({"memory", "mainmemory", "bit", "bizstring", "emu", "event", "gameinfo", "client",
-                       "console", "joypad", "savestate", "memorysavestate"}) do
+                       "console", "joypad", "savestate", "memorysavestate", "forms", "input"}) do
     _G[name] = missing(name, _G[name])
 end
-for _, name in ipairs({"forms", "tastudio", "movie", "SQL", "comm", "userdata", "input",
+for _, name in ipairs({"tastudio", "movie", "SQL", "comm", "userdata",
                        "nes", "snes", "genesis", "gb", "gba", "nds", "sms", "pce"}) do
     _G[name] = missing(name)
 end
@@ -1897,10 +1990,21 @@ static void open_api(lua_State* L, l_Script* script)
     luaL_newlib(L, gameinfoFunctions);
     lua_setglobal(L, "gameinfo");
 
-    // gui: the text functions show an OSD message, and the others do nothing
+    lua_newtable(L);
+    lua_pushcfunction(L, input_getmouse);
+    lua_setfield(L, -2, "getmouse");
+    lua_setglobal(L, "input");
+
+    // Scripts can unconditionally clean up on exit. RMG has no forms to destroy.
+    lua_newtable(L);
+    lua_pushcfunction(L, push_nothing);
+    lua_setfield(L, -2, "destroyall");
+    lua_setglobal(L, "forms");
+
     static const luaL_Reg guiFunctions[] =
     {
-        {"addmessage", gui_addmessage}, {"text", gui_text}, {"drawText", gui_text}, {"pixelText", gui_text},
+        {"addmessage", gui_addmessage}, {"text", gui_text}, {"pixelText", gui_text},
+        {"drawText", gui_draw_text}, {"drawRectangle", gui_draw_rectangle}, {"clearGraphics", gui_clear_graphics},
         {nullptr, nullptr}
     };
     luaL_newlib(L, guiFunctions);
@@ -2092,6 +2196,7 @@ static void stop_script(l_Script* script)
     }
 
     remove_hooks(script, nullptr);
+    script->Drawings.clear();
     lua_close(script->L);
     script->L      = nullptr;
     script->Thread = nullptr;
@@ -2351,12 +2456,21 @@ static void start_frame(void)
     l_RemovedMemoryStates.clear();
 }
 
+static bool operator==(const CoreLuaDrawing& a, const CoreLuaDrawing& b)
+{
+    return std::tie(a.X, a.Y, a.Width, a.Height, a.FontSize, a.Text, a.Foreground, a.Background) ==
+           std::tie(b.X, b.Y, b.Width, b.Height, b.FontSize, b.Text, b.Foreground, b.Background);
+}
+
 static void tick(void)
 {
     std::vector<std::shared_ptr<l_Script>> scripts;
     {
         std::lock_guard<std::mutex> lock(l_Mutex);
         scripts = l_Scripts;
+        l_FrameMouse = l_Press.Left || l_Press.Right || l_Press.Middle ? l_Press : l_Mouse;
+        l_Press = {};
+        l_MouseRead = false;
     }
 
     refresh_memory();
@@ -2380,6 +2494,7 @@ static void tick(void)
         call_all_events("savestate");
     }
 
+    std::vector<CoreLuaDrawing> drawings;
     for (const std::shared_ptr<l_Script>& script : scripts)
     {
         bool enabled, restart, removed;
@@ -2414,10 +2529,25 @@ static void tick(void)
         if (script->L != nullptr)
         {
             run_script(script.get());
+            for (auto& draw : script->Drawings)
+            {
+                drawings.push_back(std::move(draw));
+            }
+            script->Drawings.clear();
         }
     }
 
     std::lock_guard<std::mutex> lock(l_Mutex);
+    l_UsesMouse = l_MouseRead;
+    // Keep the rendered texture reusable when a script redraws the same prompt.
+    if (drawings.empty())
+    {
+        l_Graphics.reset();
+    }
+    else if (!l_Graphics || *l_Graphics != drawings)
+    {
+        l_Graphics = std::make_shared<const std::vector<CoreLuaDrawing>>(std::move(drawings));
+    }
     std::erase_if(l_Scripts, [](const std::shared_ptr<l_Script>& script) { return script->Removed; });
 }
 
@@ -2536,6 +2666,9 @@ void CoreLuaStateEvent(bool loaded)
 
 void CoreLuaGameEnded(void)
 {
+    // The core has already closed the save files before exit handlers run.
+    l_Sram = nullptr;
+    l_SramSize = 0;
     m64p::Core.DoCommand(M64CMD_SET_FRAME_CALLBACK, 0, nullptr);
     m64p::Core.DoCommand(M64CMD_SET_PAUSED_CALLBACK, 0, nullptr);
     m64p::Core.DoCommand(M64CMD_SET_INPUT_CALLBACK, 0, nullptr);
@@ -2576,6 +2709,9 @@ void CoreLuaGameEnded(void)
 
     std::lock_guard<std::mutex> lock(l_Mutex);
     l_InGame = false;
+    l_Graphics.reset();
+    l_UsesMouse = false;
+    l_Mouse = l_Press = {};
     l_Rdram  = nullptr;
     l_Rom    = nullptr;
     std::erase_if(l_Scripts, [](const std::shared_ptr<l_Script>& script) { return script->Removed; });
@@ -2584,6 +2720,29 @@ void CoreLuaGameEnded(void)
 //
 // Exported Functions
 //
+
+CORE_EXPORT CoreLuaGraphics CoreLuaGetGraphics(void)
+{
+    std::lock_guard lock(l_Mutex);
+    return l_Graphics;
+}
+
+CORE_EXPORT void CoreLuaSetMouse(CoreLuaMouse mouse)
+{
+    std::lock_guard lock(l_Mutex);
+    // Preserve even a press and release between two emulated frames.
+    if ((mouse.Left && !l_Mouse.Left) || (mouse.Right && !l_Mouse.Right) || (mouse.Middle && !l_Mouse.Middle))
+    {
+        l_Press = mouse;
+    }
+    l_Mouse = mouse;
+}
+
+CORE_EXPORT bool CoreLuaUsesMouse(void)
+{
+    std::lock_guard lock(l_Mutex);
+    return l_UsesMouse;
+}
 
 CORE_EXPORT void CoreLuaSetCallbacks(std::function<void(int, std::string)> outputCallback,
                                      std::function<void(int, CoreLuaScriptState, std::string)> stateCallback,

@@ -11,6 +11,10 @@
 #define RMG_ONSCREENDISPLAY_HPP
 
 #include <string>
+#include <QTransform>
+
+// Shared by the video backends and the render window's mouse events.
+QTransform OnScreenDisplayLuaTransform(QSizeF size);
 
 // attempts to initialize the OSD
 bool OnScreenDisplayInit(bool vulkan);

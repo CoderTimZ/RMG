@@ -108,6 +108,7 @@ static void minimize_test_window(QWidget* widget)
 #include <RMG-Core/SpeedFactor.hpp>
 #include <RMG-Core/Screenshot.hpp>
 #include <RMG-Core/Emulation.hpp>
+#include <RMG-Core/Lua.hpp>
 #include <RMG-Core/SaveState.hpp>
 #include <RMG-Core/Settings.hpp>
 #include <RMG-GameMods/Updates.hpp>
@@ -2713,6 +2714,22 @@ void MainWindow::on_VidExt_Init(VidExtRenderMode renderMode)
         this->ui_Widget_Vulkan->SetHideCursor(this->ui_HideCursorInEmulation);
 
         this->ui_Widgets->addWidget(this->ui_Widget_Vulkan->GetWidget());
+    }
+
+    // Reveal the cursor while a Lua prompt reads mouse input, including
+    // in fullscreen. Restore the user's cursor setting when the prompt ends.
+    QWindow* window = renderMode == VidExtRenderMode::OpenGL
+        ? static_cast<QWindow*>(this->ui_Widget_OpenGL) : this->ui_Widget_Vulkan;
+    if (window && (this->ui_HideCursorInEmulation || this->ui_HideCursorInFullscreenEmulation))
+    {
+        auto* timer = new QTimer(window);
+        connect(timer, &QTimer::timeout, this, [this, window]() {
+            bool hide = this->ui_HideCursorInEmulation || (this->isFullScreen() && this->ui_HideCursorInFullscreenEmulation);
+            Qt::CursorShape cursor = hide && !CoreLuaUsesMouse() ? Qt::BlankCursor : Qt::ArrowCursor;
+            if (window->cursor().shape() != cursor)
+                window->setCursor(cursor);
+        });
+        timer->start(100);
     }
 
     this->updateUI(true, false);

@@ -8,6 +8,11 @@
  *  along with this program. If not, see <https://www.gnu.org/licenses/>.
  */
 #include "EventFilter.hpp"
+#include "OnScreenDisplay.hpp"
+#include <RMG-Core/Lua.hpp>
+#include <QWindow>
+#include <QMouseEvent>
+#include <cmath>
 
 using namespace UserInterface;
 
@@ -23,6 +28,24 @@ bool EventFilter::eventFilter(QObject *object, QEvent *event)
 {
     switch (event->type())
     {
+    case QEvent::MouseMove:
+    case QEvent::MouseButtonPress:
+    case QEvent::MouseButtonDblClick:
+    case QEvent::MouseButtonRelease:
+        if (auto* window = qobject_cast<QWindow*>(object))
+        {
+            const auto* mouse = static_cast<QMouseEvent*>(event);
+            const auto position = OnScreenDisplayLuaTransform(window->size()).inverted().map(mouse->position());
+            CoreLuaSetMouse({int(std::floor(position.x())), int(std::floor(position.y())),
+                             mouse->buttons().testFlag(Qt::LeftButton), mouse->buttons().testFlag(Qt::RightButton),
+                             mouse->buttons().testFlag(Qt::MiddleButton)});
+        }
+        break;
+    case QEvent::Leave:
+    case QEvent::FocusOut:
+        if (qobject_cast<QWindow*>(object))
+            CoreLuaSetMouse({});
+        break;
     case QEvent::Type::KeyPress:
         emit this->on_EventFilter_KeyPressed(static_cast<QKeyEvent*>(event));
         return true;

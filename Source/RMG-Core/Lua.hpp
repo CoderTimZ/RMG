@@ -18,6 +18,7 @@
 
 #include <filesystem>
 #include <functional>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -38,11 +39,31 @@ struct CoreLuaScriptInfo
 
 // sets the functions that get a script's output (print, console.log and its
 // errors; a form feed, "\f", when console.clear() clears it), its state changes (with the
-// error, when it's Error), and the messages it shows with gui.addmessage, text,
-// drawText and pixelText; they're called on the emulation thread while a game runs
+// error, when it's Error), and the messages it shows with gui.addmessage, text
+// and pixelText; they're called on the emulation thread while a game runs
 void CoreLuaSetCallbacks(std::function<void(int, std::string)> outputCallback,
                          std::function<void(int, CoreLuaScriptState, std::string)> stateCallback,
                          std::function<void(std::string)> messageCallback);
+
+// The frontend draws the last complete frame and maps mouse input to the
+// same 640 x 480 canvas. A zero font size identifies a rectangle.
+struct CoreLuaDrawing
+{
+    int X = 0, Y = 0;
+    int Width = 0, Height = 0;
+    int FontSize = 0;
+    std::string Text, Foreground, Background;
+};
+using CoreLuaGraphics = std::shared_ptr<const std::vector<CoreLuaDrawing>>;
+CoreLuaGraphics CoreLuaGetGraphics(void);
+
+struct CoreLuaMouse
+{
+    int X = -1, Y = -1;
+    bool Left = false, Right = false, Middle = false;
+};
+void CoreLuaSetMouse(CoreLuaMouse mouse);
+bool CoreLuaUsesMouse(void);
 
 // adds a script, which starts right away (when a game runs) or with the next game
 // when start is true, and returns its id

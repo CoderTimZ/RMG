@@ -11,6 +11,7 @@
 
 #include <RMG-Core/Settings.hpp>
 #include <RMG-Core/Osd.hpp>
+#include <RMG-Core/Lua.hpp>
 #include <RMG-Core/GameMods.hpp>
 #include <QFile>
 #include <QJsonDocument>
@@ -36,6 +37,9 @@ static std::mutex l_Mutex;
 static QImage l_Overlay;
 static bool l_Dirty = true;
 static QSize l_SurfaceSize;
+static CoreLuaGraphics l_LuaGraphics;
+static QImage l_LuaOverlay;
+static std::uint64_t l_LuaMessageKey = 0;
 
 static std::chrono::time_point<std::chrono::high_resolution_clock> l_MessageTime;
 static std::string l_Message;
@@ -128,13 +132,14 @@ static bool test_caption(QSize size, RmgOsdImage* image)
     return true;
 }
 
-static void get_overlay(unsigned width, unsigned height, RmgOsdImage* image)
+QTransform OnScreenDisplayLuaTransform(QSizeF size)
 {
-    std::lock_guard lock(l_Mutex);
-    *image = {};
-    if (!width || !height || test_caption(QSize(width, height), image) || !message_visible())
-        return;
+    const qreal scale = std::min(size.width() / 640, size.height() / 480);
+    return QTransform(scale, 0, 0, scale, (size.width() - 640 * scale) / 2, (size.height() - 480 * scale) / 2);
+}
 
+static void message_overlay(unsigned width, unsigned height, RmgOsdImage* image)
+{
     // Only the render thread modifies the image, so the plugin can upload
     // its pixels after releasing the message lock.
     const QSize size(width, height);
@@ -168,6 +173,60 @@ static void get_overlay(unsigned width, unsigned height, RmgOsdImage* image)
     image->height = l_Overlay.height();
     image->x = std::clamp(int(right ? maxX - l_MessagePaddingX : l_MessagePaddingX), 0, maxX);
     image->y = std::clamp(int(bottom ? maxY - l_MessagePaddingY : l_MessagePaddingY), 0, maxY);
+}
+
+static void get_overlay(unsigned width, unsigned height, RmgOsdImage* image)
+{
+    std::lock_guard lock(l_Mutex);
+    *image = {};
+    const QSize size(width, height);
+    if (!width || !height || test_caption(size, image))
+        return;
+    if (message_visible())
+        message_overlay(width, height, image);
+
+    // Vulkan accepts one image. Reuse it while the script and notification
+    // are unchanged, even if the script draws the same controls every frame.
+    const auto graphics = CoreLuaGetGraphics();
+    if (!graphics)
+    {
+        l_LuaOverlay = {};
+        l_LuaGraphics.reset();
+        return;
+    }
+    if (graphics != l_LuaGraphics || size != l_LuaOverlay.size() || image->key != l_LuaMessageKey)
+    {
+        l_LuaOverlay = QImage(size, QImage::Format_RGBA8888_Premultiplied);
+        if (l_LuaOverlay.isNull())
+            return;
+        l_LuaOverlay.fill(Qt::transparent);
+        QPainter painter(&l_LuaOverlay);
+        if (image->pixels)
+            painter.drawImage(image->x, image->y, l_Overlay);
+        painter.setTransform(OnScreenDisplayLuaTransform(size));
+        for (const auto& draw : *graphics)
+        {
+            painter.setPen(QColor(QString::fromStdString(draw.Foreground)));
+            const QColor background(QString::fromStdString(draw.Background));
+            if (draw.FontSize == 0)
+            {
+                painter.setBrush(background);
+                painter.drawRect(draw.X, draw.Y, draw.Width, draw.Height);
+                continue;
+            }
+            QFont font;
+            font.setPixelSize(draw.FontSize);
+            painter.setFont(font);
+            const QString text = QString::fromStdString(draw.Text);
+            const QFontMetrics metrics(font);
+            const QRect rect(draw.X, draw.Y, metrics.horizontalAdvance(text), draw.FontSize);
+            painter.fillRect(rect, background);
+            painter.drawText(rect, Qt::AlignVCenter | Qt::AlignLeft | Qt::TextDontClip, text);
+        }
+        l_LuaGraphics = graphics;
+        l_LuaMessageKey = image->key;
+    }
+    *image = {l_LuaOverlay.constBits(), std::uint64_t(l_LuaOverlay.cacheKey()), width, height, 0, 0};
 }
 
 bool OnScreenDisplayInit(bool vulkan)
@@ -216,6 +275,8 @@ void OnScreenDisplayShutdown(void)
     {
         CorePluginsSetOsdCallback(nullptr);
         l_Overlay = {};
+        l_LuaOverlay = {};
+        l_LuaGraphics.reset();
         l_Caption = {};
         l_CaptionName.clear();
         l_Captions = {};
@@ -285,17 +346,34 @@ void OnScreenDisplaySetMessage(std::string message)
     l_MessageTime = std::chrono::high_resolution_clock::now();
 }
 
-void OnScreenDisplayRender(void)
+static void draw_lua_graphics(const CoreLuaGraphics& graphics, ImVec2 size)
 {
-    std::lock_guard lock(l_Mutex);
-    if (l_Vulkan || !message_visible())
+    const auto transform = OnScreenDisplayLuaTransform(QSizeF(size.x, size.y));
+    const float scale = transform.m11();
+    auto* list = ImGui::GetForegroundDrawList();
+    auto* font = ImGui::GetFont();
+    auto color = [](const std::string& name) {
+        const QColor c(QString::fromStdString(name));
+        return IM_COL32(c.red(), c.green(), c.blue(), c.alpha());
+    };
+    for (const auto& draw : *graphics)
     {
-        return;
+        const QPointF point = transform.map(QPointF(draw.X, draw.Y));
+        const ImVec2 pos(point.x(), point.y());
+        const float pixels = draw.FontSize * scale;
+        const ImVec2 extent = draw.FontSize == 0 ? ImVec2(draw.Width * scale, draw.Height * scale)
+            : font->CalcTextSizeA(pixels, FLT_MAX, 0, draw.Text.c_str());
+        const ImVec2 end(pos.x + extent.x, pos.y + extent.y);
+        list->AddRectFilled(pos, end, color(draw.Background));
+        if (draw.FontSize == 0)
+            list->AddRect(pos, end, color(draw.Foreground), 0, 0, std::max(1.f, scale));
+        else
+            list->AddText(font, pixels, pos, color(draw.Foreground), draw.Text.c_str());
     }
+}
 
-    ImGui_ImplOpenGL3_NewFrame();
-    ImGui::NewFrame();
-    
+static void draw_message()
+{
     ImGuiIO& io = ImGui::GetIO();
 
     // right bottom = ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x - 20.0f, io.DisplaySize.y - 20.0f), ImGuiCond_Always, ImVec2(1.0f, 1.0f));
@@ -327,6 +405,24 @@ void OnScreenDisplayRender(void)
     ImGui::End();
 
     ImGui::PopStyleColor(2);
+}
+
+void OnScreenDisplayRender(void)
+{
+    std::lock_guard lock(l_Mutex);
+    if (l_Vulkan || !l_Initialized)
+        return;
+    const auto graphics = CoreLuaGetGraphics();
+    const bool message = message_visible();
+    if (!graphics && !message)
+        return;
+
+    ImGui_ImplOpenGL3_NewFrame();
+    ImGui::NewFrame();
+    if (message)
+        draw_message();
+    if (graphics)
+        draw_lua_graphics(graphics, ImGui::GetIO().DisplaySize);
 
     ImGui::Render();
 
