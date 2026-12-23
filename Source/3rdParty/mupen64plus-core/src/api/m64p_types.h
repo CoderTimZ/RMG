@@ -180,8 +180,13 @@ typedef enum {
   M64CMD_SET_INPUT_CALLBACK,  /* a m64p_controller_callback for the controller reads the game gets an answer to */
   M64CMD_SET_MOD_CALLBACKS,   /* a m64p_mod_callbacks (or NULL) for the frontend's game mods */
   M64CMD_SAVE_MEMORY,         /* the game's save memory (see m64p_save_memory) */
-  M64CMD_CAPTURE_NEXT_SCREEN  /* a m64p_screen_callback for the next frame the video plugin draws (see below) */
+  M64CMD_CAPTURE_NEXT_SCREEN, /* a m64p_screen_callback for the next frame the video plugin draws (see below) */
+  M64CMD_SET_VI_CALLBACK      /* a m64p_vi_frame_callback or NULL, independent of graphics tasks */
 } m64p_command;
+
+/* Frame is the number of completed vertical interrupts. Starting is 1 before
+ * emulation (including frame zero and after a pause), 0 at the end of a VI. */
+typedef void (*m64p_vi_frame_callback)(unsigned int Frame, int Starting);
 
 /* M64CMD_CAPTURE_NEXT_SCREEN: the core calls the callback once, with the next frame the video plugin draws, read as a
  * screenshot is (before the OSD is drawn on it): width x height pixels of 24-bit RGB, rows from the BOTTOM up, valid

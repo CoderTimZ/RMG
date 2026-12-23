@@ -12,17 +12,15 @@
 // that N64 scripts use, Archipelago's connector scripts in particular
 // (connector_bizhawk_generic.lua and connector_oot.lua run unchanged).
 //
-// How it runs, like BizHawk: a script's main chunk runs as a coroutine that
-// emu.frameadvance() yields, and the core's frame callback (once per VI, on the
-// emulation thread, between the CPU's instructions) calls the script's
-// event.onframeend functions and resumes it. So every memory access happens
-// between frames, whatever the CPU emulator (the dynamic recompiler too); a
+// A script's main chunk runs as a coroutine. Like BizHawk's N64 core,
+// emu.frameadvance() waits for the next vertical interrupt, independent of
+// graphics tasks. The emulation thread calls frame-end handlers, resumes the
+// waiting coroutines, then calls frame-start handlers before the next VI
+// interval. This works with the dynamic recompiler too. A
 // write to RDRAM also invalidates the recompiled code it covers (the core's
 // ExecutionInvalidateCode), in case it changed code.
 //
-// Unlike BizHawk, the scripts also keep running while the game is paused (the
-// core's paused callback, about 60 times a second), so a connector keeps
-// answering its client instead of the client giving up on it.
+// Paused ticks service script controls and emu.yield(), never frame waiters.
 //
 // Memory domains: "RDRAM" (mainmemory), "ROM" (the cartridge, as a .z64 file has
 // it), cartridge "SRAM" and "System Bus". Their bytes are in the N64's (big-endian) order, as in
@@ -100,11 +98,14 @@ struct l_Script
     lua_State* L          = nullptr;
     lua_State* Thread     = nullptr; // the main chunk's coroutine
     bool BodyDone         = false;
+    bool WaitingForFrame  = false;
+    bool UsesMouse        = false;
     bool RanThisGame      = false;
     l_Domain Domain       = l_Domain::RDRAM; // memory.usememorydomain
     int NextEventId       = 1;
     bool WarnedHooks      = false;
     std::vector<CoreLuaDrawing> Drawings;
+    std::vector<CoreLuaDrawing> Displayed;
 
     // the log leaves out a line repeated right after itself, and counts it
     std::string LastLogLine;
@@ -129,7 +130,6 @@ static std::function<void(std::string)>                          l_MessageCallba
 
 // the emulation thread's
 static CoreLuaMouse l_FrameMouse;
-static bool l_MouseRead = false;
 static ptr_DebugMemGetPointer      l_DebugMemGetPointer      = nullptr;
 static ptr_DebugMemGetSize         l_DebugMemGetSize         = nullptr;
 static ptr_ExecutionInvalidateCode l_ExecutionInvalidateCode = nullptr;
@@ -140,7 +140,7 @@ static uint32_t     l_RomSize   = 0;
 static uint8_t*     l_Sram      = nullptr;
 static uint32_t     l_SramSize  = 0;
 static unsigned int l_Frame     = 0;
-static bool         l_Paused    = false;
+static bool l_ResumeBeforeFrame = false;
 static std::string  l_RomHash;
 static std::string  l_RomName;
 static bool         l_RomIsPal  = false;
@@ -803,6 +803,17 @@ static int emu_frameadvance(lua_State* L)
     {
         return luaL_error(L, "emu.frameadvance() can only be called from the script's main chunk, not from an event function");
     }
+    get_script(L)->WaitingForFrame = true;
+    return lua_yield(L, 0);
+}
+
+static int emu_yield(lua_State* L)
+{
+    if (!lua_isyieldable(L))
+    {
+        return luaL_error(L, "emu.yield() cannot be called from an event function");
+    }
+    l_ResumeBeforeFrame = true;
     return lua_yield(L, 0);
 }
 
@@ -1034,7 +1045,7 @@ static int client_togglepause(lua_State* L)
 
 static int client_ispaused(lua_State* L)
 {
-    lua_pushboolean(L, l_Paused || CoreIsEmulationPaused());
+    lua_pushboolean(L, CoreIsEmulationPaused());
     return 1;
 }
 
@@ -1198,7 +1209,7 @@ static int gui_clear_graphics(lua_State* L)
 
 static int input_getmouse(lua_State* L)
 {
-    l_MouseRead = true;
+    get_script(L)->UsesMouse = true;
     lua_createtable(L, 0, 5);
     lua_pushinteger(L, l_FrameMouse.X);
     lua_setfield(L, -2, "X");
@@ -1947,7 +1958,7 @@ static void open_api(lua_State* L, l_Script* script)
     // emu
     static const luaL_Reg emuFunctions[] =
     {
-        {"frameadvance", emu_frameadvance}, {"yield", emu_frameadvance}, {"framecount", emu_framecount},
+        {"frameadvance", emu_frameadvance}, {"yield", emu_yield}, {"framecount", emu_framecount},
         {"lagcount", emu_lagcount}, {"islagged", emu_islagged}, {"getdisplaytype", emu_getdisplaytype},
         {"getregister", emu_getregister}, {"getregisters", emu_getregisters}, {"setregister", emu_setregister},
         {nullptr, nullptr}
@@ -2197,6 +2208,8 @@ static void stop_script(l_Script* script)
 
     remove_hooks(script, nullptr);
     script->Drawings.clear();
+    script->Displayed.clear();
+    script->UsesMouse = false;
     lua_close(script->L);
     script->L      = nullptr;
     script->Thread = nullptr;
@@ -2214,6 +2227,7 @@ static void start_script(l_Script* script)
     GameMods::ScriptLocale locale;
     script->RanThisGame = true;
     script->BodyDone    = false;
+    script->WaitingForFrame = false;
     script->Domain      = l_Domain::RDRAM;
     script->NextEventId = 1;
     script->WarnedHooks = false;
@@ -2272,17 +2286,12 @@ static void run_script(l_Script* script)
     GameMods::ScriptLocale locale;
     std::string error;
 
-    if (!call_events(script, "framestart", error) || !call_events(script, "frameend", error))
-    {
-        fail_script(script, error);
-        return;
-    }
-
     if (script->BodyDone)
     {
         return;
     }
 
+    script->WaitingForFrame = false;
     int results = 0;
     int ret = lua_resume(script->Thread, script->L, 0, &results);
     if (ret == LUA_YIELD)
@@ -2430,8 +2439,8 @@ static void input_callback(int port, unsigned int* buttons)
     l_Joypad[port] = *buttons;
 }
 
-// what happens once per frame (not while paused) before the scripts run
-static void start_frame(void)
+// Close the completed VI before frame-end handlers set input for the next one.
+static void finish_frame(void)
 {
     // a frame without a controller read is lagged
     l_IsLagged = !l_PolledThisFrame;
@@ -2462,15 +2471,16 @@ static bool operator==(const CoreLuaDrawing& a, const CoreLuaDrawing& b)
            std::tie(b.X, b.Y, b.Width, b.Height, b.FontSize, b.Text, b.Foreground, b.Background);
 }
 
-static void tick(void)
+static void tick(bool frameEnded)
 {
+    l_ResumeBeforeFrame = false;
     std::vector<std::shared_ptr<l_Script>> scripts;
     {
         std::lock_guard<std::mutex> lock(l_Mutex);
         scripts = l_Scripts;
         l_FrameMouse = l_Press.Left || l_Press.Right || l_Press.Middle ? l_Press : l_Mouse;
-        l_Press = {};
-        l_MouseRead = false;
+        if (frameEnded)
+            l_Press = {};
     }
 
     refresh_memory();
@@ -2479,9 +2489,9 @@ static void tick(void)
         return;
     }
 
-    if (!l_Paused)
+    if (frameEnded)
     {
-        start_frame();
+        finish_frame();
     }
 
     // a savestate was loaded or saved since the last tick
@@ -2494,7 +2504,6 @@ static void tick(void)
         call_all_events("savestate");
     }
 
-    std::vector<CoreLuaDrawing> drawings;
     for (const std::shared_ptr<l_Script>& script : scripts)
     {
         bool enabled, restart, removed;
@@ -2526,19 +2535,35 @@ static void tick(void)
             start_script(script.get());
         }
 
-        if (script->L != nullptr)
+        if (frameEnded)
         {
-            run_script(script.get());
-            for (auto& draw : script->Drawings)
-            {
-                drawings.push_back(std::move(draw));
-            }
-            script->Drawings.clear();
+            script->UsesMouse = false;
         }
     }
 
+    if (frameEnded)
+    {
+        call_all_events("frameend");
+    }
+
+    bool usesMouse = false;
+    std::vector<CoreLuaDrawing> drawings;
+    for (const auto& script : scripts)
+    {
+        if (script->L == nullptr)
+            continue;
+        if (frameEnded || (!script->WaitingForFrame && !script->BodyDone))
+        {
+            run_script(script.get());
+            script->Displayed.swap(script->Drawings);
+            script->Drawings.clear();
+        }
+        usesMouse |= script->UsesMouse;
+        drawings.insert(drawings.end(), script->Displayed.begin(), script->Displayed.end());
+    }
+
     std::lock_guard<std::mutex> lock(l_Mutex);
-    l_UsesMouse = l_MouseRead;
+    l_UsesMouse = usesMouse;
     // Keep the rendered texture reusable when a script redraws the same prompt.
     if (drawings.empty())
     {
@@ -2548,17 +2573,43 @@ static void tick(void)
     {
         l_Graphics = std::make_shared<const std::vector<CoreLuaDrawing>>(std::move(drawings));
     }
-    std::erase_if(l_Scripts, [](const std::shared_ptr<l_Script>& script) { return script->Removed; });
+    std::erase_if(l_Scripts, [](const auto& script) { return script->Removed && !script->L; });
 }
 
-static void frame_callback(unsigned int frame)
+static void vi_callback(unsigned int frame, int starting)
 {
-    l_Frame  = frame;
-    l_Paused = false;
-    tick();
+    l_Frame = frame;
+    if (!starting)
+    {
+        tick(true);
+        return;
+    }
+    if (frame == 0)
+    {
+        // Run the initial chunk before the first input poll. There is no
+        // compiled code to invalidate until the CPU starts.
+        auto invalidate = l_ExecutionInvalidateCode;
+        l_ExecutionInvalidateCode = nullptr;
+        tick(false);
+        l_ExecutionInvalidateCode = invalidate;
+    }
+    else if (l_ResumeBeforeFrame)
+    {
+        // BizHawk also resumes emu.yield() before starting emulation.
+        // A frameadvance waiter must not run twice at this boundary.
+        tick(false);
+    }
+    call_all_events("framestart");
 }
 
-static void paused_callback(unsigned int frame)
+// Keep scripts usable with older core libraries that only signal graphics tasks.
+static void legacy_frame_callback(unsigned int frame)
+{
+    vi_callback(frame + 1, 0);
+    vi_callback(frame + 1, 1);
+}
+
+static void paused_callback(unsigned int)
 {
     auto now = std::chrono::steady_clock::now();
     if (now - l_LastPausedTick < L_PAUSED_INTERVAL)
@@ -2567,9 +2618,7 @@ static void paused_callback(unsigned int frame)
     }
     l_LastPausedTick = now;
 
-    l_Frame  = frame;
-    l_Paused = true;
-    tick();
+    tick(false);
 }
 
 static std::shared_ptr<l_Script> find_script(int id)
@@ -2647,7 +2696,11 @@ void CoreLuaGameStarting(bool netplay)
     static const m64p_memory_hooks hooks = {hook_execute, nullptr, hook_read, hook_write};
     CoreSetMemoryHookFunctions(CoreMemoryHookOwner::Lua, &hooks);
 
-    m64p::Core.DoCommand(M64CMD_SET_FRAME_CALLBACK, 0, reinterpret_cast<void*>(frame_callback));
+    if (m64p::Core.DoCommand(M64CMD_SET_VI_CALLBACK, 0, reinterpret_cast<void*>(vi_callback)) != M64ERR_SUCCESS)
+    {
+        CoreAddCallbackMessage(CoreDebugMessageType::Warning, "Update the Mupen64Plus core for VI-based Lua timing.");
+        m64p::Core.DoCommand(M64CMD_SET_FRAME_CALLBACK, 0, reinterpret_cast<void*>(legacy_frame_callback));
+    }
     m64p::Core.DoCommand(M64CMD_SET_PAUSED_CALLBACK, 0, reinterpret_cast<void*>(paused_callback));
     m64p::Core.DoCommand(M64CMD_SET_INPUT_CALLBACK, 0, reinterpret_cast<void*>(input_callback));
 }
@@ -2669,7 +2722,8 @@ void CoreLuaGameEnded(void)
     // The core has already closed the save files before exit handlers run.
     l_Sram = nullptr;
     l_SramSize = 0;
-    m64p::Core.DoCommand(M64CMD_SET_FRAME_CALLBACK, 0, nullptr);
+    if (m64p::Core.DoCommand(M64CMD_SET_VI_CALLBACK, 0, nullptr) != M64ERR_SUCCESS)
+        m64p::Core.DoCommand(M64CMD_SET_FRAME_CALLBACK, 0, nullptr);
     m64p::Core.DoCommand(M64CMD_SET_PAUSED_CALLBACK, 0, nullptr);
     m64p::Core.DoCommand(M64CMD_SET_INPUT_CALLBACK, 0, nullptr);
     CoreSetMemoryHookFunctions(CoreMemoryHookOwner::Lua, nullptr);

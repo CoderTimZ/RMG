@@ -11,8 +11,8 @@
 #define CORE_LUA_HPP
 
 // Lua scripts written for BizHawk's Lua API (the part of it N64 scripts use,
-// such as Archipelago's connector scripts), run on the emulation thread once
-// per frame while a game runs, and about 60 times a second while it's paused.
+// such as Archipelago's connector scripts), run on the emulation thread.
+// emu.frameadvance waits for a VI. Only emu.yield resumes during a pause.
 // They don't run during the new netplay. A script that's on starts with every
 // game, until it's stopped or removed.
 

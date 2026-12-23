@@ -55,6 +55,7 @@ extern struct device g_dev;
 extern m64p_media_loader g_media_loader;
 
 extern m64p_frame_callback g_FrameCallback;
+extern m64p_vi_frame_callback g_VICallback;
 extern m64p_frame_callback g_PausedCallback;
 extern m64p_controller_callback g_InputCallback;
 

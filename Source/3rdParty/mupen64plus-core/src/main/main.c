@@ -100,6 +100,7 @@
 m64p_handle g_CoreConfig = NULL;
 
 m64p_frame_callback g_FrameCallback = NULL;
+m64p_vi_frame_callback g_VICallback = NULL;
 m64p_frame_callback g_PausedCallback = NULL;
 m64p_controller_callback g_InputCallback = NULL;
 
@@ -1257,7 +1258,7 @@ static void pause_loop(void)
             SDL_Delay(10);
             main_check_inputs();
 
-            /* the frontend's work that goes on while paused (RMG's Lua scripts keep talking to their clients) */
+            /* The frontend can service non-frame work while paused. */
             if (g_rom_pause && g_PausedCallback != NULL)
                 (*g_PausedCallback)(l_CurrentFrame);
         }
@@ -1308,7 +1309,13 @@ void new_vi(void)
 
     main_check_inputs();
 
+    if (g_VICallback != NULL)
+        g_VICallback(l_CurrentVI, 0);
+
     pause_loop();
+
+    if (g_VICallback != NULL && !*r4300_stop(&g_dev.r4300))
+        g_VICallback(l_CurrentVI, 1);
 
     if (netplay_new_active())
         netplay_new_frame_start();
@@ -2366,6 +2373,8 @@ m64p_error main_run(void)
 
     poweron_device(&g_dev);
     pif_bootrom_hle_execute(&g_dev.r4300);
+    if (g_VICallback != NULL)
+        g_VICallback(0, 1);
     run_device(&g_dev);
 
     /* save files that waited for their frames to be final */

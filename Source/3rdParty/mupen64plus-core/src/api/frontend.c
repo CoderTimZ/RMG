@@ -329,6 +329,9 @@ EXPORT m64p_error CALL CoreDoCommand(m64p_command Command, int ParamInt, void *P
         case M64CMD_SET_FRAME_CALLBACK:
             *(void**)&g_FrameCallback = ParamPtr;
             return M64ERR_SUCCESS;
+        case M64CMD_SET_VI_CALLBACK:
+            *(void**)&g_VICallback = ParamPtr;
+            return M64ERR_SUCCESS;
         case M64CMD_SET_PAUSED_CALLBACK:
             *(void**)&g_PausedCallback = ParamPtr;
             return M64ERR_SUCCESS;
