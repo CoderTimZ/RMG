@@ -126,6 +126,12 @@ static void minimize_test_window(QWidget* widget)
 using namespace UserInterface;
 using namespace Utilities;
 
+static void updateControllerInput(Qt::ApplicationState state)
+{
+    CoreSetControllerInputBlocked(state != Qt::ApplicationActive &&
+                                  CoreSettingsGetBoolValue(SettingsID::GUI_DisableBackgroundControllerInput));
+}
+
 MainWindow::MainWindow() : QMainWindow(nullptr)
 {
 }
@@ -205,6 +211,7 @@ bool MainWindow::Init(QApplication* app, bool showUI, bool launchROM)
     connect(coreCallBacks, &CoreCallbacks::OnCoreDebugCallback, this, &MainWindow::on_Core_DebugCallback);
     connect(coreCallBacks, &CoreCallbacks::OnCoreStateCallback, this, &MainWindow::on_Core_StateCallback);
     connect(app, &QGuiApplication::applicationStateChanged, this, &MainWindow::on_QGuiApplication_applicationStateChanged);
+    updateControllerInput(app->applicationState());
 
     if (!this->coreCallBacks->Init())
     {
@@ -1744,6 +1751,8 @@ void MainWindow::on_EventFilter_FileDropped(QDropEvent *event)
 
 void MainWindow::on_QGuiApplication_applicationStateChanged(Qt::ApplicationState state)
 {
+    updateControllerInput(state);
+
     bool isRunning = CoreIsEmulationRunning();
     bool isPaused = CoreIsEmulationPaused();
 

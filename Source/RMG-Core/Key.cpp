@@ -15,11 +15,24 @@
 
 #include "m64p/Api.hpp"
 
+#include <atomic>
 #include <string>
+
+static std::atomic_bool l_ControllerInputBlocked{false};
 
 //
 // Exported Functions
 //
+
+CORE_EXPORT void CoreSetControllerInputBlocked(bool blocked)
+{
+    l_ControllerInputBlocked.store(blocked, std::memory_order_relaxed);
+}
+
+CORE_EXPORT bool CoreIsControllerInputBlocked(void)
+{
+    return l_ControllerInputBlocked.load(std::memory_order_relaxed);
+}
 
 CORE_EXPORT bool CoreSetKeyUp(int key, int mod)
 {

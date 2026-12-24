@@ -493,6 +493,9 @@ enum class SettingsID
     GCAInput_TriggerTreshold,
     GCAInput_SwapZL,
 
+    // Append new settings to preserve the IDs used by existing plugins.
+    GUI_DisableBackgroundControllerInput,
+
     Invalid
 };
 

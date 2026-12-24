@@ -221,6 +221,17 @@
                 </widget>
                </item>
                <item>
+                <widget class="QCheckBox" name="disableBackgroundControllerInputCheckBox">
+                 <property name="toolTip">
+                  <string>Ignore controller input and hotkeys while another application has focus.
+Turn off automatic pausing to keep the game running.</string>
+                 </property>
+                 <property name="text">
+                  <string>Disable Background Controller Input</string>
+                 </property>
+                </widget>
+               </item>
+               <item>
                 <widget class="QCheckBox" name="automaticFullscreenCheckbox">
                  <property name="text">
                   <string>Automatically switch to fullscreen on emulation start</string>

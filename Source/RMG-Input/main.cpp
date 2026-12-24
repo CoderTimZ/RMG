@@ -38,6 +38,7 @@
 #include <RMG-Core/NetplayNew.hpp>
 #include <RMG-Core/Netplay.hpp>
 #include <RMG-Core/Cheats.hpp>
+#include <RMG-Core/Key.hpp>
 #include <RMG-Core/Video.hpp>
 
 #include <QGuiApplication>
@@ -126,6 +127,7 @@ struct InputProfile
     InputMapping AnalogStick_Right;
 
     // hotkeys
+    bool WaitForHotkeyRelease = false;
     bool Hotkey_Shutdown_Pressed = false;
     InputMapping Hotkey_Shutdown;
     bool Hotkey_Exit_Pressed = false;
@@ -1181,6 +1183,19 @@ static bool check_hotkeys(int Control)
 {
     InputProfile* profile = &l_InputProfiles[Control];
 
+    // Both GetKeys and the paused hotkey thread pass through here.
+    if (CoreIsControllerInputBlocked())
+    {
+        if (profile->Hotkey_GSButton_Pressed)
+        {
+            CorePressGamesharkButton(false);
+            profile->Hotkey_GSButton_Pressed = false;
+        }
+        // A shortcut held across focus gain must be released before it can fire.
+        profile->WaitForHotkeyRelease = true;
+        return true;
+    }
+
     int state = 0;
 
     // we only have to check for hotkeys
@@ -1194,7 +1209,7 @@ static bool check_hotkeys(int Control)
     state = get_button_state(profile, &profile->mapping, true); \
     if (state) \
     { \
-        if (!profile->pressed) \
+        if (!profile->WaitForHotkeyRelease && !profile->pressed) \
         { \
             profile->pressed = true; \
             function; \
@@ -1246,6 +1261,7 @@ static bool check_hotkeys(int Control)
     DEFINE_HOTKEY(Hotkey_Fullscreen,            Hotkey_Fullscreen_Pressed,    CoreToggleFullscreen(), );
 
 #undef DEFINE_HOTKEY
+    profile->WaitForHotkeyRelease = false;
     return false;
 }
 
@@ -1532,6 +1548,7 @@ EXPORT void CALL ControllerCommand(int Control, unsigned char* Command)
 EXPORT void CALL GetKeys(int Control, BUTTONS* Keys)
 {
     InputProfile* profile = &l_InputProfiles[Control];
+    Keys->Value = 0;
 
     if (!profile->PluggedIn || l_IsConfigGuiOpen)
     {
@@ -1585,9 +1602,7 @@ EXPORT void CALL GetKeys(int Control, BUTTONS* Keys)
         }
     }
 
-    // when we've matched a hotkey,
-    // we don't need to check anything
-    // else
+    // Return neutral input when blocked or when a hotkey consumed the input.
     if (check_hotkeys(Control))
     {
         return;

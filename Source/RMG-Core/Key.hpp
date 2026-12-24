@@ -10,6 +10,10 @@
 #ifndef CORE_KEY_HPP
 #define CORE_KEY_HPP
 
+// Shared by the GUI and the input plugins, including the paused hotkey thread.
+void CoreSetControllerInputBlocked(bool blocked);
+bool CoreIsControllerInputBlocked(void);
+
 // sets key up
 bool CoreSetKeyUp(int key, int mod);
 

@@ -15,6 +15,7 @@
 #include <RMG-Core/m64p/api/m64p_custom.h>
 #include <RMG-Core/m64p/api/m64p_types.h>
 
+#include <RMG-Core/Key.hpp>
 #include <RMG-Core/Settings.hpp>
 #include <libusb.h>
 
@@ -415,6 +416,12 @@ EXPORT void CALL ControllerCommand(int Control, unsigned char* Command)
 
 EXPORT void CALL GetKeys(int Control, BUTTONS* Keys)
 {
+    if (CoreIsControllerInputBlocked())
+    {
+        Keys->Value = 0;
+        return;
+    }
+
     l_ControllerStateMutex.lock();
     GameCubeAdapterControllerState state = l_ControllerState[Control];
     l_ControllerStateMutex.unlock();

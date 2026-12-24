@@ -12,6 +12,7 @@
 #include "Utilities/QtKeyToSdl3Key.hpp"
 
 #include <RMG-Core/Core.hpp>
+#include <RMG-Core/Key.hpp>
 
 #include <SDL3/SDL.h>
 #include <QTimer>
@@ -223,11 +224,20 @@ void MainDialog::on_InputPollTimer_triggered()
             break;
     }
 
-    // process SDL events
+    // Drain background events so they cannot be bound when focus returns.
+    const bool blocked = CoreIsControllerInputBlocked();
+    if (blocked)
+    {
+        controllerWidget->ClearControllerImage();
+    }
+
     SDL_Event event;
     while (SDL_PeepEvents(&event, 1, SDL_GETEVENT, SDL_EVENT_FIRST, SDL_EVENT_LAST) == 1)
     {
-        controllerWidget->on_MainDialog_SdlEvent(&event);
+        if (!blocked)
+        {
+            controllerWidget->on_MainDialog_SdlEvent(&event);
+        }
     }
 
     controllerWidget->on_MainDialog_SdlEventPollFinished();
