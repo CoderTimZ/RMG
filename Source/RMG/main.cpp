@@ -11,7 +11,7 @@
 
 #include <QCommandLineParser>
 #include <QApplication>
-#include <QFile>
+#include <QMessageBox>
 #include <QDir>
 
 #include <iostream>
@@ -181,19 +181,8 @@ int main(int argc, char **argv)
 
     QApplication app(argc, argv);
 
-    UserInterface::MainWindow window;
-
-    // where RMG was started from, for relative paths on the command line
-    QString startDirectory = QDir::currentPath();
-
-#ifdef PORTABLE_INSTALL
-    // only change current directory
-    // when we're in portable directory mode
-    if (CoreGetPortableDirectoryMode())
-    {
-        QDir::setCurrent(app.applicationDirPath());
-    }
-#endif
+    // Command-line paths belong to the caller, even after we change directories.
+    const QDir startDirectory = QDir::current();
 
     QCoreApplication::setApplicationName("Rosalie's Mupen GUI");
     QCoreApplication::setApplicationVersion(QString::fromStdString(CoreGetFullVersion()));
@@ -241,6 +230,20 @@ int main(int argc, char **argv)
     // parse arguments
     parser.process(app);
 
+    // Explorer can launch RMG in the ROM's folder. Relative settings such as
+    // Screenshots and Save/State should resolve just as when starting RMG.exe directly.
+#ifdef _WIN32
+    const bool useApplicationDirectory = true;
+#else
+    const bool useApplicationDirectory = CoreGetPortableDirectoryMode();
+#endif
+    if (useApplicationDirectory && !QDir::setCurrent(app.applicationDirPath()))
+    {
+        QMessageBox::critical(nullptr, "Startup Error",
+            QString("Could not switch to the RMG folder.\n%1").arg(app.applicationDirPath()));
+        return 1;
+    }
+
 #ifndef PORTABLE_INSTALL
     // set path overrides before initializing
     QString libPathOverride        = parser.value(libPathOption);
@@ -275,6 +278,7 @@ int main(int argc, char **argv)
             "Initializing on " + QGuiApplication::platformName().toStdString());
 
     // initialize window
+    UserInterface::MainWindow window;
     if (!window.Init(&app, !parser.isSet(noGuiOption), !args.empty()))
     {
         return 1;
@@ -284,7 +288,7 @@ int main(int argc, char **argv)
     QStringList luaScripts;
     for (const QString& script : parser.values(luaOption))
     {
-        luaScripts.append(QDir(startDirectory).absoluteFilePath(script));
+        luaScripts.append(startDirectory.absoluteFilePath(script));
     }
     window.AddLuaScripts(luaScripts);
 
@@ -298,7 +302,13 @@ int main(int argc, char **argv)
             saveStateSlot = -1;
         }
 
-        window.OpenROM(args.at(0), parser.value(diskOption), parser.isSet(fullscreenOption), parser.isSet(quitAfterEmulationOption), saveStateSlot);
+        const QString rom = startDirectory.absoluteFilePath(args.first());
+        QString disk = parser.value(diskOption);
+        if (!disk.isEmpty())
+        {
+            disk = startDirectory.absoluteFilePath(disk);
+        }
+        window.OpenROM(rom, disk, parser.isSet(fullscreenOption), parser.isSet(quitAfterEmulationOption), saveStateSlot);
     }
 
     // show window (test mode with N64TEST_WINDOW=minimized: minimized, without taking the focus from the player)
