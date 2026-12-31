@@ -34,6 +34,7 @@ struct file_storage
     int first_access;
     /* don't truncate the file on first save: keep any data past size */
     int keep_trailing_data;
+    struct save_writer* writer;
 };
 
 
@@ -44,6 +45,7 @@ void close_file_storage(struct file_storage* storage);
 /* writes data (storage->size bytes) to the storage's file */
 void file_storage_write_all(struct file_storage* storage, const uint8_t* data);
 
+extern const struct storage_backend_interface g_icartridge_storage;
 extern const struct storage_backend_interface g_ifile_storage;
 extern const struct storage_backend_interface g_ifile_storage_ro;
 extern const struct storage_backend_interface g_isubfile_storage;

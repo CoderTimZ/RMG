@@ -2288,10 +2288,10 @@ m64p_error main_run(void)
                 NULL, netplay_new_active() ? &g_iclock_netplay_new : &g_iclock_ctime_plus_delta,
                 g_rom_size,
                 eeprom_type,
-                &eep, &g_ifile_storage,
+                &eep, &g_icartridge_storage,
                 flashram_type,
-                &fla, &g_ifile_storage,
-                &sra, &g_ifile_storage,
+                &fla, &g_icartridge_storage,
+                &sra, &g_icartridge_storage,
                 NULL, dd_rtc_iclock,
                 dd_rom_size,
                 &dd_disk, dd_idisk);

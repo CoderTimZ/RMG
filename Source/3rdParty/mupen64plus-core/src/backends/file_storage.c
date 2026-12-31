@@ -22,6 +22,7 @@
 #include "file_storage.h"
 
 #include <stdlib.h>
+#include <string.h>
 
 #include "api/callbacks.h"
 #include "api/m64p_types.h"
@@ -31,11 +32,107 @@
 #include "main/netplay.h"
 #include "main/netplay_new.h"
 
+#ifdef USE_SDL3
+#include <SDL3/SDL.h>
+#else
+#include <SDL.h>
+#define SDL_Mutex SDL_mutex
+#define SDL_Condition SDL_cond
+#define SDL_CreateCondition SDL_CreateCond
+#define SDL_DestroyCondition SDL_DestroyCond
+#define SDL_SignalCondition SDL_CondSignal
+#define SDL_WaitCondition SDL_CondWait
+#define SDL_WaitConditionTimeout SDL_CondWaitTimeout
+#endif
+
+/* The emulation thread owns live cartridge memory. Only the pending copy
+ * is shared, and the writer never holds the mutex during file I/O. */
+struct save_writer {
+    SDL_Thread* thread;
+    SDL_Mutex* lock;
+    SDL_Condition* wake;
+    uint8_t* pending;
+    uint8_t* snapshot;
+    int dirty;
+    int closing;
+};
+
+static int SDLCALL save_thread(void* arg)
+{
+    struct file_storage* storage = arg;
+    struct save_writer* w = storage->writer;
+    int first = 1;
+    SDL_LockMutex(w->lock);
+    for (;;) {
+        while (!w->dirty && !w->closing)
+            SDL_WaitCondition(w->wake, w->lock);
+        if (!w->dirty)
+            break;
+
+        /* Bound the delay even for games that write every frame. */
+        if (!w->closing)
+            SDL_WaitConditionTimeout(w->wake, w->lock, 100);
+        memcpy(w->snapshot, w->pending, storage->size);
+        w->dirty = 0;
+        SDL_UnlockMutex(w->lock);
+
+        file_status_t err = first
+            ? write_to_file(storage->filename, w->snapshot, storage->size)
+            : write_chunk_to_file(storage->filename, w->snapshot, storage->size, 0);
+        if (err != file_ok)
+            DebugMessage(M64MSG_WARNING, "Failed to save '%s'", storage->filename);
+        else
+            first = 0;
+
+        SDL_LockMutex(w->lock);
+    }
+    SDL_UnlockMutex(w->lock);
+    return 0;
+}
+
+static void stop_writer(struct file_storage* storage)
+{
+    struct save_writer* w = storage->writer;
+    if (!w)
+        return;
+    if (w->thread) {
+        SDL_LockMutex(w->lock);
+        w->closing = 1;
+        SDL_SignalCondition(w->wake);
+        SDL_UnlockMutex(w->lock);
+        SDL_WaitThread(w->thread, NULL);
+    }
+    if (w->wake) SDL_DestroyCondition(w->wake);
+    if (w->lock) SDL_DestroyMutex(w->lock);
+    free(w->pending);
+    free(w->snapshot);
+    free(w);
+    storage->writer = NULL;
+}
+
+static struct save_writer* start_writer(struct file_storage* storage)
+{
+    struct save_writer* w = calloc(1, sizeof(*w));
+    if (!w)
+        return NULL;
+    storage->writer = w;
+    w->pending = malloc(storage->size);
+    w->snapshot = malloc(storage->size);
+    w->lock = SDL_CreateMutex();
+    w->wake = SDL_CreateCondition();
+    if (w->pending && w->snapshot && w->lock && w->wake)
+        w->thread = SDL_CreateThread(save_thread, "m64p-save", storage);
+    if (!w->thread)
+        stop_writer(storage);
+    return storage->writer;
+}
+
 int open_file_storage(struct file_storage* fstorage, size_t size, const char* filename)
 {
     /* ! Take ownership of filename ! */
     fstorage->filename = filename;
     fstorage->size = size;
+    fstorage->writer = NULL;
     fstorage->first_access = 1;
     fstorage->keep_trailing_data = 0;
 
@@ -61,6 +158,7 @@ int open_rom_file_storage(struct file_storage* fstorage, const char* filename)
     fstorage->data = NULL;
     fstorage->size = 0;
     fstorage->filename = NULL;
+    fstorage->writer = NULL;
     fstorage->first_access = 1;
     fstorage->keep_trailing_data = 0;
 
@@ -76,6 +174,7 @@ int open_rom_file_storage(struct file_storage* fstorage, const char* filename)
 
 void close_file_storage(struct file_storage* fstorage)
 {
+    stop_writer(fstorage);
     free((void*)fstorage->data);
     free((void*)fstorage->filename);
 }
@@ -133,6 +232,47 @@ static void file_storage_save(void* storage, size_t start, size_t size)
         break;
     }
 }
+
+static void cartridge_save(void* storage, size_t start, size_t size)
+{
+    struct file_storage* s = storage;
+    /* Netplay owns the timing and contents of confirmed saves. */
+    if (netplay_is_init() || netplay_new_active() || !netplay_new_can_write_saves()) {
+        file_storage_save(storage, start, size);
+        return;
+    }
+
+    struct save_writer* w = s->writer;
+    if (!w && s->first_access)
+        w = start_writer(s);
+    if (!w) {
+        file_storage_save(storage, start, size);
+        return;
+    }
+
+    SDL_LockMutex(w->lock);
+    if (s->first_access) {
+        memcpy(w->pending, s->data, s->size);
+        s->first_access = 0;
+    }
+    else if (start < s->size) {
+        if (size > s->size - start)
+            size = s->size - start;
+        memcpy(w->pending + start, s->data + start, size);
+    }
+    if (!w->dirty) {
+        w->dirty = 1;
+        SDL_SignalCondition(w->wake);
+    }
+    SDL_UnlockMutex(w->lock);
+}
+
+const struct storage_backend_interface g_icartridge_storage =
+{
+    file_storage_data,
+    file_storage_size,
+    cartridge_save
+};
 
 void file_storage_write_all(struct file_storage* fstorage, const uint8_t* data)
 {
