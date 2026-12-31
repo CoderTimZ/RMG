@@ -28,6 +28,7 @@ class GameModsUpdater : public QObject
 
     // silent: says nothing unless there's an update (as at startup); force: whatever the setting, and however
     // recently it checked (at most hourly otherwise)
+    bool IsBusy() const { return this->busy; }
     void Check(bool silent, bool force);
 
   private:

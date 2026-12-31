@@ -28,9 +28,7 @@
 #include "Dialog/LogDialog.hpp"
 #include "Dialog/LuaScriptsDialog.hpp"
 
-#ifdef UPDATER
 #include <QNetworkReply>
-#endif // UPDATER
 #include <QGuiApplication>
 #include <QStackedWidget>
 #include <QCloseEvent>
@@ -115,9 +113,8 @@ class MainWindow : public QMainWindow, private Ui::MainWindow
     QAction* action_Audio_DecreaseVolume   = nullptr;
     QAction* action_Audio_ToggleVolumeMute = nullptr;
 
-    bool ui_SilentUpdateCheck = false;
-    bool ui_CheckGameModsAfterUpdate = false; // (the startup check's)
-
+    enum class UpdateCheck { None, Startup, Rmg, GameMods };
+    UpdateCheck pendingUpdateCheck = UpdateCheck::None;
     Utilities::GameModsUpdater* gameModsUpdater = nullptr;
 
     int ui_ResetStatusBarTimerId = 0;
@@ -197,10 +194,7 @@ class MainWindow : public QMainWindow, private Ui::MainWindow
     void addActions(void);
     void removeActions(void);
 
-#ifdef UPDATER
-    // false if it didn't check (turned off, not a release, or checked in the last hour)
-    bool checkForUpdates(bool silent, bool force);
-#endif // UPDATER
+    void checkForUpdates(UpdateCheck request);
 
 #ifdef NETPLAY
     void showNetplaySessionDialog(QWebSocket* webSocket, QJsonObject json, QString sessionFile);
@@ -215,9 +209,7 @@ class MainWindow : public QMainWindow, private Ui::MainWindow
 
     void on_QGuiApplication_applicationStateChanged(Qt::ApplicationState state);
  
-#ifdef UPDATER
     void on_networkAccessManager_Finished(QNetworkReply *reply);
-#endif // UPDATER
 
     void on_Action_System_OpenRom(void);
     void on_Action_System_OpenCombo(void);

@@ -3547,6 +3547,12 @@ void testUpdates()
     CHECK_EQ(ReleaseNumber("r"), -1LL);
     CHECK_EQ(ReleaseNumber("r12x"), -1LL);
     CHECK_EQ(ReleaseNumber(""), -1LL);
+    CHECK(CompareRmgRelease("r11", "r11") == RmgReleaseStatus::Current);
+    CHECK(CompareRmgRelease("r11", "r9") == RmgReleaseStatus::Current);
+    CHECK(CompareRmgRelease("r9", "r11") == RmgReleaseStatus::UpdateAvailable);
+    CHECK(CompareRmgRelease("dev", "r11") == RmgReleaseStatus::UpdateAvailable);
+    CHECK(CompareRmgRelease("r11", "") == RmgReleaseStatus::Unknown);
+    CHECK(CompareRmgRelease("r11", "r12x") == RmgReleaseStatus::Unknown);
     // a release, as GitHub's API has it (trimmed): its tag and its zip's URL
     const std::string latest = R"({
   "url": "https://api.github.com/repos/CoderTimZ/N64-Game-Mods/releases/1",

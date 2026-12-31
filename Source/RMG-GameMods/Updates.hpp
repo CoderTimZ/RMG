@@ -29,6 +29,9 @@ bool ReadRelease(const std::string& json, const std::string& file, std::string& 
 // A release's number ("r142": 142); -1 if it isn't a release's version (a development build's "dev", say)
 long long ReleaseNumber(const std::string& version);
 
+enum class RmgReleaseStatus { Unknown, Current, UpdateAvailable };
+RmgReleaseStatus CompareRmgRelease(const std::string& current, const std::string& latest);
+
 // Puts the unpacked release (a folder next to target, on the same drive) in target's place, once it has a valid
 // mods.json and lib and needs no later API than this RMG's: target is either the old release or the new one, whatever
 // fails. False, with why, if it isn't installed (unpacked is removed either way); info: the release's mods.json.

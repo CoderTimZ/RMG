@@ -73,6 +73,15 @@ long long ReleaseNumber(const std::string& version)
     return n;
 }
 
+RmgReleaseStatus CompareRmgRelease(const std::string& current, const std::string& latest)
+{
+    const auto release = ReleaseNumber(latest);
+    if (release < 0)
+        return RmgReleaseStatus::Unknown;
+    // Manual checks on development builds can offer a release, but cannot confirm they are current.
+    return ReleaseNumber(current) >= release ? RmgReleaseStatus::Current : RmgReleaseStatus::UpdateAvailable;
+}
+
 void RecoverMods(const fs::path& target)
 {
     std::error_code e;
