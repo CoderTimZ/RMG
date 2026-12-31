@@ -194,6 +194,11 @@ class MainWindow : public QMainWindow, private Ui::MainWindow
     void addActions(void);
     void removeActions(void);
 
+    void addRecentRom(QString file);
+    void launchRecentRom(QString file);
+    void removeRecentRom(QString file);
+    void refreshRecentRomMenu(void);
+
     void checkForUpdates(UpdateCheck request);
 
 #ifdef NETPLAY

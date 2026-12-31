@@ -206,6 +206,14 @@ static l_Setting get_setting(SettingsID settingId)
         setting = {SETTING_SECTION_GUI, "CropPalBottom", 0};
         break;
 
+    case SettingsID::GUI_RecentRomFiles:
+        setting = {SETTING_SECTION_GUI, "RecentRomFiles", std::string("") };
+        break;
+
+    case SettingsID::GUI_FreezeRecentRomFiles:
+        setting = {SETTING_SECTION_GUI,  "FreezeRecentRomList",  false };
+        break;
+
     case SettingsID::Netplay_Nickname:
         setting = {SETTING_SECTION_NETPLAY, "Nickname", std::string("NetplayUser")};
         break;
@@ -1918,12 +1926,12 @@ CORE_EXPORT bool CoreSettingsSetupDefaults(void)
     return true;
 }
 
-CORE_EXPORT bool CoreSettingsSectionExists(std::string section)
+CORE_EXPORT bool CoreSettingsSectionExists(const std::string& section)
 {
     return config_section_exists(section);
 }
 
-CORE_EXPORT bool CoreSettingsRevertSection(std::string section)
+CORE_EXPORT bool CoreSettingsRevertSection(const std::string& section)
 {
     std::string error;
     m64p_error ret;
@@ -1944,7 +1952,7 @@ CORE_EXPORT bool CoreSettingsRevertSection(std::string section)
     return ret == M64ERR_SUCCESS;
 }
 
-CORE_EXPORT bool CoreSettingsDeleteSection(std::string section)
+CORE_EXPORT bool CoreSettingsDeleteSection(const std::string& section)
 {
     std::string error;
     m64p_error ret;
@@ -1972,7 +1980,7 @@ CORE_EXPORT bool CoreSettingsDeleteSection(std::string section)
     return ret == M64ERR_SUCCESS;
 }
 
-CORE_EXPORT bool CoreSettingsKeyExists(std::string section, std::string key)
+CORE_EXPORT bool CoreSettingsKeyExists(const std::string& section, const std::string& key)
 {
     return config_key_exists(section, key);
 }
@@ -2009,13 +2017,13 @@ CORE_EXPORT bool CoreSettingsSetValue(SettingsID settingId, float value)
     return config_option_set(setting.Section, setting.Key, M64TYPE_FLOAT, &value);
 }
 
-CORE_EXPORT bool CoreSettingsSetValue(SettingsID settingId, std::string value)
+CORE_EXPORT bool CoreSettingsSetValue(SettingsID settingId, const std::string& value)
 {
     l_Setting setting = get_setting(settingId);
     return config_option_set(setting.Section, setting.Key, M64TYPE_STRING, const_cast<char*>(value.c_str()));
 }
 
-CORE_EXPORT bool CoreSettingsSetValue(SettingsID settingId, std::vector<int> value)
+CORE_EXPORT bool CoreSettingsSetValue(SettingsID settingId, const std::vector<int>& value)
 {
     std::string value_str;
     if (!int_list_to_string(value, value_str))
@@ -2025,7 +2033,7 @@ CORE_EXPORT bool CoreSettingsSetValue(SettingsID settingId, std::vector<int> val
     return CoreSettingsSetValue(settingId, value_str);
 }
 
-CORE_EXPORT bool CoreSettingsSetValue(SettingsID settingId, std::vector<std::string> value)
+CORE_EXPORT bool CoreSettingsSetValue(SettingsID settingId, const std::vector<std::string>& value)
 {
     std::string value_str;
     if (!string_list_to_string(value, value_str))
@@ -2035,32 +2043,32 @@ CORE_EXPORT bool CoreSettingsSetValue(SettingsID settingId, std::vector<std::str
     return CoreSettingsSetValue(settingId, value_str);
 }
 
-CORE_EXPORT bool CoreSettingsSetValue(SettingsID settingId, std::string section, int value)
+CORE_EXPORT bool CoreSettingsSetValue(SettingsID settingId, const std::string& section, int value)
 {
     l_Setting setting = get_setting(settingId);
     return config_option_set(section, setting.Key, M64TYPE_INT, &value);
 }
 
-CORE_EXPORT bool CoreSettingsSetValue(SettingsID settingId, std::string section, bool value)
+CORE_EXPORT bool CoreSettingsSetValue(SettingsID settingId, const std::string& section, bool value)
 {
     l_Setting setting = get_setting(settingId);
     int intValue = value ? 1 : 0;
     return config_option_set(section, setting.Key, M64TYPE_BOOL, &intValue);
 }
 
-CORE_EXPORT bool CoreSettingsSetValue(SettingsID settingId, std::string section, float value)
+CORE_EXPORT bool CoreSettingsSetValue(SettingsID settingId, const std::string& section, float value)
 {
     l_Setting setting = get_setting(settingId);
     return config_option_set(section, setting.Key, M64TYPE_FLOAT, &value);
 }
 
-CORE_EXPORT bool CoreSettingsSetValue(SettingsID settingId, std::string section, std::string value)
+CORE_EXPORT bool CoreSettingsSetValue(SettingsID settingId, const std::string& section, const std::string& value)
 {
     l_Setting setting = get_setting(settingId);
     return config_option_set(section, setting.Key, M64TYPE_STRING, const_cast<char*>(value.c_str()));
 }
 
-CORE_EXPORT bool CoreSettingsSetValue(SettingsID settingId, std::string section, std::vector<int> value)
+CORE_EXPORT bool CoreSettingsSetValue(SettingsID settingId, const std::string& section, const std::vector<int>& value)
 {
     std::string value_str;
     if (!int_list_to_string(value, value_str))
@@ -2070,7 +2078,7 @@ CORE_EXPORT bool CoreSettingsSetValue(SettingsID settingId, std::string section,
     return CoreSettingsSetValue(settingId, section, value_str);
 }
 
-CORE_EXPORT bool CoreSettingsSetValue(SettingsID settingId, std::string section, std::vector<std::string> value)
+CORE_EXPORT bool CoreSettingsSetValue(SettingsID settingId, const std::string& section, const std::vector<std::string>& value)
 {
     std::string value_str;
     if (!string_list_to_string(value, value_str))
@@ -2080,28 +2088,28 @@ CORE_EXPORT bool CoreSettingsSetValue(SettingsID settingId, std::string section,
     return CoreSettingsSetValue(settingId, section, value_str);
 }
 
-CORE_EXPORT bool CoreSettingsSetValue(std::string section, std::string key, int value)
+CORE_EXPORT bool CoreSettingsSetValue(const std::string& section, const std::string& key, int value)
 {
     return config_option_set(section, key, M64TYPE_INT, &value);
 }
 
-CORE_EXPORT bool CoreSettingsSetValue(std::string section, std::string key, bool value)
+CORE_EXPORT bool CoreSettingsSetValue(const std::string& section, const std::string& key, bool value)
 {
     int intValue = value ? 1 : 0;
     return config_option_set(section, key, M64TYPE_BOOL, &intValue);
 }
 
-CORE_EXPORT bool CoreSettingsSetValue(std::string section, std::string key, float value)
+CORE_EXPORT bool CoreSettingsSetValue(const std::string& section, const std::string& key, float value)
 {
     return config_option_set(section, key, M64TYPE_FLOAT, &value);
 }
 
-CORE_EXPORT bool CoreSettingsSetValue(std::string section, std::string key, std::string value)
+CORE_EXPORT bool CoreSettingsSetValue(const std::string& section, const std::string& key, const std::string& value)
 {
     return config_option_set(section, key, M64TYPE_STRING, const_cast<char*>(value.c_str()));
 }
 
-CORE_EXPORT bool CoreSettingsSetValue(std::string section, std::string key, std::vector<int> value)
+CORE_EXPORT bool CoreSettingsSetValue(const std::string& section, const std::string& key, const std::vector<int>& value)
 {
     std::string value_str;
     if (!int_list_to_string(value, value_str))
@@ -2111,7 +2119,7 @@ CORE_EXPORT bool CoreSettingsSetValue(std::string section, std::string key, std:
     return CoreSettingsSetValue(section, key, value_str);
 }
 
-CORE_EXPORT bool CoreSettingsSetValue(std::string section, std::string key, std::vector<std::string> value)
+CORE_EXPORT bool CoreSettingsSetValue(const std::string& section, const std::string& key, const std::vector<std::string>& value)
 {
     std::string value_str;
     if (!string_list_to_string(value, value_str))
@@ -2201,7 +2209,7 @@ CORE_EXPORT std::vector<std::string> CoreSettingsGetStringListValue(SettingsID s
     return CoreSettingsGetStringListValue(settingId, setting.Section);
 }
 
-CORE_EXPORT int CoreSettingsGetIntValue(SettingsID settingId, std::string section)
+CORE_EXPORT int CoreSettingsGetIntValue(SettingsID settingId, const std::string& section)
 {
     l_Setting setting = get_setting(settingId);
     int value = setting.DefaultValue.index() == 0 ? 0 : std::get<int>(setting.DefaultValue);
@@ -2209,7 +2217,7 @@ CORE_EXPORT int CoreSettingsGetIntValue(SettingsID settingId, std::string sectio
     return value;
 }
 
-CORE_EXPORT bool CoreSettingsGetBoolValue(SettingsID settingId, std::string section)
+CORE_EXPORT bool CoreSettingsGetBoolValue(SettingsID settingId, const std::string& section)
 {
     l_Setting setting = get_setting(settingId);
     int value = setting.DefaultValue.index() == 0 ? 0 : (std::get<bool>(setting.DefaultValue) ? 1 : 0);
@@ -2217,7 +2225,7 @@ CORE_EXPORT bool CoreSettingsGetBoolValue(SettingsID settingId, std::string sect
     return value;
 }
 
-CORE_EXPORT float CoreSettingsGetFloatValue(SettingsID settingId, std::string section)
+CORE_EXPORT float CoreSettingsGetFloatValue(SettingsID settingId, const std::string& section)
 {
     l_Setting setting = get_setting(settingId);
     float value = setting.DefaultValue.index() == 0 ? 0.0f : std::get<float>(setting.DefaultValue);
@@ -2225,7 +2233,7 @@ CORE_EXPORT float CoreSettingsGetFloatValue(SettingsID settingId, std::string se
     return value;
 }
 
-CORE_EXPORT std::string CoreSettingsGetStringValue(SettingsID settingId, std::string section)
+CORE_EXPORT std::string CoreSettingsGetStringValue(SettingsID settingId, const std::string& section)
 {
     l_Setting setting = get_setting(settingId);
     char value[STR_SIZE] = {0};
@@ -2233,7 +2241,7 @@ CORE_EXPORT std::string CoreSettingsGetStringValue(SettingsID settingId, std::st
     return std::string(value);
 }
 
-CORE_EXPORT std::vector<int> CoreSettingsGetIntListValue(SettingsID settingId, std::string section)
+CORE_EXPORT std::vector<int> CoreSettingsGetIntListValue(SettingsID settingId, const std::string& section)
 {
     l_Setting setting = get_setting(settingId);
     std::vector<int> value;
@@ -2249,7 +2257,7 @@ CORE_EXPORT std::vector<int> CoreSettingsGetIntListValue(SettingsID settingId, s
     return value;
 }
 
-CORE_EXPORT std::vector<std::string> CoreSettingsGetStringListValue(SettingsID settingId, std::string section)
+CORE_EXPORT std::vector<std::string> CoreSettingsGetStringListValue(SettingsID settingId, const std::string& section)
 {
     l_Setting setting = get_setting(settingId);
     std::vector<std::string> value;
@@ -2266,35 +2274,35 @@ CORE_EXPORT std::vector<std::string> CoreSettingsGetStringListValue(SettingsID s
 }
 
 
-CORE_EXPORT int CoreSettingsGetIntValue(std::string section, std::string key, int defaultValue)
+CORE_EXPORT int CoreSettingsGetIntValue(const std::string& section, const std::string& key, int defaultValue)
 {
     int value = defaultValue;
     config_option_get(section, key, M64TYPE_INT, &value, sizeof(value));
     return value;
 }
 
-CORE_EXPORT bool CoreSettingsGetBoolValue(std::string section, std::string key, bool defaultValue)
+CORE_EXPORT bool CoreSettingsGetBoolValue(const std::string& section, const std::string& key, bool defaultValue)
 {
     int value = defaultValue;
     config_option_get(section, key, M64TYPE_BOOL, &value, sizeof(value));
     return value;
 }
 
-CORE_EXPORT float CoreSettingsGetFloatValue(std::string section, std::string key, float defaultValue)
+CORE_EXPORT float CoreSettingsGetFloatValue(const std::string& section, const std::string& key, float defaultValue)
 {
     float value = defaultValue;
     config_option_get(section, key, M64TYPE_FLOAT, &value, sizeof(value));
     return value;
 }
 
-CORE_EXPORT std::string CoreSettingsGetStringValue(std::string section, std::string key)
+CORE_EXPORT std::string CoreSettingsGetStringValue(const std::string& section, const std::string& key)
 {
     char value[STR_SIZE] = {0};
     config_option_get(section, key, M64TYPE_STRING, value, sizeof(value));
     return std::string(value);
 }
 
-CORE_EXPORT std::vector<int> CoreSettingsGetIntListValue(std::string section, std::string key)
+CORE_EXPORT std::vector<int> CoreSettingsGetIntListValue(const std::string& section, const std::string& key)
 {
     std::vector<int> value;
 
@@ -2309,7 +2317,7 @@ CORE_EXPORT std::vector<int> CoreSettingsGetIntListValue(std::string section, st
     return value;
 }
 
-CORE_EXPORT std::vector<std::string> CoreSettingsGetStringListValue(std::string section, std::string key)
+CORE_EXPORT std::vector<std::string> CoreSettingsGetStringListValue(const std::string& section, const std::string& key)
 {
     std::vector<std::string> value;
 

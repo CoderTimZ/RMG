@@ -21,7 +21,7 @@ enum class CoreRomType
 };
 
 // opens the given file as ROM
-bool CoreOpenRom(std::filesystem::path file);
+bool CoreOpenRom(const std::filesystem::path& file);
 
 // (the new netplay) a cartridge ROM that's only in memory, as the core opens
 // it: from now on CoreOpenRom opens it when it's given this name instead of

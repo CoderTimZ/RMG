@@ -254,7 +254,7 @@ static std::filesystem::path get_user_cheat_file_path(const CoreRomHeader& romHe
     return cheatFilePath;
 }
 
-static std::vector<std::string> split_string(std::string str, char delim)
+static std::vector<std::string> split_string(const std::string& str, char delim)
 {
     std::vector<std::string> splitString;
     std::stringstream stringStream(str);
@@ -427,7 +427,23 @@ static bool parse_cheat(const std::vector<std::string>& lines, int startIndex, C
         }
     }
 
-    return !cheat.Name.empty() && !cheat.CheatCodes.empty();
+    if (cheat.Name.empty())
+    {
+        error = "parse_cheat Failed: ";
+        error += "no name found!";
+        CoreSetError(error);
+        return false;
+    }
+
+    if (cheat.CheatCodes.empty())
+    {
+        error = "parse_cheat Failed: ";
+        error += "no codes found!";
+        CoreSetError(error);
+        return false;
+    }
+
+    return true;
 }
 
 static bool parse_cheat_file(const std::vector<std::string>& lines, CoreCheatFile& cheatFile)
@@ -647,7 +663,7 @@ static bool load_user_cheat_file(const std::filesystem::path& path)
     return true;
 }
 
-static std::vector<CoreCheat>::iterator find_user_cheat_using_name(std::string name)
+static std::vector<CoreCheat>::iterator find_user_cheat_using_name(const std::string& name)
 {
     auto predicate = [name](const CoreCheat& other)
     {
@@ -679,7 +695,7 @@ static bool get_romheader_and_romsettings(const std::filesystem::path& file, Cor
 // Exported Functions
 //
 
-CORE_EXPORT bool CoreGetCurrentCheats(std::filesystem::path file, std::vector<CoreCheat>& cheats)
+CORE_EXPORT bool CoreGetCurrentCheats(const std::filesystem::path& file, std::vector<CoreCheat>& cheats)
 {
     CoreRomHeader romHeader;
     CoreRomSettings romSettings;
@@ -761,7 +777,7 @@ CORE_EXPORT bool CoreParseCheat(const std::vector<std::string>& lines, CoreCheat
     return parse_cheat(lines, 0, cheat, endIndex);
 }
 
-CORE_EXPORT bool CoreGetCheatLines(CoreCheat cheat, std::vector<std::string>& codeLines, std::vector<std::string>& optionLines)
+CORE_EXPORT bool CoreGetCheatLines(const CoreCheat& cheat, std::vector<std::string>& codeLines, std::vector<std::string>& optionLines)
 {
     for (const CoreCheatCode& code : cheat.CheatCodes)
     {
@@ -791,7 +807,7 @@ CORE_EXPORT bool CoreGetCheatLines(CoreCheat cheat, std::vector<std::string>& co
     return true;
 }
 
-CORE_EXPORT bool CoreAddCheat(std::filesystem::path file, CoreCheat cheat)
+CORE_EXPORT bool CoreAddCheat(const std::filesystem::path& file, const CoreCheat& cheat)
 {
     std::string error;
     CoreRomHeader romHeader;
@@ -831,7 +847,7 @@ CORE_EXPORT bool CoreAddCheat(std::filesystem::path file, CoreCheat cheat)
     return write_cheat_file(l_UserCheatFile, cheatFilePath);
 }
 
-CORE_EXPORT bool CoreUpdateCheat(std::filesystem::path file, CoreCheat oldCheat, CoreCheat newCheat)
+CORE_EXPORT bool CoreUpdateCheat(const std::filesystem::path& file, const CoreCheat& oldCheat, const CoreCheat& newCheat)
 {
     CoreRomHeader romHeader;
     CoreRomSettings romSettings;
@@ -884,12 +900,12 @@ CORE_EXPORT bool CoreUpdateCheat(std::filesystem::path file, CoreCheat oldCheat,
     return write_cheat_file(l_UserCheatFile, cheatFilePath);
 }
 
-CORE_EXPORT bool CoreCanRemoveCheat(CoreCheat cheat)
+CORE_EXPORT bool CoreCanRemoveCheat(const CoreCheat& cheat)
 {
     return std::find(l_UserCheatFile.Cheats.begin(), l_UserCheatFile.Cheats.end(), cheat) != l_UserCheatFile.Cheats.end();
 }
 
-CORE_EXPORT bool CoreRemoveCheat(std::filesystem::path file, CoreCheat cheat)
+CORE_EXPORT bool CoreRemoveCheat(const std::filesystem::path& file, const CoreCheat& cheat)
 {
     CoreRomHeader romHeader;
     CoreRomSettings romSettings;
@@ -922,7 +938,7 @@ CORE_EXPORT bool CoreRemoveCheat(std::filesystem::path file, CoreCheat cheat)
     return write_cheat_file(l_UserCheatFile, cheatFilePath);
 }
 
-CORE_EXPORT bool CoreEnableCheat(std::filesystem::path file, CoreCheat cheat, bool enabled)
+CORE_EXPORT bool CoreEnableCheat(const std::filesystem::path& file, const CoreCheat& cheat, bool enabled)
 {
     CoreRomHeader   romHeader;
     CoreRomSettings romSettings;
@@ -946,7 +962,7 @@ CORE_EXPORT bool CoreEnableCheat(std::filesystem::path file, CoreCheat cheat, bo
     return CoreSettingsSetValue(settingSection, settingKey, enabled);
 }
 
-CORE_EXPORT bool CoreIsCheatEnabled(std::filesystem::path file, CoreCheat cheat)
+CORE_EXPORT bool CoreIsCheatEnabled(const std::filesystem::path& file, const CoreCheat& cheat)
 {
     CoreRomHeader romHeader;
     CoreRomSettings romSettings;
@@ -964,7 +980,7 @@ CORE_EXPORT bool CoreIsCheatEnabled(std::filesystem::path file, CoreCheat cheat)
     return CoreSettingsGetBoolValue(settingSection, settingKey, false);
 }
 
-CORE_EXPORT bool CoreHasCheatOptionSet(std::filesystem::path file, CoreCheat cheat)
+CORE_EXPORT bool CoreHasCheatOptionSet(const std::filesystem::path& file, const CoreCheat& cheat)
 {
     CoreRomHeader romHeader;
     CoreRomSettings romSettings;
@@ -982,7 +998,7 @@ CORE_EXPORT bool CoreHasCheatOptionSet(std::filesystem::path file, CoreCheat che
     return CoreSettingsGetIntValue(settingSection, settingKey, -1) != -1;
 }
 
-CORE_EXPORT bool CoreSetCheatOption(std::filesystem::path file, CoreCheat cheat, CoreCheatOption option)
+CORE_EXPORT bool CoreSetCheatOption(const std::filesystem::path& file, const CoreCheat& cheat, const CoreCheatOption& option)
 {
     CoreRomHeader romHeader;
     CoreRomSettings romSettings;
@@ -1000,7 +1016,7 @@ CORE_EXPORT bool CoreSetCheatOption(std::filesystem::path file, CoreCheat cheat,
     return CoreSettingsSetValue(settingSection, settingKey, static_cast<int>(option.Value));
 }
 
-CORE_EXPORT bool CoreGetCheatOption(std::filesystem::path file, CoreCheat cheat, CoreCheatOption& option)
+CORE_EXPORT bool CoreGetCheatOption(const std::filesystem::path& file, const CoreCheat& cheat, CoreCheatOption& option)
 {
     CoreRomHeader romHeader;
     CoreRomSettings romSettings;
@@ -1029,7 +1045,7 @@ CORE_EXPORT bool CoreGetCheatOption(std::filesystem::path file, CoreCheat cheat,
 
     for (const CoreCheatOption& cheatOption : cheat.CheatOptions)
     {
-        if (cheatOption.Value == (uint32_t)value)
+        if (cheatOption.Value == static_cast<uint32_t>(value))
         {
             option = cheatOption;
             return true;
@@ -1041,7 +1057,7 @@ CORE_EXPORT bool CoreGetCheatOption(std::filesystem::path file, CoreCheat cheat,
     return false;
 }
 
-CORE_EXPORT bool CoreResetCheatOption(std::filesystem::path file, CoreCheat cheat)
+CORE_EXPORT bool CoreResetCheatOption(const std::filesystem::path& file, const CoreCheat& cheat)
 {
     CoreRomHeader romHeader;
     CoreRomSettings romSettings;

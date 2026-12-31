@@ -47,7 +47,7 @@ CORE_EXPORT void CoreSetMemoryRom(std::filesystem::path name, std::vector<uint8_
     l_MemoryRom     = name.empty() ? std::vector<uint8_t>() : std::move(data);
 }
 
-CORE_EXPORT bool CoreOpenRom(std::filesystem::path file)
+CORE_EXPORT bool CoreOpenRom(const std::filesystem::path& file)
 {
     std::string error;
     std::error_code error_code;
